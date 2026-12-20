@@ -260,3 +260,106 @@ def test_connected_status_failure_seals_capture(tmp_path, monkeypatch):
     finally:
         window.close()
         app.processEvents()
+
+
+def test_cached_stationary_and_terminal_frames_retain_original_time():
+    def frame(state, mode, age):
+        fields = (13, 2, 5, mode, state, 0, 1_000_000, age, age,
+                  age, age, 0xFFFFFFFF, 100, 0, 0x0414, 8000, 0, 0)
+        return "STUDIO_TEL,1," + "".join(
+            f"{value:0{width}x}" for value, width in zip(fields, OBSERVATION_WIDTHS)
+        )
+
+    for state, mode, phase in ((1, 0, "initialized"), (2, 7, "prepared"),
+                               (5, 7, "completed"), (6, 7, "fault"), (7, 7, "stopped")):
+        row = firmware_sample("run", 5, mode, 13, frame(state, mode, 500_000), 1, 2)
+        assert row.phase == phase
+        assert row.position_time_us == 500_000 and row.validity == "stale"
+        assert row.reference_position is None
+
+
+def test_terminal_reply_survives_fragmented_diagnostic_burst(monkeypatch):
+    from robot_studio.communication.serial_transport import SerialTransport
+
+    class Bytes:
+        def __init__(self):
+            self.rx = bytearray()
+            self.answer = True
+
+        @property
+        def in_waiting(self):
+            return len(self.rx)
+
+        def read(self, size):
+            size = min(size, 39)  # exercise a split line over several polls
+            result = bytes(self.rx[:size])
+            del self.rx[:size]
+            return result
+
+        def write(self, data):
+            command, request_id = data.decode().strip().split(",")[:2]
+            if command == "HELLO":
+                self.rx.extend(f"STUDIO,3,{request_id},READY\r\n".encode())
+            elif self.answer:
+                self.rx.extend(("MODE7_TRANSPORT_DETAIL," + "a" * 200 + "\r\n").encode() * 32)
+                self.rx.extend(f"STUDIO,3,{request_id},MODE_STATE,6,7,4800,4800,75549,0,1076,MODE7_STATIONARY_VELOCITY\r\n".encode())
+            return len(data)
+
+        def close(self):
+            pass
+
+    bytes_link = Bytes()
+    link = SerialTransport.__new__(SerialTransport)
+    link._serial = bytes_link
+    link._buffer = bytearray()
+    monkeypatch.setattr(connection, "SerialTransport", lambda _: link)
+    monkeypatch.setattr(connection, "available_ports", lambda: ["test"])
+    now = [0]
+    monkeypatch.setattr(connection.time, "monotonic", lambda: now[0])
+    received = []
+    conn = connection.Connection(received.append)
+    conn.connect("test")
+    assert conn.poll() is not None
+    conn.request(lambda rid: protocol.mode_command(rid, "STATUS"), protocol.parse_mode_state, 5)
+    result = None
+    for _ in range(250):
+        now[0] += 0.01
+        if (result := conn.poll()) is not None:
+            break
+    assert result.value.state == 6 and result.value.reason == "MODE7_STATIONARY_VELOCITY"
+    assert sum(line.startswith("MODE7_TRANSPORT_DETAIL") for line in received) == 32
+
+    bytes_link.answer = False
+    conn.request(lambda rid: protocol.mode_command(rid, "STATUS"), protocol.parse_mode_state, 5)
+    now[0] += 5
+    with pytest.raises(TimeoutError, match="controller response"):
+        conn.poll()
+    assert not conn.connected
+
+
+def test_manual_profile_arithmetic_at_representative_scales(tmp_path):
+    _, summary = preview({"mode": 7, "unit": "counts",
+                          "steps": [{"target": 10000, "duration_ms": 2000}]})
+    assert summary["position_travel_counts"] == 10000
+    assert summary["peak_reference_rate_per_s"] == 7500
+    assert summary["peak_segment_acceleration_counts_s2"] == 15000
+    table = tmp_path / "waypoints.csv"
+    table.write_text("time_ms,position_counts\n0,0\n1000,0\n2000,8192\n3000,8192\n"
+                     "6000,0\n7000,-8192\n9000,-8192\n10000,0\n12000,0\n")
+    config = waypoint_csv(table)
+    points, summary = preview(config)
+    assert (min(p.value for p in points), max(p.value for p in points)) == (-8192, 8192)
+    assert (summary["duration_ms"], summary["displacement_counts"], summary["position_travel_counts"]) == (
+        12000, 0, 32768)
+    _, repeated = preview({**config, "repeats": 2})
+    assert (repeated["duration_ms"], repeated["position_travel_counts"]) == (24000, 65536)
+    with pytest.raises(ValueError, match="travel"):
+        preview({**config, "repeats": 2, "preview_max_travel": 65535})
+    steps = [{"target": target, "duration_ms": duration, "ramp_ms": ramp}
+             for target, duration, ramp in ((40, 2000, 400), (0, 2000, 400), (-50, 2500, 500),
+                                            (0, 2000, 500), (50, 2500, 500), (0, 2500, 500))]
+    velocity = {"mode": 3, "unit": "velocity_raw", "steps": steps}
+    _, summary = preview(velocity)
+    assert (summary["duration_ms"], summary["peak_reference_rate_per_s"]) == (13500, 100)
+    with pytest.raises(ValueError, match="Ramp"):
+        preview({**velocity, "steps": [{**steps[0], "ramp_ms": 2001}]})

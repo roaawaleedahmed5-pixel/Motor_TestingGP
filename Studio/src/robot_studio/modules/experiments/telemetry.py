@@ -126,7 +126,9 @@ def firmware_sample(run_id, node, mode, token, line, monotonic_ns, wall_ns):
      vel_age, status_age, voltage_age, ref_age, pos, vel, sw, voltage, ref, drops) = values
     if (wire_token, wire_node, wire_mode) != (token, node, mode):
         raise ValueError("Telemetry does not match this experiment")
-    if state not in (3, 4) or step > {1: 10, 3: 16, 7: 4800}[mode]:
+    max_step = {0: 0, 1: 10, 3: 16, 7: 4800}.get(mode)
+    if (max_step is None or state not in range(1, 8) or step > max_step or
+            (mode == 0 and state not in (1, 6))):
         raise ValueError("Invalid telemetry state or step")
 
     def time_at(age):

@@ -287,6 +287,9 @@ class MainWindow(QMainWindow):
             if not self.experiments.capturing:
                 self._begin_capture(self._prepared_args, "MODE_START")
             self.experiments.start_requested = True
+            if self.experiments.capturing and self.tabs.currentWidget() is self.experiments_view:
+                self.experiments_view.follow_live()
+                self.experiments_view.tabs.setCurrentIndex(1)
         elif not action.startswith("mode_"):
             self._finish_capture("interrupted", action)
         self.experiments.event("OPERATOR_REQUEST", action=action)

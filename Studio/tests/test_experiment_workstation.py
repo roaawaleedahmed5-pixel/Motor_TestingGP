@@ -188,3 +188,40 @@ def test_staircase_and_lines_break_at_missing_samples():
     assert trace_segments(points, 0.16) == [[(0, 1), (0.1, 2)], [(0.2, 3)], [(0.6, 5), (0.7, 6)]]
     assert trace_segments(points, 0.16, staircase=True) == [
         [(0, 1), (0.1, 1), (0.1, 2)], [(0.2, 3)], [(0.6, 5), (0.7, 5), (0.7, 6)]]
+
+def test_mode7_live_host_fallback_until_native_arrives(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from robot_studio.modules.experiments.telemetry import Sample
+    from robot_studio.modules.experiments.view import ExperimentsView
+    from robot_studio.modules.mode_testing.view import ModeTestingView
+
+    app = QApplication.instance() or QApplication([])
+    session = ExperimentSession(tmp_path)
+    page = ExperimentsView(session, ModeTestingView())
+    page.set_context(5, True, False, 3, {"MODE_OBSERVE1"})
+    session.begin({"node": 5, "mode": 7, "name": "Live Mode 7", "type": "fixed regression"}, "MODE_START")
+    try:
+        page.follow_live()
+        now = monotonic_ns()
+        session.observe("raw", "> MODE_START,17", now, time_ns())
+        session.observe("status", ModeState(3, 7, 120, 4800, 301, 6, 55, "NONE"), now, time_ns())
+        page._refresh_plot()
+        assert page.basis.currentIndex() == 0 and page._rendered_basis == 1
+        assert [p.y() for p in page.plot.chart().series()[0].points()] == [301]
+        assert [p.y() for p in page.velocity_plot.chart().series()[0].points()] == [6]
+        assert "Host status fallback" in page.plot_note.text()
+        session._sample(Sample(session.recorder.run_id, 5, 7, "MODE_OBSERVE1", "running",
+                               now+20_000_000, time_ns(), firmware_sequence=0, firmware_time_us=12300,
+                               position_time_us=12000, velocity_time_us=12005, actual_position=314,
+                               actual_velocity=8, validity="fresh"))
+        page._refresh_plot()
+        assert page._rendered_basis == 0
+        assert [p.y() for p in page.plot.chart().series()[0].points()] == [314]
+        assert "Host status fallback" not in page.plot_note.text()
+        assert session.terminal is None
+    finally:
+        session.finish("interrupted", "end of test")
+        assert session.recorder.done.wait(5)
+        page.close()
+        app.processEvents()

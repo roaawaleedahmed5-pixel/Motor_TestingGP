@@ -111,7 +111,7 @@ class Connection:
                 if self._port not in available_ports():
                     raise OSError("Serial device disconnected")
             if self._pending is not None and now >= self._pending.deadline:
-                raise TimeoutError("Timed out waiting for ESP32")
+                raise TimeoutError("Timed out waiting for a controller response")
             for _ in range(16):
                 line = self._transport.poll_line()
                 if line is None:
@@ -130,7 +130,7 @@ class Connection:
                     self.log("Ignored stale READY response")
                     continue
                 if time.monotonic() >= pending.deadline:
-                    raise TimeoutError("Timed out waiting for ESP32")
+                    raise TimeoutError("Timed out waiting for a controller response")
                 try:
                     value = pending.parser(line, pending.request_id)
                 except DeviceError:

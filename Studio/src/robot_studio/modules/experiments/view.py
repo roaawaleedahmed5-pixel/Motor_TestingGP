@@ -89,6 +89,7 @@ class ExperimentsView(QWidget):
         self._context = (None, False, False, 0, set())
         self._plot_revision = 0
         self._drawn = None
+        self._rendered_basis = 0
         self._drafts = {}
         self._setup_mode = 0
         self._job = None
@@ -434,15 +435,29 @@ class ExperimentsView(QWidget):
         if key == self._drawn:
             if self.session.capturing and not self._replays and self.isVisible() and self.tabs.currentIndex() == 1:
                 if live := self._live_data():
-                    self._update_dashboard(live[0], 1)
+                    self._update_dashboard(live[0], 1, self._rendered_basis)
             return
         groups = self._replays or self._live_data()
-        if groups:
-            self._update_dashboard(groups[0], len(groups))
         if self.pause.isChecked():
+            if groups:
+                self._update_dashboard(groups[0], len(groups), self._rendered_basis)
             return
         self._drawn = key
         basis = self.basis.currentIndex()
+        fallback = False
+        if (basis == 0 and not self._replays and self.session.capturing and groups
+                and groups[0][0]["mode"] in (1, 3, 7)):
+            samples = groups[0][2]
+            recent_status = next((row for row in reversed(samples) if row["source"] == "MODE_STATE"), None)
+            recent_native = next((row for row in reversed(samples) if row["source"] == "MODE_OBSERVE1"
+                                  and row["validity"] == "fresh" and row["phase"] in ("running", "stopping")), None)
+            if recent_status and (recent_native is None or
+                    recent_status["host_monotonic_ns"] - recent_native["host_monotonic_ns"] > 750_000_000):
+                basis, fallback = 1, True
+        if groups:
+            self._update_dashboard(groups[0], len(groups), basis)
+        basis_changed = basis != self._rendered_basis
+        self._rendered_basis = basis
         manual_range = self.plot.time_range()
         scope = ("Firmware acquisition elapsed (s)", "Host capture elapsed (s)", "Time after verified disable (s)",
                  "Synthetic model elapsed (s)")[basis]
@@ -478,9 +493,9 @@ class ExperimentsView(QWidget):
                     marks = markers
                 ranges.extend(x for x, _, _ in (*points, *refs))
             plot.draw(series, scope if plot is axes[-1][0] else "", metric,
-                      self._plot_revision, self.autoscroll.isChecked(),
+                      self._plot_revision, self.autoscroll.isChecked() or basis_changed,
                       self.visible_window.value(), markers=marks)
-        if ranges and self.autoscroll.isChecked():
+        if ranges and (self.autoscroll.isChecked() or basis_changed):
             low, high = min(ranges), max(ranges)
             pad = max(0.02*(high-low), 0.01)
             edge = max(low, high-self.visible_window.value()) if self.visible_window.value() else low
@@ -494,6 +509,8 @@ class ExperimentsView(QWidget):
                 legend.append(f"{caption}<span style='color:{MEASURED[index]}'>Observed</span> "
                               f"<span style='color:{REFERENCE[index]}'>Requested</span>")
             legend.append("<span style='color:#7951a5'>Events</span>")
+            if fallback:
+                legend.append("Host status fallback | acquisition time and freshness unknown")
             self.plot_note.setText(" &nbsp;|&nbsp; ".join(legend))
             self.plot_note.setToolTip("Scroll to zoom, drag to select a range, or middle-drag to pan.")
         else:
@@ -531,7 +548,10 @@ class ExperimentsView(QWidget):
             seq = index if seq is None else seq
             if basis in (0, 3):
                 stamp = row.get(clock or "firmware_time_us")
-                if stamp in (None, "") or row["validity"] not in ("fresh", "synthetic"):
+                if stamp in (None, ""):
+                    continue
+                if basis == 0 and row["firmware_time_us"] not in (None, "") and (
+                        int(row["firmware_time_us"]) - int(stamp) > 250_000) and not age:
                     continue
                 x = (int(stamp) - first)/1e6
                 event_sync.append((int(row["host_monotonic_ns"]), x))
@@ -587,14 +607,13 @@ class ExperimentsView(QWidget):
                     recorded.add(name)
         return actual, reference, markers
 
-    def _update_dashboard(self, group, count):
+    def _update_dashboard(self, group, count, basis):
         manifest, events, rows, metrics = group
         origin = manifest["host_monotonic_origin_ns"]
         if not rows:
             self.dashboard.setText(f"{manifest['name']} · Waiting for observations")
             self.dashboard_details.clear()
             return
-        basis = self.basis.currentIndex()
         displayed = [r for r in rows if (
             r["source"] == "MODE_OBSERVE1" if basis == 0 else
             r["source"] == "SYNTHETIC" if basis == 3 else
