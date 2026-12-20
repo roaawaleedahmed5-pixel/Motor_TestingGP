@@ -7,6 +7,7 @@ Engineering workstation for testing AVATAR M-series robot joints. Python/PySide6
 | Document | Use |
 | --- | --- |
 | [Product specification](docs/PRODUCT_SPEC.md) | Features and operator workflow |
+| [Motor Experiments & Analysis](docs/MOTOR_EXPERIMENTS.md) | Capture, replay, metrics and bench qualification |
 | [Architecture](docs/ARCHITECTURE.md) | Modules, lifecycle, timing and portability |
 | [Communication protocol](docs/COMMUNICATION_PROTOCOL.md) | Exact serial commands, responses and CANopen mappings |
 | [Validation](docs/VALIDATION.md) | Bench evidence and remaining qualification |

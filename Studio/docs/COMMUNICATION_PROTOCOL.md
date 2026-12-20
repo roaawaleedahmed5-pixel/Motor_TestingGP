@@ -166,3 +166,57 @@ TWAI_EPOCH_TX_FAULT preserves the first failed request in the current recovery e
 ### Tiva C CAN0 transport
 
 The Tiva C Studio image (`Firmware/TivaC/studio_j6.bin`) uses the same serial framing, commands, replies and shared motor service as the ESP32 Studio image; on COM5 at 115200 it boots with `STUDIO_BOOT,3`. `TIVA_CAN_STATUS,...` reports CAN0 state, error counters, TX/RX counts and fault reason. `CAN_RECOVER` reconfigures CAN0 transport only and retains motor/protocol locks. Hardware auto-retransmission (`DAR=0`) handles transient ACK/BIT errors while healthy; optional isolated-SDO and idle-heartbeat recovery callbacks are not implemented on Tiva C. A command-queue overflow reports `STUDIO_LINK_FAULT,COMMAND_QUEUE_OVERFLOW`, stops/ends active work and discards queued commands; because the Tiva loop recovers its queue state, a fresh handshake can reconnect without an MCU reset. The V5 characterization image stays on a separate build/flash target and retains its `READY,V=5,CAN_DISABLED` interface.
+
+
+### Optional experiment observations
+
+The Tiva Studio image can send a capability line immediately before the usual
+correlated `STUDIO,3,<request-id>,READY`. Older clients ignore the capability
+line and continue their existing handshake.
+
+```text
+STUDIO_CAP,3,<HELLO-request-id>,MODE_OBSERVE1
+MODE_STATUS,<request-id>,<observation-token>
+STUDIO,3,<request-id>,MODE_STATE,...
+STUDIO_TEL,1,<fixed-width hex payload>
+STUDIO_TEL_END,token=<token>,attempted=<decimal>,dropped=<decimal>
+```
+
+Only a capable host sends the optional third STATUS field. The token is a
+nonzero unsigned 32-bit decimal value assigned to that capture. The usual MODE_STATE
+reply is still authoritative. Legacy commands keep their existing grammar. The
+optional frame uses a fixed-width lowercase hex payload with no delimiters.
+
+| Field | Hex digits | Meaning |
+| --- | ---: | --- |
+| Token, attempt sequence | 8 each | Capture token, zero-based export attempt |
+| Node, operating mode, lifecycle state | 2 each | Same meanings as MODE_STATE |
+| Step | 4 | Step index or completed Mode 7 cycle count |
+| Snapshot time | 16 | Firmware monotonic microseconds |
+| Position, velocity, statusword, voltage, reference ages | 8 each | Microseconds relative to snapshot time. All ones means unavailable |
+| Position | 8 | Signed encoder counts, two's complement |
+| Velocity | 4 | Signed drive raw velocity, two's complement |
+| Statusword, voltage | 4 each | Unsigned native register values |
+| Reference | 8 | Mode 1 drive target in counts, Mode 3 verified setpoint in raw units, or Mode 7 preceding confirmed SYNC position in counts. Signed two's complement |
+| Prior drops | 4 | Saturating count of previous timing-budget and optional enqueue drops |
+
+In Modes 1 and 3 each SDO field carries its own firmware transaction completion
+timestamp, with no implied simultaneous sampling. Mode 7 uses existing TPDO4
+position and status timing, TPDO3 velocity timing and the prior successful
+SYNC for the applied reference. Reference age qualifies whether the setpoint is
+known at measurement time. The firmware sends a terminal export summary on an
+extended status response when available. An interrupted link can lose both the
+last sample and that summary.
+
+The UART path has no optional blocking writes. Optional formatting checks a
+margin before the next Mode 7 release lead. Optional enqueue refuses when a
+command remains queued or reserved reply capacity would be consumed. The Tiva
+owner still processes ingress before the existing bounded TX service.
+Optional drops do not signal Stop. Failure to queue an ordinary real-time reply
+retains the existing Stop and link-fault path. Telemetry adds no SDO requests or
+CAN frames. The sampling path uses the existing 250 ms status cadence with a
+firmware minimum 200 ms interval between optional export attempts.
+
+`MODE_OBSERVE1` advertises observation only. Firmware-qualified custom
+experiments, high-rate captures and non-Tiva telemetry adapters have no advertised
+capability in this release.

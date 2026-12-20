@@ -11,7 +11,7 @@ Validate the graduation project's motor and control modules through a modular en
 | Motor communication | Classical CAN at 1 Mbit/s, CANopen, AVATAR register dictionary |
 | Tests | pytest and portable C tests; physical motor qualification separately |
 
-STM32 portability is a design goal via the motor-service platform boundary; an STM32 adapter is not implemented. Plotting, trajectory authoring and external-memory workflows are future features, not current dependencies.
+STM32 portability is a design goal via the motor-service platform boundary; an STM32 adapter is not implemented. Motor Experiments & Analysis provides fixed-regression capture, offline trajectory authoring, and dataset replay. See [Motor Experiments & Analysis](MOTOR_EXPERIMENTS.md).
 
 ## Implemented features
 
@@ -46,7 +46,7 @@ Current magnitude/duration increases are rejected. Voltage is measured. Existing
 | --- | --- | --- |
 | 1 | ±131072-count absolute moves, two rounds; two relative moves; 10 total | Per-move, inter-move and final disabled-state settling |
 | 3 | Signed 30/50 raw velocity commands; 16 steps, including zero commands | Configurable post-disable settling |
-| 7 | ±16384 counts; 2 ms period; 2 s legs; 0.5 s initial/final holds; one 9 s round, 4500 cycles | Fixed qualified regression checks |
+| 7 | ±16384 counts; 2 ms period; 2 s legs; 0.8 s initial/final holds; one 9.6 s round, 4800 cycles on this branch | Fixed qualified regression checks |
 
 Modes 1/3 expose timeout 1200–2400 ms, 3–8 consecutive samples, minimum spacing 20–100 ms (defaults 1200, 3, 20). Stationary tolerance remains ±1 raw. Mode 7 trajectory is not editable.
 

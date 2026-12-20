@@ -27,10 +27,11 @@ MCU UART RX/TX ── queues ── Studio protocol ── motor service
 | modules/mode_testing/service.py | Initialize and mode commands on shared connection |
 | modules/mode_testing/session.py | Verified settings and submitted preparation authorization |
 | modules/mode_testing/view.py | Common settings, fixed profiles, settling controls, live status |
+| modules/experiments/ | Fixed-run observation, offline profile preview, recording, reports and replay |
 | modules/activity_log/model.py | Bounded capture and validated event/milestone aggregation |
 | modules/activity_log/view.py | Searchable event/raw table, copy/export and scroll following |
 
-The desktop requests MODE_STATUS nominally every 250 ms in a live initialized session. The activity log is presentation-only: raw polling is retained but not shown as repeated events. SDO progress is logged per step; Mode 7 progress is grouped in 10% buckets. Events retain 1000 rows; raw capture retains 20000 lines, with eviction counts shown. Raw export includes timestamps and captured line text, not a binary CAN trace. Copy uses selected rows or the filtered view. Export is manual; there is no persistent log database.
+The desktop requests MODE_STATUS nominally every 250 ms in a live initialized session. The activity log is presentation-only: raw polling is retained but not shown as repeated events. SDO progress is logged per step; Mode 7 progress is grouped in 10% buckets. Events retain 1000 rows; raw capture retains 20000 lines, with eviction counts shown. Raw export includes timestamps and captured line text, not a binary CAN trace. Copy uses selected rows or the filtered view. Activity export is manual. [Motor Experiments & Analysis](MOTOR_EXPERIMENTS.md) has a separate bounded recording queue for opted-in captures.
 
 ## Firmware
 
