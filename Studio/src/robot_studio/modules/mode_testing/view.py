@@ -27,6 +27,7 @@ class ModeTestingView(QWidget):
     start_requested = Signal()
     stop_requested = Signal()
     settings_changed = Signal()
+    profile_changed = Signal()
 
     def __init__(self):
         super().__init__()
@@ -181,9 +182,12 @@ class ModeTestingView(QWidget):
 
     def _settling_changed(self, *_):
         if hasattr(self, "start_button"):
+            self._session.invalidate_preparation()
             self._buttons()
+            self.profile_changed.emit()
 
     def _profile_changed(self, *_):
+        self._session.invalidate_preparation()
         self.profile.setText(PROFILES[self.mode.currentData()])
         self.settling_group.setVisible(self.mode.currentData() in (1,3))
         self.settling_group.setTitle("Mode 1 settling (moves and final disable)" if self.mode.currentData()==1 else "Mode 3 final settling")
@@ -191,6 +195,7 @@ class ModeTestingView(QWidget):
         self._profile_instruction = ("Prepare includes timing and PDO configuration; Start runs the regression."
                                      if m7 else "Prepare, then start the regression profile.")
         self._buttons()
+        self.profile_changed.emit()
 
     def set_context(self, node, enabled):
         self._node = node

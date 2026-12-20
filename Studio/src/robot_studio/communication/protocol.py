@@ -244,10 +244,14 @@ class SettlingSettings:
         return values
 
 
-def mode_command(request_id, operation, mode=None, settling=None):
+def mode_command(request_id, operation, mode=None, settling=None, observation_token=None):
     if operation not in ("PREPARE", "START", "STOP", "STATUS", "END"):
         raise ProtocolError("Invalid mode operation")
     command = _command("MODE_" + operation, request_id)
+    if observation_token is not None:
+        if operation != "STATUS" or type(observation_token) is not int or not 1 <= observation_token <= 0xFFFFFFFF:
+            raise ProtocolError("Invalid observation request")
+        return f"{command},{observation_token}"
     if operation == "PREPARE":
         if mode not in (1, 3, 7):
             raise ProtocolError("Mode executor unavailable")

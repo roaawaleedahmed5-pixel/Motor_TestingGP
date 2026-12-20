@@ -7,6 +7,7 @@ from .main_window import MainWindow
 
 def main():
     app = QApplication(sys.argv)
+    app.setApplicationName("GP Robot Studio")
     window = MainWindow()
     window.show()
     return app.exec()

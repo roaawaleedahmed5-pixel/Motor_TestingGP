@@ -16,10 +16,12 @@ class Worker(QObject):
     failed = Signal(str, str, bool)
     log = Signal(str)
     mode_status = Signal(object)
+    experiment_observation = Signal(str, object, object, object)
 
     def __init__(self):
         super().__init__()
-        self._connection = Connection(self.log.emit)
+        self._connection = Connection(self._log_line)
+        self._observation_token = None
         self._motor = MotorService(self._connection)
         self._modes = ModeTestingService(self._connection)
         self._timer = None
@@ -27,6 +29,18 @@ class Worker(QObject):
         self._mode_session = False
         self._queued = None
         self._next_status = 0.0
+
+    def _observe(self, kind, value):
+        self.experiment_observation.emit(kind, value, time.monotonic_ns(), time.time_ns())
+
+    def _log_line(self, line):
+        self.log.emit(line)
+        if self._observation_token is not None:
+            self._observe("raw", line)
+
+    @Slot(object)
+    def set_observation_token(self, token):
+        self._observation_token = token
 
     @Slot()
     def start_monitor(self):
@@ -44,7 +58,7 @@ class Worker(QObject):
                 self._connection.close()
             except Exception as close_error:
                 self.log.emit(str(close_error))
-        elif action not in ("mode_prepare", "mode_start", "mode_stop"):
+        elif action not in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
             self._mode_session = False
         self.failed.emit(queued[0] if queued else action, str(exc), self._connection.connected)
 
@@ -59,6 +73,8 @@ class Worker(QObject):
                 if action == "initialize_motor":
                     self._mode_session = True
                     self._next_status = 0.0
+                if self._observation_token is not None and action.startswith("mode_"):
+                    self._observe("status", completion.value)
                 if action == "mode_status":
                     self.mode_status.emit(completion.value)
                     self._mode_session = (completion.value.state not in (0, 6) or
@@ -71,6 +87,8 @@ class Worker(QObject):
                     self._connection.close()
                     self._mode_session = False
                     self.completed.emit(action, None)
+                elif action == "connect":
+                    self.completed.emit(action, frozenset(self._connection.capabilities))
                 else:
                     self.completed.emit(action, completion.value)
                 if self._queued is not None:
@@ -80,7 +98,9 @@ class Worker(QObject):
                   self._action is None and time.monotonic() >= self._next_status):
                 self._next_status = time.monotonic() + 0.25
                 self._action = "mode_status"
-                self._modes.operation("STATUS")
+                token = (self._observation_token
+                         if "MODE_OBSERVE1" in self._connection.capabilities else None)
+                self._modes.operation("STATUS", observation_token=token)
         except Exception as exc:
             self._failure(self._action or "connection", exc)
 
@@ -107,7 +127,7 @@ class Worker(QObject):
             self.failed.emit(action, "Another serial operation is pending", self._connection.connected)
             return
         self._action = action
-        if action not in ("initialize_motor", "mode_prepare", "mode_start", "mode_stop", "disconnect"):
+        if action not in ("initialize_motor", "mode_prepare", "mode_start", "mode_stop", "mode_end", "disconnect"):
             self._mode_session = False
         try:
             if action == "connect":
@@ -132,7 +152,7 @@ class Worker(QObject):
                 self._motor.save_node(*args)
             elif action == "initialize_motor":
                 self._modes.initialize(*args)
-            elif action in ("mode_prepare", "mode_start", "mode_stop"):
+            elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
                 self._modes.operation(action[5:].upper(), *args)
             elif action == "detect":
                 self._motor.detect()

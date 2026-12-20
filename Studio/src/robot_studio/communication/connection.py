@@ -31,6 +31,7 @@ class Connection:
         self._transport = None
         self._port = None
         self._ready = False
+        self.capabilities = set()
         self._pending = None
         self._next_port_check = 0.0
 
@@ -45,6 +46,7 @@ class Connection:
     def close(self):
         transport, self._transport = self._transport, None
         self._ready = False
+        self.capabilities.clear()
         self._port = None
         self._pending = None
         if transport is not None:
@@ -117,6 +119,9 @@ class Connection:
                 self.log(line)
                 pending = self._pending
                 self._check_line(line, pending is not None and pending.connecting)
+                if pending and pending.connecting and line == (
+                        f"STUDIO_CAP,3,{pending.request_id},MODE_OBSERVE1"):
+                    self.capabilities.add("MODE_OBSERVE1")
                 if not line.startswith("STUDIO,"):
                     continue
                 if pending is None:

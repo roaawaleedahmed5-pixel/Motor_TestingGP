@@ -11,8 +11,8 @@ class ModeTestingService:
             lambda rid: initialize_command(rid, node, settings, pending_clearance_confirmed),
             lambda line, rid: parse_initialized(line, rid, node, settings), 85)
 
-    def operation(self, name, mode=None, settling=None):
+    def operation(self, name, mode=None, settling=None, observation_token=None):
         timeout = (35 if mode == 7 else 15) if name == "PREPARE" else 5
         return self.connection.request(
-            lambda rid: mode_command(rid, name, mode, settling), parse_mode_state,
+            lambda rid: mode_command(rid, name, mode, settling, observation_token), parse_mode_state,
             timeout)

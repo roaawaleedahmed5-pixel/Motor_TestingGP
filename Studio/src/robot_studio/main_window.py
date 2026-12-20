@@ -1,4 +1,9 @@
-from PySide6.QtCore import QThread, Signal, Qt
+from dataclasses import asdict
+from importlib.metadata import version
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QStandardPaths, QThread, Signal, Qt
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
     QPushButton, QMessageBox, QTabWidget, QSplitter,
@@ -9,10 +14,13 @@ from .worker import Worker
 from .modules.motor_testing.view import MotorTestingView
 from .modules.mode_testing.view import ModeTestingView
 from .modules.activity_log.view import ActivityLogView
+from .modules.experiments.session import ExperimentSession
+from .modules.experiments.view import ExperimentsView
 
 
 class MainWindow(QMainWindow):
     request = Signal(str, str, object)
+    observation_token = Signal(object)
 
     def __init__(self):
         super().__init__()
@@ -25,6 +33,13 @@ class MainWindow(QMainWindow):
         self._result = None
         self._mode_node = None
         self._motion_state = 0
+        self._capabilities = frozenset()
+        self._connection_session = None
+        self._initialized_report = None
+        self._detection_report = None
+        self._prepared_args = ()
+        root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+        self.experiments = ExperimentSession(Path(root) / "experiments")
         central = QWidget()
         layout = QVBoxLayout(central)
         row = QHBoxLayout()
@@ -47,6 +62,8 @@ class MainWindow(QMainWindow):
         self.tabs = QTabWidget()
         self.tabs.addTab(self.view, "Motor Testing")
         self.tabs.addTab(self.mode_view, "Mode Testing")
+        self.experiments_view = ExperimentsView(self.experiments, self.mode_view)
+        self.tabs.addTab(self.experiments_view, "Motor Experiments & Analysis")
         self.log = ActivityLogView()
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
@@ -61,6 +78,10 @@ class MainWindow(QMainWindow):
         self.worker = Worker()
         self.worker.moveToThread(self.thread)
         self.request.connect(self.worker.execute)
+        self.observation_token.connect(self.worker.set_observation_token)
+        self.worker.experiment_observation.connect(self.experiments.observe)
+        self.experiments_view.clear_token.connect(self._clear_capture_token)
+        self.experiments_view.end_session.connect(lambda: self._start("mode_end"))
         self.worker.completed.connect(self._completed)
         self.worker.failed.connect(self._failed)
         self.worker.log.connect(self.log.capture)
@@ -83,6 +104,7 @@ class MainWindow(QMainWindow):
         self.mode_view.start_requested.connect(lambda: self._start('mode_start'))
         self.mode_view.stop_requested.connect(lambda: self._start('mode_stop'))
         self.mode_view.settings_changed.connect(self._settings_changed)
+        self.mode_view.profile_changed.connect(self._controls)
         self._refresh_ports()
 
     def _refresh_ports(self):
@@ -115,6 +137,8 @@ class MainWindow(QMainWindow):
         self.view.save_button.setEnabled(bool(ready and self._result.phase == 1))
         self.mode_view.set_context(self._mode_node,
                                    self._connected and not self._busy)
+        self.experiments_view.set_context(self._mode_node, self._connected, self._busy,
+                                          self._motion_state, self._capabilities)
 
     def _toggle_connection(self):
         self._start("disconnect" if self._connected else "connect")
@@ -182,6 +206,7 @@ class MainWindow(QMainWindow):
             self._start("initialize_motor", (self._mode_node, settings, True))
 
     def _settings_changed(self):
+        self._controls()
         self.status.setText("Common settings match verified initialization"
                             if self.mode_view.common_settings_match() else
                             "Common settings changed; initialize again to apply.")
@@ -203,9 +228,53 @@ class MainWindow(QMainWindow):
             self.status.setText({3:"Mode running",4:"Stopping motor",5:"Test complete; drive disabled",7:"Stopped; drive disabled"}[result.state])
         self._controls()
 
+    def _clear_capture_token(self):
+        self.observation_token.emit(None)
+
+    def _finish_capture(self, state, reason):
+        if self.experiments.capturing:
+            self.experiments.finish(state, reason)
+            self._clear_capture_token()
+
+    def _begin_capture(self, args, boundary):
+        view = self.experiments_view
+        if not view.record.isChecked() or not args or self._mode_node is None:
+            return
+        token = self.experiments.begin({
+            "name": view.run_name.text().strip() or f"Mode {args[0]} regression",
+            "notes": view.notes.text(), "type": "fixed regression",
+            "node": self._mode_node, "mode": args[0],
+            "settling": asdict(args[1]) if len(args) > 1 else None,
+            "initialization": asdict(self._initialized_report) if self._initialized_report else None,
+            "requested_initialization": asdict(self.mode_view.settings()),
+            "detection": asdict(self._detection_report) if self._detection_report else None,
+            "desktop_version": version("robot-studio"), "firmware_revision": None,
+            "connection_session": self._connection_session, "protocol_version": 3,
+            "capabilities": sorted(self._capabilities),
+            "status_poll_period_ms": 250, "encoder_resolution": None, "gear_ratio": None,
+            "units": {"position": "counts", "velocity": "raw", "current": "raw", "voltage": "raw"},
+        }, boundary)
+        self.observation_token.emit(token)
+        view.follow_live()
+
     def _start(self, action, args=()):
         if self._busy:
             return
+        if action == "mode_prepare" and not self.mode_view.prepare_button.isEnabled():
+            return
+        if action == "mode_start" and not self.mode_view.start_button.isEnabled():
+            return
+        if action == "mode_prepare":
+            self._finish_capture("interrupted", "New preparation requested")
+            self._begin_capture(args, "MODE_PREPARE")
+        elif action == "mode_start":
+            if not self.experiments.capturing:
+                self._begin_capture(self._prepared_args, "MODE_START")
+            self.experiments.start_requested = True
+            self.experiments_view.record.setChecked(False)
+        elif not action.startswith("mode_"):
+            self._finish_capture("interrupted", action)
+        self.experiments.event("OPERATOR_REQUEST", action=action)
         self._busy = True
         self._active_action, self._active_args = action, tuple(args)
         if action == "mode_prepare" or not action.startswith("mode_"):
@@ -213,6 +282,10 @@ class MainWindow(QMainWindow):
         if action == "mode_prepare":
             self.mode_view.invalidate_preparation()
         if not action.startswith("mode_"):
+            self._initialized_report = None
+            self._prepared_args = ()
+            if action != "initialize_motor":
+                self._detection_report = None
             self._result = None
             self._mode_node = None
             self._motion_state = 0
@@ -223,7 +296,8 @@ class MainWindow(QMainWindow):
                              "fault_disable": "Verifying fault disable...",
                              "apply_node": "Applying address...", "save_node": "Saving parameters...",
                              "initialize_motor": "Initializing motor...", "mode_prepare": "Preparing mode...",
-                             "mode_start": "Starting mode...", "mode_stop": "Stopping mode..."}[action])
+                             "mode_start": "Starting mode...", "mode_stop": "Stopping mode...",
+                             "mode_end": "Ending motor session..."}[action])
         if action == "mode_prepare" and args and args[0] == 7:
             self.status.setText("Preparing Mode 7...")
         detail = self.status.text()
@@ -247,9 +321,13 @@ class MainWindow(QMainWindow):
         self._busy = False
         if action == "connect":
             self._connected = True
+            self._connection_session = uuid4().hex
+            self._capabilities = result
             self.status.setText("Connected to Studio firmware v3")
         elif action == "disconnect":
             self._connected = False
+            self._connection_session = None
+            self._capabilities = frozenset()
             self.status.setText("Disconnected")
         elif action == "recover_can":
             self.status.setText("CAN transport qualified; motor lock may remain; detect separately")
@@ -257,14 +335,28 @@ class MainWindow(QMainWindow):
             self.status.setText("Disable registers verified; pending-demand clearance unverified")
         elif action.startswith("mode_"):
             if action == "mode_prepare":
+                self._prepared_args = submitted_args
                 self.mode_view.mark_prepared(result, submitted_args)
+            if action == "mode_start":
+                self.experiments.event("START_ACKNOWLEDGED",
+                                       meaning="Firmware accepted request; motion unverified")
             self._mode_status(result)
+            if action == "mode_start" and result.state == 3:
+                self.status.setText("Start accepted; awaiting motor feedback")
+            if action == "mode_end":
+                self._prepared_args = ()
+                self._initialized_report = None
+                self._finish_capture("ended", result.reason)
+                if result.state == 0:
+                    self.status.setText("Motor session ended")
         elif action == "initialize_motor":
+            self._initialized_report = result
             self._motion_state = 1
             self._mode_node = result.node
             self.status.setText("Common configuration verified; drive not enabled")
         else:
             self._result = result
+            self._detection_report = result
             self._mode_node = result.node if result.phase in (0, 3) else None
             self.view.show_detection(result)
             self.status.setText({1: "Address applied; Save separately",
@@ -293,7 +385,13 @@ class MainWindow(QMainWindow):
         self._active_action, self._active_args = None, ()
         self._busy = False
         self._connected = connected
-        if connected and action in ("mode_prepare", "mode_start", "mode_stop"):
+        self.experiments.event("FAILURE", action=action, reason=message)
+        if not connected or action in ("mode_prepare", "mode_start", "mode_end"):
+            self._finish_capture("interrupted", message)
+        if not connected:
+            self._capabilities = frozenset()
+            self._connection_session = None
+        if connected and action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
             self.mode_view.invalidate_preparation()
             self.status.setText("Error: " + message)
             self.log.append_event("ERROR", action.replace("_", " ").capitalize(), message)
@@ -313,6 +411,9 @@ class MainWindow(QMainWindow):
             self.status.setText("Operation in progress; stop the motor before closing.")
             event.ignore()
             return
+        self._finish_capture("interrupted", "Studio closed")
         self.thread.quit()
         self.thread.wait()
+        if self.experiments.recorder is not None:
+            self.experiments.recorder.done.wait(2.0)
         event.accept()
