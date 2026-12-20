@@ -1,5 +1,58 @@
 # Motor Experiments & Analysis
 
+## Workstation overview
+
+**Experiment Setup** provides a fixed regression selector and mode-specific custom segment controls.
+Preview updates after an edit. Fixed Mode 1 plots absolute offsets and relative deltas as separate
+discrete series. Mode 7 custom previews include position and an estimated velocity. The preview shows
+duration, applicable travel and rate information. Custom setups are offline. The fixed regression
+controls mirror the existing motor initialization and settling settings, and capture is enabled by default.
+The shared **Activity log** can be opened from the toolbar and starts collapsed on the experiment tab.
+
+**Live Analysis & Replay** opens position and velocity together and shares time range, zoom and pan.
+The third chart can display tracking error, electrical feedback, statusword, sampling interval,
+feedback age or CAN counters. CAN counters use capture time. Event markers on the host axis use
+capture timestamps. Where a device-time plot has no event timestamp, it uses a nearby observation and
+labels the marker accordingly. The dashboard shows provenance, source, sample rate, loss and freshness
+from existing captured fields. Pause freezes charts while recording continues.
+
+**Results & Diagnostics** provides eight metric categories and a separate timestamped event table and
+shutdown view. The terminal outcome stays visible when filtering metric categories. Interval analysis
+uses host capture time, or original wall-clock offsets for imported logs. Terminal results and firmware
+diagnostic summaries always describe the full run.
+
+**Experiment History** supports sortable columns and text filtering. Select up to four runs for plot
+overlays or side-by-side results. Use the selected run preview to review settings, outcome and notes.
+The existing export, note and live configuration copy workflows are available from this table.
+
+### Offline demonstrations and log import
+
+Choose **Load demonstrations** in Experiment History to populate five clearly marked synthetic runs.
+The set includes position and velocity steps, an interpolated trajectory, a complete stream with a
+shutdown fault, and a run with sequence gaps and CAN errors. Existing copies are reused. Synthetic
+runs cannot supply a live setup and their outcomes carry no firmware authority.
+
+**Import existing log** accepts Robot Studio **Raw traffic ? Save raw** text exports with offset-aware
+ISO timestamps and protocol v3 MODE_STATE observations. Preserve the original log, original timestamp
+strings, and captured diagnostics. Multiple MODE_START requests can produce multiple history entries.
+The imported rows identify any available firmware timestamps and otherwise use elapsed wall-clock
+capture offsets. Cached feedback freshness and unavailable fields remain unknown. An export reporting
+evicted records is marked incomplete. Activity event summaries and arbitrary console text are outside
+the supported import format.
+
+### Demonstration screenshots
+
+[Experiment Setup](images/experiments/experiment-setup.png) ?
+[Live Analysis & Replay](images/experiments/live-analysis-replay.png) ?
+[Results & Diagnostics](images/experiments/results-diagnostics.png) ?
+[Experiment History](images/experiments/experiment-history.png)
+
+The layout was also rendered at 960 ? 650 logical pixels and 150% Qt scaling. To regenerate the screenshots from Studio using synthetic evidence:
+
+```powershell
+uv run python tests/render_experiment_workstation.py docs/images/experiments
+```
+
 ## Getting started
 
 Run these PowerShell commands from the repository root with Python 3.13 and uv.
@@ -12,20 +65,20 @@ uv run pytest
 uv run robot-studio
 ```
 
-Open **Motor Experiments & Analysis**. On legacy protocol v3 firmware choose **Host status snapshots** in **Live & replay**. The Tiva C build in this branch advertises firmware acquisitions during the existing handshake. The page shows which capture path is available. The existing serial, Detect, CAN recovery, and motor configuration controls are shared with the other pages.
+Open **Motor Experiments & Analysis**. On legacy protocol v3 firmware choose **Host status snapshots** in **Live Analysis & Replay**. The Tiva C build in this branch advertises firmware acquisitions during the existing handshake. The page shows which capture path is available. The existing serial, Detect, CAN recovery, and motor configuration controls are shared with the other pages.
 
 ### Fixed bench run
 
 1. Under the established secured single-actuator bench conditions, Detect in **Motor Testing** and review the detected node. Verify model, supply, calibration, load and image revision in the lab record. Put metadata unavailable from the firmware in the run notes.
-2. Use **Mode Testing** to set and verify common settings with Initialize, then review settling. In **Experiments → Setup**, choose Mode 1, 3, or 7. Use **Plot selected fixed profile** to inspect the reference. Mode 1 uses target offsets followed by relative deltas. Modes 1 and 3 have response-dependent step timing. Mode 7 has 4,800 cycles, 2 ms per cycle, four 2 s legs and 800 ms holds at both ends.
+2. Use **Mode Testing** to set and verify common settings with Initialize, then review settling. In **Experiments → Setup**, choose Mode 1, 3, or 7. Inspect the automatically updated preview before preparing. Mode 1 uses target offsets followed by relative deltas. Modes 1 and 3 have response-dependent step timing. Mode 7 has 4,800 cycles, 2 ms per cycle, four 2 s legs and 800 ms holds at both ends.
 3. Enter a run name and notes, then use **Prepare** on the experiment page for a recorded run. The **Record the next fixed regression** option also captures runs initiated from Mode Testing. Select **Start** after Prepare succeeds and the bench operator authorizes movement. Start acknowledges the request before drive enable. A change to the selected mode, settling, or common settings invalidates desktop preparation.
-4. Use **Live & replay** for host status snapshots, firmware acquisitions, or the post-disable timebase. Select the signal, use the mouse wheel or drag a rectangle to zoom, middle-drag to pan, or set a visible window. Pause freezes the chart while capture continues. Live plots retain the most recent 3,600 observations. Scatter points preserve gaps and avoid smoothing.
+4. Use **Live Analysis & Replay** for host status snapshots, firmware acquisitions, or the post-disable timebase. Select the signal, use the mouse wheel or drag a rectangle to zoom, middle-drag to pan, or set a visible window. Use the host capture range to prefill the selected-interval analysis. Pause freezes the chart while capture continues. Live plots retain the most recent 3,600 observations. Scatter points preserve gaps and avoid smoothing.
 5. Use **Stop** to request the existing firmware stop sequence and **End session** once motion has reached a terminal state. Firmware results and reasons take precedence over progress and numerical metrics. Use the established fault workflow and explicit recovery; the page issues no automatic recovery or motion retries. The software Stop request does not replace the independent bench cutoff.
-6. Review **Results & timeline** and **History**. Filter with text terms such as a node, mode, date or outcome. Select up to four runs for overlay replay or use **Open results** for an individual run. **Copy setup** fills editable controls and requires fresh preparation. **Export** copies the dataset for use in Python or MATLAB. **Add note** appends an annotation. To analyze an interval, enter its start and end on the host capture timebase in Results. The revised metrics are saved as a separate JSON file.
+6. Review **Results & Diagnostics** and **Experiment History**. Filter with text terms such as a node, mode, date or outcome. Select up to four runs for overlay replay or use **Open results** for an individual run. **Copy setup** fills editable controls and requires fresh preparation. **Export** copies the dataset for use in Python or MATLAB. **Add note** appends an annotation. To analyze an interval, enter its start and end on the host capture timebase in Results. The revised metrics are saved as a separate JSON file.
 
 ### Offline custom profiles
 
-The editor accepts bounded JSON in native units. Mode 1 accepts `absolute`, `previous_target`, or `experiment_start`, integer position counts, and a planning dwell in milliseconds. Mode 3 accepts signed velocity raw units, step duration, and an optional bounded linear ramp duration. Mode 7 accepts smoothstep segment targets in counts at even millisecond intervals with a 2 ms minimum. CSV import uses the exact header `time_ms,position_counts`, with the first point at 0 ms and strictly increasing even times. Preview validation checks register representations, profile size, duration and position travel. Estimated peaks describe the preview. These profiles are offline while independent actuator-specific envelopes are unavailable. No custom authorization or upload command is advertised.
+The editor accepts bounded segments in native units. Mode 1 accepts Absolute, Previous target, or Experiment start, integer position counts, and a planning dwell in milliseconds. Mode 3 accepts signed velocity raw units, step duration, and an optional bounded linear ramp duration. Mode 7 accepts smoothstep segment targets in counts at even millisecond intervals with a 2 ms minimum. CSV import uses the exact header `time_ms,position_counts`, with the first point at 0 ms and strictly increasing even times. Preview validation checks register representations, profile size, duration and position travel. Estimated peaks describe the preview. These profiles are offline while independent actuator-specific envelopes are unavailable. No custom authorization or upload command is advertised.
 
 ## Architecture and data format
 
@@ -80,7 +133,7 @@ Local ARM GCC 14.3.1 built both images against TivaWare 2.2.0.295. The base imag
 | Feature | 96,172 B | 2,172 B | 4,968 B | 98,344 B |
 | Difference | +2,424 B | 0 B | +120 B | +2,424 B |
 
-The 127-character optional frame is 129 bytes with CRLF. With the existing 250 ms poll this is at most 516 B/s of sample TX overhead. The firmware also enforces a 5 Hz ceiling, which corresponds to 645 B/s of frames if the same transport were polled faster. A 115200 baud 8N1 link has a nominal capacity of 11,520 bytes/s per direction. Existing replies, Tiva queue residency, diagnostics and physical link timing still require on-target measurement. Host tests cover framing, optional saturation, sequence loss, Stop, MCU-reset handling, invalid profiles and recording recovery. The four original portable C programs and the new observation test passed. The separate standalone V5 image also built. The desktop suite passed 53 tests including all 4,800 C/Python reference comparisons.
+The 127-character optional frame is 129 bytes with CRLF. With the existing 250 ms poll this is at most 516 B/s of sample TX overhead. The firmware also enforces a 5 Hz ceiling, which corresponds to 645 B/s of frames if the same transport were polled faster. A 115200 baud 8N1 link has a nominal capacity of 11,520 bytes/s per direction. Existing replies, Tiva queue residency, diagnostics and physical link timing still require on-target measurement. Host tests cover framing, optional saturation, sequence loss, Stop, MCU-reset handling, invalid profiles and recording recovery. The four original portable C programs and the new observation test passed. The separate standalone V5 image also built. The desktop suite passed 57 tests including offscreen GUI workflows, historical log import and all 4,800 C/Python reference comparisons.
 
 ### Separate flashing procedure
 
