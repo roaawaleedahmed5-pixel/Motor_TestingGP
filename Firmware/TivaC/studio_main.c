@@ -21,7 +21,7 @@ static char rx_line[64];
 static unsigned rx_len;
 static bool rx_overflow;
 
-static void poll_uart_rx(void)
+static void poll_uart_ingress(void)
 {
     int c = 0;
     for (unsigned i = 0; i < 64U && tiva_uart_getc(&c); ++i) {
@@ -45,6 +45,11 @@ static void poll_uart_rx(void)
             rx_overflow = true;
         }
     }
+}
+
+static void poll_uart(void)
+{
+    poll_uart_ingress();
     /* RX (including Stop) stays first; TX work is bounded and never waits. */
     tiva_uart_tx_poll();
 }
@@ -66,7 +71,8 @@ static bool observation_output(const char *line)
 int main(void)
 {
     MotorServicePlatform platform = tiva_platform_init();
-    tiva_set_uart_poll(poll_uart_rx);
+    tiva_set_uart_poll(poll_uart);
+    tiva_set_uart_ingress(poll_uart_ingress);
     if (!motor_service_init(&platform)) {
         puts("STUDIO_INIT_ERROR");
         fflush(stdout);
@@ -78,7 +84,7 @@ int main(void)
     fflush(stdout);
 
     for (;;) {
-        poll_uart_rx();
+        poll_uart();
         if (queue_fault) {
             if (motor_service_realtime()) motor_service_signal_stop();
             (void)motor_service_mode_end();
@@ -100,6 +106,7 @@ int main(void)
             studio_dispatch(cmd.text);
             if (realtime) motor_service_note_dispatch(platform.now_us() - started);
         }
+        if (!cmd_count && !queue_fault) studio_observation_poll();
         motor_service_idle();
         if (!motor_service_realtime()) platform.wait();
     }

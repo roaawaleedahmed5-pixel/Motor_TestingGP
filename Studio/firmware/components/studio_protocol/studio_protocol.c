@@ -13,9 +13,18 @@ void studio_set_realtime_output(bool (*enqueue)(const char *))
 }
 
 static bool (*observation_output)(const char *);
-static uint32_t observation_token, observation_sequence;
-static uint16_t observation_drops;
+static uint32_t observation_token, observation_sequence, finished_token;
+static uint16_t observation_drops, slot_waits, superseded, uart_rejected;
 static int64_t next_observation_us;
+static bool summary_pending;
+static const uint8_t observation_widths[]={8,8,2,2,2,4,8,8,8,8,8,8,8,8,4,4,4,8,4};
+static struct {
+    MotorObservation sample;
+    uint32_t sequence, fields[sizeof observation_widths];
+    unsigned offset, field;
+    bool active;
+    char line[128];
+} pending_observation;
 
 void studio_set_observation_output(bool (*enqueue_optional)(const char *))
 {
@@ -38,49 +47,95 @@ static uint32_t age_us(int64_t now, int64_t acquired)
     return (uint32_t)(now-acquired);
 }
 
-static void send_observation(uint32_t token)
+static void increment(uint16_t *counter)
 {
-    MotorObservation s;
-    if (!observation_output || !token || !motor_service_observation(&s)) return;
-    if (s.now_us<next_observation_us) return;
-    next_observation_us=s.now_us+200000;
-    if (observation_token!=token) {
-        observation_sequence=0;
-        observation_drops=0;
-        observation_token=token;
-    }
-    if (!motor_service_observation_slot(s.now_us)) {
-        ++observation_sequence;
-        if (observation_drops!=UINT16_MAX) ++observation_drops;
-        return;
-    }
-    char line[136]="STUDIO_TEL,1,";
-    char *p=line+sizeof("STUDIO_TEL,1,")-1U;
-    hex_field(&p,token,8); hex_field(&p,observation_sequence++,8);
-    hex_field(&p,s.node,2); hex_field(&p,s.mode,2); hex_field(&p,s.state,2);
-    hex_field(&p,s.step,4);
-    hex_field(&p,(uint32_t)((uint64_t)s.now_us>>32),8);
-    hex_field(&p,(uint32_t)s.now_us,8);
-    hex_field(&p,age_us(s.now_us,s.position_us),8);
-    hex_field(&p,age_us(s.now_us,s.velocity_us),8);
-    hex_field(&p,age_us(s.now_us,s.status_us),8);
-    hex_field(&p,age_us(s.now_us,s.voltage_us),8);
-    hex_field(&p,age_us(s.now_us,s.reference_us),8);
-    hex_field(&p,(uint32_t)s.position,8); hex_field(&p,(uint16_t)s.velocity,4);
-    hex_field(&p,s.statusword,4); hex_field(&p,s.voltage,4);
-    hex_field(&p,(uint32_t)s.reference,8);
-    hex_field(&p,observation_drops,4);
-    *p=0;
-    if (!observation_output(line) && observation_drops!=UINT16_MAX) ++observation_drops;
+    if (*counter!=UINT16_MAX) ++*counter;
 }
 
-static void finish_observation(uint32_t token)
+static void drop_observation(uint16_t *cause)
 {
-    if (!observation_output || !token || token!=observation_token) return;
-    char line[100];
-    (void)snprintf(line,sizeof line,"STUDIO_TEL_END,token=%" PRIu32 ",attempted=%" PRIu32 ",dropped=%u",
-                   token,observation_sequence,(unsigned)observation_drops);
-    if (observation_output(line)) observation_token=0;
+    increment(cause);
+    increment(&observation_drops);
+    pending_observation.active=false;
+}
+
+static void send_observation(uint32_t token, bool terminal)
+{
+    if (!observation_output || !token || token==finished_token) return;
+    if (observation_token!=token) {
+        observation_sequence=0;
+        observation_drops=slot_waits=superseded=uart_rejected=0;
+        next_observation_us=0;
+        pending_observation.active=false;
+        summary_pending=false;
+        observation_token=token;
+    }
+    if (summary_pending) return;
+    MotorObservation s;
+    if (motor_service_observation(&s) && (terminal || s.now_us>=next_observation_us)) {
+        if (pending_observation.active) drop_observation(&superseded);
+        next_observation_us=s.now_us+200000;
+        pending_observation.sample=s;
+        pending_observation.sequence=observation_sequence++;
+        pending_observation.active=true;
+        pending_observation.field=0;
+        pending_observation.offset=0;
+    }
+    summary_pending=terminal;
+}
+
+static void start_observation_frame(void)
+{
+    const MotorObservation *s=&pending_observation.sample;
+    const uint32_t fields[]={
+        observation_token,pending_observation.sequence,s->node,s->mode,s->state,s->step,
+        (uint32_t)((uint64_t)s->now_us>>32),(uint32_t)s->now_us,
+        age_us(s->now_us,s->position_us),age_us(s->now_us,s->velocity_us),
+        age_us(s->now_us,s->status_us),age_us(s->now_us,s->voltage_us),
+        age_us(s->now_us,s->reference_us),(uint32_t)s->position,(uint16_t)s->velocity,
+        s->statusword,s->voltage,(uint32_t)s->reference,observation_drops
+    };
+    memcpy(pending_observation.fields,fields,sizeof fields);
+    memcpy(pending_observation.line,"STUDIO_TEL,1,",sizeof("STUDIO_TEL,1,")-1U);
+    pending_observation.offset=sizeof("STUDIO_TEL,1,")-1U;
+}
+
+void studio_observation_poll(void)
+{
+    if (pending_observation.active) {
+        if (!motor_service_observation_slot()) {
+            increment(&slot_waits);
+            return;
+        }
+        if (!pending_observation.offset) {
+            start_observation_frame();
+            return;
+        }
+        unsigned i=pending_observation.field;
+        if (i==sizeof observation_widths) {
+            if (observation_output(pending_observation.line)) pending_observation.active=false;
+            else drop_observation(&uart_rejected);
+            return;
+        }
+        /* At most four fields per scheduler opportunity. UART enqueue is a
+         * separate opportunity and all formatting uses the stored acquisition. */
+        char *out=pending_observation.line+pending_observation.offset;
+        for (unsigned n=0; n<4 && i<sizeof observation_widths; ++n,++i)
+            hex_field(&out,pending_observation.fields[i],observation_widths[i]);
+        *out=0;
+        pending_observation.field=i;
+        pending_observation.offset=(unsigned)(out-pending_observation.line);
+    } else if (summary_pending && !motor_service_realtime()) {
+        char *line=pending_observation.line;
+        (void)snprintf(line,sizeof pending_observation.line,"STUDIO_TEL_END,token=%" PRIu32 ",attempted=%" PRIu32
+                       ",dropped=%u,slot_wait=%u,superseded=%u,uart_rejected=%u",
+                       observation_token,observation_sequence,(unsigned)observation_drops,
+                       (unsigned)slot_waits,(unsigned)superseded,(unsigned)uart_rejected);
+        if (observation_output(line)) {
+            finished_token=observation_token;
+            summary_pending=false;
+        }
+    }
 }
 
 static bool decimal(const char **p, uint32_t *value)
@@ -137,7 +192,7 @@ void studio_dispatch(const char *line)
                 s.position,s.velocity,s.statusword,s.reason);
         }
         if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
-        else if(!e && status) send_observation(token);
+        else if(!e && status) send_observation(token,false);
         return;
     }
     if (apply || save || init || prepare || fault_disable) {
@@ -195,10 +250,7 @@ void studio_dispatch(const char *line)
                 s.position,s.velocity,s.statusword,s.reason);
         }
         fflush(stdout);
-        if (!e && status && token) {
-            if(s.state==5 || s.state==6 || s.state==7) finish_observation(token);
-            else send_observation(token);
-        }
+        if (!e && status) send_observation(token,s.state==5 || s.state==6 || s.state==7);
         return;
     }
     if (!init) {

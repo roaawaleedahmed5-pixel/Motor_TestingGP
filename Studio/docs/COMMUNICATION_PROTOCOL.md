@@ -179,7 +179,7 @@ STUDIO_CAP,3,<HELLO-request-id>,MODE_OBSERVE1
 MODE_STATUS,<request-id>,<observation-token>
 STUDIO,3,<request-id>,MODE_STATE,...
 STUDIO_TEL,1,<fixed-width hex payload>
-STUDIO_TEL_END,token=<token>,attempted=<decimal>,dropped=<decimal>
+STUDIO_TEL_END,token=<token>,attempted=<decimal>,dropped=<decimal>,slot_wait=<decimal>,superseded=<decimal>,uart_rejected=<decimal>
 ```
 
 Only a capable host sends the optional third STATUS field. The token is a
@@ -198,7 +198,7 @@ optional frame uses a fixed-width lowercase hex payload with no delimiters.
 | Velocity | 4 | Signed drive raw velocity, two's complement |
 | Statusword, voltage | 4 each | Unsigned native register values |
 | Reference | 8 | Mode 1 drive target in counts, Mode 3 verified setpoint in raw units, or Mode 7 preceding confirmed SYNC position in counts. Signed two's complement |
-| Prior drops | 4 | Saturating count of previous timing-budget and optional enqueue drops |
+| Prior drops | 4 | Saturating count of snapshots superseded before emission or refused by optional enqueue |
 
 In Modes 1 and 3 each SDO field carries its own firmware transaction completion
 timestamp, with no implied simultaneous sampling. Mode 7 uses existing TPDO4
@@ -208,8 +208,16 @@ known at measurement time. The firmware sends a terminal export summary on an
 extended status response when available. An interrupted link can lose both the
 last sample and that summary.
 
-The UART path has no optional blocking writes. Optional formatting checks a
-margin before the next Mode 7 release lead. Optional enqueue refuses when a
+Initialized, prepared, completed, stopped and eligible fault snapshots reuse
+existing acquisitions. Their ages continue to increase when the drive is
+stationary and no new acquisition occurred. Mode zero denotes an initialized
+session with no prepared mode. Receivers can ignore unsupported optional states.
+
+Optional output is nonblocking. The shared protocol holds one pending snapshot and
+checks the next Mode 7 release margin before each formatting slice and enqueue.
+The extension to the terminal summary counts skipped opportunities separately
+from dropped snapshots. The Tiva adapter services command ingress while synchronous
+diagnostic TX waits for space. Dispatch remains on the single owner. Optional enqueue refuses when a
 command remains queued or reserved reply capacity would be consumed. The Tiva
 owner still processes ingress before the existing bounded TX service.
 Optional drops do not signal Stop. Failure to queue an ordinary real-time reply

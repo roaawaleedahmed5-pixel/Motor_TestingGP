@@ -41,7 +41,7 @@ typedef struct {
     int64_t rx_us;
 } RxSlot;
 
-static TivaUartPollFn uart_poll_fn;
+static TivaUartPollFn uart_poll_fn, uart_ingress_fn;
 static uint32_t last_timer_tick;
 static uint64_t accum_ticks;
 
@@ -56,6 +56,7 @@ static unsigned prev_lec = 7U, prev_err = 0U;
 static unsigned last_sts, last_err;
 
 void tiva_set_uart_poll(TivaUartPollFn fn) { uart_poll_fn = fn; }
+void tiva_set_uart_ingress(TivaUartPollFn fn) { uart_ingress_fn = fn; }
 
 bool tiva_uart_getc(int *ch)
 {
@@ -126,10 +127,20 @@ void tiva_uart_tx_poll(void)
 /* Ordinary synchronous output (including terminal diagnostics) must follow,
  * not overtake, queued real-time replies. The live MODE_STATE path uses only
  * enqueue/poll, never this blocking path. */
+static void uart_tx_sync_byte(unsigned char byte)
+{
+    /* Stdout is line-preserving and used outside the timed stream. Drain RX
+     * while the FIFO shifts out bytes. This callback never dispatches or
+     * writes UART, so it cannot recurse or overtake the current output. */
+    while (!UARTCharPutNonBlocking(UART0_BASE, byte)) {
+        if (uart_ingress_fn) uart_ingress_fn();
+    }
+}
+
 static void uart_tx_flush_queued(void)
 {
     while (uart_tx_count) {
-        UARTCharPut(UART0_BASE, uart_tx_ring[uart_tx_tail]);
+        uart_tx_sync_byte(uart_tx_ring[uart_tx_tail]);
         uart_tx_pop();
     }
 }
@@ -137,7 +148,7 @@ static void uart_tx_flush_queued(void)
 void tiva_uart_putc(char c)
 {
     uart_tx_flush_queued();
-    UARTCharPut(UART0_BASE, (unsigned char)c);
+    uart_tx_sync_byte((unsigned char)c);
 }
 
 int _write(int fd, const char *ptr, int len)
@@ -145,8 +156,8 @@ int _write(int fd, const char *ptr, int len)
     (void)fd;
     uart_tx_flush_queued();
     for (int i = 0; i < len; ++i) {
-        if (ptr[i] == '\n') UARTCharPut(UART0_BASE, '\r');
-        UARTCharPut(UART0_BASE, (unsigned char)ptr[i]);
+        if (ptr[i] == '\n') uart_tx_sync_byte('\r');
+        uart_tx_sync_byte((unsigned char)ptr[i]);
     }
     return len;
 }

@@ -134,6 +134,11 @@ static struct {
 
 static int64_t now(void) { return platform.now_us(); }
 
+static MotorObservation mode_observation;
+static bool capture_initialization;
+static int32_t signed32(uint32_t value);
+static int32_t signed16(uint32_t value);
+
 static const char *lock(const char *reason)
 {
     diagnostic_epoch=false;
@@ -697,6 +702,22 @@ static const char *init_read(void *context, uint16_t index, uint8_t sub,
     for(unsigned attempt=0;;++attempt) {
         bool eligible=init_recovery_scope(o) && !lock_reason && !sdo_uncertain;
         const char *e=exchange_sub(o,index,sub,width,false,value,false,false);
+        if(!e && capture_initialization && sub==0) {
+            /* Use the actual completion time of existing initialization SDOs. */
+            if(index==0x6064 && width==4) {
+                mode_observation.position=signed32(*value);
+                mode_observation.position_us=now();
+            } else if(index==0x606c && width==2) {
+                mode_observation.velocity=signed16(*value);
+                mode_observation.velocity_us=now();
+            } else if(index==0x6041 && width==2) {
+                mode_observation.statusword=(uint16_t)*value;
+                mode_observation.status_us=now();
+            } else if(index==0x6079 && width==2) {
+                mode_observation.voltage=(uint16_t)*value;
+                mode_observation.voltage_us=now();
+            }
+        }
         if(!e || !eligible || strcmp(e,"SDO_TX"))
             return e;
         CanFrame request={0};
@@ -871,7 +892,11 @@ const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *
                       .configure=init_configure, .preoperational=init_preoperational,
                       .restore_heartbeat=init_restore_heartbeat,
                       .pause=init_pause, .nmt=init_nmt};
+    mode_observation=(MotorObservation){0};
+    capture_initialization=true;
     e = motor_initialization_run(&io, expected, settings, result);
+    capture_initialization=false;
+    if(e) mode_observation=(MotorObservation){0};
     if(o->init_ack_recoveries)
         printf("INIT_ACK_RECOVERY,END,node=%u,used=%u,result=%s\n",
                (unsigned)expected,o->init_ack_recoveries,e?e:"INITIALIZED");
@@ -975,34 +1000,40 @@ static const char *mode_wr(uint16_t idx,uint8_t width,uint32_t value)
     const char *e = exchange_sub(&test.obs,idx,0,width,true,&value,false,false);
     return e ? e : mode_eq(idx,0,width,value);
 }
-static MotorObservation mode_observation;
 static int32_t m7_feedback_reference;
 static int64_t m7_feedback_reference_us;
 
-bool motor_service_observation_slot(int64_t snapshot_us)
+bool motor_service_observation_slot(void)
 {
-    /* Optional formatting is skipped near the next existing release lead.
-     * The margin is a development budget, not a timing qualification. */
+    /* One bounded formatting slice or enqueue, after mandatory dispatch.
+     * The scheduler's release and late limits are independent of this budget. */
     return !motor_service_realtime() ||
-        test.m7.release-snapshot_us >= MOTION_RELEASE_LEAD_US+110;
+        test.m7.release-now() >= MOTION_RELEASE_LEAD_US+55;
 }
 
 bool motor_service_observation(MotorObservation *out)
 {
-    if (!test.heartbeat || !test.obs.node ||
-        (test.status.state!=MODE_RUNNING && test.status.state!=MODE_STOPPING)) return false;
-    if (test.status.mode==7 && test.stage==2) {
-        if (!test.m7.cycles || test.m7.pending || !test.m7.reply_us) return false;
-        *out=(MotorObservation){
-            .position=test.m7.actual,.statusword=test.m7.statusword,
-            .position_us=test.m7.reply_us,.status_us=test.m7.reply_us,
-            .velocity=mode_observation.velocity,.velocity_us=mode_observation.velocity_us,
-            .reference=m7_feedback_reference,.reference_us=m7_feedback_reference_us
-        };
-    } else if (test.status.mode==1 || test.status.mode==3) {
-        *out=mode_observation;
-        if (!out->position_us) return false;
-    } else return false;
+    /* Stationary monitoring is read-only. Publish only already acquired,
+     * timestamped readbacks, with their original ages. No polling SDOs. */
+    if (!test.obs.node || test.status.state==MODE_OFF) return false;
+    if (!test.heartbeat && test.status.state!=MODE_FAULT && test.status.state!=MODE_STOPPED &&
+        test.status.state!=MODE_COMPLETE) return false;
+    *out=mode_observation;
+    if (test.status.mode==7 && test.m7.cycles && !test.m7.pending &&
+        test.m7.reply_us>out->position_us) {
+        out->position=test.m7.actual;
+        out->statusword=test.m7.statusword;
+        out->position_us=test.m7.reply_us;
+        out->status_us=test.m7.reply_us;
+        if (motor_service_realtime()) {
+            out->reference=m7_feedback_reference;
+            out->reference_us=m7_feedback_reference_us;
+            out->voltage_us=0; /* no active SDO voltage sampling in Mode 7 */
+        }
+    }
+    if (!out->position_us && !out->velocity_us) return false;
+    if (test.status.state!=MODE_RUNNING && test.status.state!=MODE_STOPPING)
+        out->reference_us=0;
     out->node=test.obs.node;
     out->mode=test.status.mode;
     out->state=test.status.state;

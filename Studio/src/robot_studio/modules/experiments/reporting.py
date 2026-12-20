@@ -65,6 +65,7 @@ def report_rows(manifest, metrics):
     can = metrics.get("can") or {}
     hold = diagnostics.get("MODE7_FINAL_HOLD") or {}
     shutdown = metrics.get("shutdown") or {}
+    export = metrics.get("firmware_export") or {}
     mode = manifest.get("mode")
     historical = manifest.get("provenance") == "historical activity"
 
@@ -122,6 +123,10 @@ def report_rows(manifest, metrics):
         ("Dataset quality", "Host status rate", (metrics.get("host_status_sampling") or {}).get("observed_hz"), "Hz", "Receive timing of status snapshots"),
         ("Dataset quality", "Observed sequence gaps", sequence_gaps(manifest, metrics) if sequence_gaps(manifest, metrics) is not None else UNKNOWN, "samples", "Gaps between retained sequence numbers"),
         ("Dataset quality", "Source sample loss", UNKNOWN if historical else sequence_gaps(manifest, metrics), "samples", "Historical exports may omit samples outside the retained sequence"),
+        ("Dataset quality", "Firmware observation drops", number(export.get("dropped")), "frames", "Controller-confirmed total for this observation token"),
+        ("Dataset quality", "Observation slot deferrals", number(export.get("slot_wait")), "opportunities", "A skipped formatting opportunity is not a lost observation"),
+        ("Dataset quality", "Superseded observations", number(export.get("superseded")), "frames", "Newer observations replaced pending snapshots"),
+        ("Dataset quality", "Optional UART rejections", number(export.get("uart_rejected")), "frames", "Optional output declined by transport"),
         ("Dataset quality", "Feedback freshness", metrics.get("feedback_freshness") or UNKNOWN, "", "Freshness of retained observations"),
         ("Dataset quality", "Host status observation span", metrics.get("host_observation_span_s"), "s", "First to last retained status snapshot"),
         ("Dataset quality", "Synthetic sample rate", (metrics.get("synthetic_sampling") or {}).get("observed_hz")

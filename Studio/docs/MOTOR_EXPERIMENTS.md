@@ -1,5 +1,7 @@
 # Motor Experiments & Analysis
 
+[Phase 1 incident analysis, validation and qualification gates](MOTOR_EXPERIMENTS_PHASE1.md)
+
 ## Workstation overview
 
 **Experiment Setup** provides a fixed regression selector and mode-specific custom segment controls.

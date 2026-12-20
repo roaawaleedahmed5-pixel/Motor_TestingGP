@@ -71,7 +71,7 @@ typedef struct {
     int64_t now_us, position_us, velocity_us, status_us, voltage_us, reference_us;
 } MotorObservation;
 bool motor_service_observation(MotorObservation *out);
-bool motor_service_observation_slot(int64_t snapshot_us);
+bool motor_service_observation_slot(void);
 /* Thread-safe notification only: UART ingress never touches CAN. */
 void motor_service_signal_stop(void);
 /* True only between live 2 ms interpolation cycles; single CAN owner. */
