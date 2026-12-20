@@ -80,7 +80,7 @@ Local ARM GCC 14.3.1 built both images against TivaWare 2.2.0.295. The base imag
 | Feature | 96,172 B | 2,172 B | 4,968 B | 98,344 B |
 | Difference | +2,424 B | 0 B | +120 B | +2,424 B |
 
-The 127-character optional frame is 129 bytes with CRLF. With the existing 250 ms poll this is at most 516 B/s of sample TX overhead. The firmware also enforces a 5 Hz ceiling, which corresponds to 645 B/s of frames if the same transport were polled faster. A 115200 baud 8N1 link has a nominal capacity of 11,520 bytes/s per direction. Existing replies, Tiva queue residency, diagnostics and physical link timing still require on-target measurement. Host tests cover framing, optional saturation, sequence loss, Stop, MCU-reset handling, invalid profiles and recording recovery. The four original portable C programs and the new observation test passed. The desktop suite passed 52 tests including all 4,800 C/Python reference comparisons.
+The 127-character optional frame is 129 bytes with CRLF. With the existing 250 ms poll this is at most 516 B/s of sample TX overhead. The firmware also enforces a 5 Hz ceiling, which corresponds to 645 B/s of frames if the same transport were polled faster. A 115200 baud 8N1 link has a nominal capacity of 11,520 bytes/s per direction. Existing replies, Tiva queue residency, diagnostics and physical link timing still require on-target measurement. Host tests cover framing, optional saturation, sequence loss, Stop, MCU-reset handling, invalid profiles and recording recovery. The four original portable C programs and the new observation test passed. The separate standalone V5 image also built. The desktop suite passed 53 tests including all 4,800 C/Python reference comparisons.
 
 ### Separate flashing procedure
 

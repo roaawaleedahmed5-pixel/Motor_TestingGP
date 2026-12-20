@@ -236,3 +236,26 @@ def test_portable_wire_and_preview_against_c(tmp_path):
                     "-o", str(executable)], check=True)
     lines = subprocess.check_output([str(executable)], text=True).splitlines()
     assert lines[1:3] == ["STUDIO_CAP,3,11,MODE_OBSERVE1", "STUDIO,3,11,READY"]
+
+
+def test_connected_status_failure_seals_capture(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from robot_studio.main_window import MainWindow
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        window.experiments.begin(
+            {"node": 5, "mode": 3, "name": "Status failure", "type": "fixed regression"}, "MODE_START")
+        recorder = window.experiments.recorder
+        window._failed("mode_status", "MODE_STATUS failed", True)
+        assert not window.experiments.capturing
+        assert recorder.done.wait(3)
+        manifest = json_file(recorder.path / "manifest.json")
+        assert manifest["capture_state"] == "incomplete"
+        assert manifest["firmware_result"]["reason"] == "MODE_STATUS failed"
+    finally:
+        window.close()
+        app.processEvents()

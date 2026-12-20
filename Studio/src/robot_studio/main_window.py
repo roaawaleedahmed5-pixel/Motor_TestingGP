@@ -386,7 +386,7 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._connected = connected
         self.experiments.event("FAILURE", action=action, reason=message)
-        if not connected or action in ("mode_prepare", "mode_start", "mode_end"):
+        if not connected or action in ("mode_prepare", "mode_start", "mode_status", "mode_end"):
             self._finish_capture("interrupted", message)
         if not connected:
             self._capabilities = frozenset()
