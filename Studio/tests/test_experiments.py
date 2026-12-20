@@ -223,13 +223,14 @@ def test_portable_wire_and_preview_against_c(tmp_path):
         'for (unsigned i=0;i<motion_profile_total_cycles(&p);++i) '
         'printf("%ld\\n",(long)motion_profile_offset(&p,i)); return 0; }\n'
     )
-    executable = tmp_path / "check.exe"
+    executable = tmp_path / "check_profile.exe"
     subprocess.run([compiler, "-std=gnu99", f"-I{motor / 'include'}", str(vector),
                     str(motor / "motion_profile.c"), "-o", str(executable)], check=True)
     generated = subprocess.check_output([str(executable)], text=True)
     assert [int(line) for line in generated.splitlines()] == [
         mode7_regression_offset(cycle) for cycle in range(4800)]
 
+    executable = tmp_path / "check_wire.exe"
     subprocess.run([compiler, "-std=gnu99", "-D__USE_MINGW_ANSI_STDIO=1",
                     f"-I{motor / 'include'}", f"-I{wire / 'include'}", f"-I{studio.parent / 'CANComm'}",
                     str(studio / "tests/test_studio_observation.c"), str(wire / "studio_protocol.c"),

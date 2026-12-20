@@ -1,27 +1,76 @@
-"""Integrated fixed-run capture, offline setup, results and history."""
+"""Motor Experiments & Analysis workspace."""
 import csv
 import json
-from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
+from time import monotonic_ns
+from uuid import uuid4
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
+from PySide6.QtCore import QItemSelectionModel, QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QHBoxLayout,
-    QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QPlainTextEdit,
-    QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QVBoxLayout, QWidget,
+    QAbstractItemView, QCheckBox, QComboBox, QFileDialog, QFormLayout, QGridLayout,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QPlainTextEdit,
+    QPushButton, QScrollArea, QSpinBox, QSplitter, QTabWidget, QTableWidget,
+    QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import storage
-from .plot import Plot
+from . import datasets, reporting, storage
+from .plot import MEASURED, REFERENCE, Plot
 from .profiles import preview, regression_profile, waypoint_csv
+from .segment_editor import SegmentEditor
 
-SIGNALS = {
+MEASURES = {
     "Position (counts)": ("actual_position", "reference_position", "position_time_us"),
     "Velocity (raw)": ("actual_velocity", "reference_velocity", "velocity_time_us"),
-    "Voltage (raw)": ("voltage_raw", None, "voltage_time_us"),
     "Current (raw)": ("current_raw", None, None),
+    "Voltage (raw)": ("voltage_raw", None, "voltage_time_us"),
     "Statusword": ("statusword", None, "status_time_us"),
 }
+EXAMPLES = {
+    1: [{"target": 1000, "duration_ms": 1500, "reference": "absolute"},
+        {"target": 200, "duration_ms": 1000, "reference": "previous_target"}],
+    3: [{"target": 30, "duration_ms": 2000, "ramp_ms": 650}, {"target": 0, "duration_ms": 1500, "ramp_ms": 650}],
+    7: [{"target": 1000, "duration_ms": 1800}, {"target": -500, "duration_ms": 2000},
+        {"target": 0, "duration_ms": 1600}],
+}
+
+
+def button(text, action):
+    widget = QPushButton(text)
+    widget.clicked.connect(action)
+    return widget
+
+
+def label(text=""):
+    widget = QLabel(text)
+    widget.setWordWrap(True)
+    return widget
+
+
+def table(headers):
+    widget = QTableWidget(0, len(headers))
+    widget.setHorizontalHeaderLabels(headers)
+    widget.verticalHeader().hide()
+    widget.setAlternatingRowColors(True)
+    widget.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+    widget.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+    widget.horizontalHeader().setStretchLastSection(True)
+    return widget
+
+
+def put_rows(widget, rows):
+    rows = list(rows)
+    widget.setRowCount(len(rows))
+    for row, values in enumerate(rows):
+        for column, value in enumerate(values):
+            item = QTableWidgetItem()
+            if type(value) in (int, float):
+                item.setData(Qt.ItemDataRole.DisplayRole, value)
+            else:
+                item.setText(reporting.display(value))
+            widget.setItem(row, column, item)
 
 
 class ExperimentsView(QWidget):
@@ -32,364 +81,826 @@ class ExperimentsView(QWidget):
         super().__init__()
         self.session = session
         self.mode_view = mode_view
-        self._plot_revision = 0
-        self._drawn_revision = None
-        self._offline_revision = 0
         self._replays = []
+        self._reports = []
         self._last_recorder = None
         self._selection_path = None
-
+        self._context = (None, False, False, 0, set())
+        self._plot_revision = 0
+        self._drawn = None
+        self._drafts = {}
+        self._setup_mode = 0
+        self._job = None
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="experiment-offline")
         layout = QVBoxLayout(self)
-        self.context = QLabel()
-        self.context.setWordWrap(True)
-        self.notice = QLabel()
-        self.notice.setWordWrap(True)
+        self.context, self.notice = label(), label()
+        self.notice.hide()
         layout.addWidget(self.context)
         layout.addWidget(self.notice)
         self.tabs = QTabWidget()
         layout.addWidget(self.tabs)
-        self._build_setup()
-        self._build_live()
-        self._build_results()
-        self._build_history()
+        self._setup()
+        self._live()
+        self._results()
+        self._history()
         self.mode_view.mode.currentIndexChanged.connect(self._sync_mode)
+        self._change_profile()
         self._sync_mode()
         self._load_history()
-        self._timer = QTimer(self)
-        self._timer.setInterval(250)
+        self._timer = QTimer(self, interval=250)
         self._timer.timeout.connect(self._refresh)
         self._timer.start()
 
-    def _build_setup(self):
-        self.setup = QWidget()
-        layout = QVBoxLayout(self.setup)
-        configuration = QWidget()
-        setup = QVBoxLayout(configuration)
-        form = QFormLayout()
+    def _message(self, text):
+        self.notice.setText(text)
+        self.notice.setVisible(bool(text))
+
+    def _setup(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        bar = QHBoxLayout()
+        self.kind = QComboBox()
+        for name, mode in (("Fixed regression", 0), ("Custom position", 1), ("Custom velocity", 3),
+                           ("Custom interpolated position", 7)):
+            self.kind.addItem(name, mode)
+        self.qualification = label()
+        bar.addWidget(QLabel("Experiment type"))
+        bar.addWidget(self.kind, 1)
+        bar.addWidget(self.qualification, 1)
+        layout.addLayout(bar)
+        content = QWidget()
+        options = QVBoxLayout(content)
+        self.fixed = QWidget()
+        form = QFormLayout(self.fixed)
+        form.setContentsMargins(0, 0, 0, 0)
         form.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.mode = QComboBox()
         for index in range(self.mode_view.mode.count()):
             self.mode.addItem(self.mode_view.mode.itemText(index), self.mode_view.mode.itemData(index))
         self.mode.currentIndexChanged.connect(self.mode_view.mode.setCurrentIndex)
-        form.addRow("Fixed regression", self.mode)
-        self.record = QCheckBox("Record the next fixed regression")
-        self.run_name = QLineEdit()
-        self.run_name.setMaxLength(100)
-        self.notes = QLineEdit()
-        self.notes.setMaxLength(1000)
+        self.record = QCheckBox("Record experiments")
+        self.record.setChecked(True)
+        self.run_name, self.notes = QLineEdit(maxLength=100), QLineEdit(maxLength=1000)
+        form.addRow("Mode", self.mode)
         form.addRow(self.record)
         form.addRow("Run name", self.run_name)
-        form.addRow("Notes and load condition", self.notes)
-        setup.addLayout(form)
-        controls = QHBoxLayout()
-        self.prepare = QPushButton("Prepare")
-        self.start = QPushButton("Start")
-        self.stop = QPushButton("Stop")
-        self.end = QPushButton("End session")
-        self.prepare.clicked.connect(self._prepare_recording)
-        self.start.clicked.connect(self.mode_view.start_button.click)
-        self.stop.clicked.connect(self.mode_view.stop_button.click)
-        self.end.clicked.connect(self.end_session.emit)
-        for button in (self.prepare, self.start, self.stop, self.end):
-            controls.addWidget(button)
-        setup.addLayout(controls)
-        self.fixed_profile = QLabel()
-        self.fixed_profile.setWordWrap(True)
-        setup.addWidget(self.fixed_profile)
-        fixed_preview = QPushButton("Plot selected fixed profile")
-        fixed_preview.clicked.connect(self._preview_fixed)
-        setup.addWidget(fixed_preview)
-        note = QLabel("Configure the motor and settling in Mode Testing. Stop is a software request.")
-        note.setWordWrap(True)
-        setup.addWidget(note)
-
-        offline = QWidget()
-        offline_layout = QVBoxLayout(offline)
-        offline_layout.addWidget(QLabel("Custom profiles · offline preview"))
-        self.definition = QPlainTextEdit(
-            '{"mode":7,"unit":"counts","initial":0,"steps":[\n'
-            '  {"duration_ms":2000,"target":1000}, {"duration_ms":2000,"target":0}\n'
-            ']}')
-        self.definition.setMaximumHeight(108)
-        offline_layout.addWidget(self.definition)
-        buttons = QHBoxLayout()
-        for label, action in (("Preview custom profile", self._preview), ("Import waypoint CSV", self._import)):
-            button = QPushButton(label)
-            button.clicked.connect(action)
-            buttons.addWidget(button)
-        self.preview_note = QLabel()
-        self.preview_note.setWordWrap(True)
-        offline_layout.addLayout(buttons)
-        offline_layout.addWidget(self.preview_note)
-        self.preview_plot = Plot()
-        setup.addWidget(offline)
-        setup.addStretch()
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setWidget(configuration)
+        form.addRow("Notes and load", self.notes)
+        self.initialize = button("Initialize motor", self.mode_view.initialize_button.click)
+        self.prepare = button("Prepare", self.mode_view.prepare_button.click)
+        self.start = button("Start", self.mode_view.start_button.click)
+        self.stop = button("Stop", self.mode_view.stop_button.click)
+        self.end = button("End session", self.end_session.emit)
+        action_row = QGridLayout()
+        for index, item in enumerate((self.initialize, self.prepare, self.start, self.stop, self.end)):
+            action_row.addWidget(item, index//3, index%3)
+        form.addRow(action_row)
+        toggle = QCheckBox("Motor and settling settings")
+        form.addRow(toggle)
+        panel = QWidget()
+        self._mirrors, self._settling_widgets = [], []
+        settings = QFormLayout(panel)
+        names = ("Supply profile (V)", "Motor heartbeat (ms)", "Consumer timeout (ms)",
+                 "Current limit (raw)", "Profile velocity (raw)", "Profile acceleration (raw)",
+                 "Settling timeout (ms)", "Settling samples", "Settling interval (ms)")
+        originals = (*self.mode_view.inputs.values(), *self.mode_view.settling_inputs.values())
+        for name, original in zip(names, originals):
+            heading = QLabel(name)
+            if isinstance(original, QComboBox):
+                copy = QComboBox()
+                copy.addItems([original.itemText(i) for i in range(original.count())])
+                copy.setCurrentIndex(original.currentIndex())
+                copy.currentIndexChanged.connect(original.setCurrentIndex)
+                original.currentIndexChanged.connect(copy.setCurrentIndex)
+            else:
+                copy = QSpinBox()
+                copy.setRange(original.minimum(), original.maximum())
+                copy.setValue(original.value())
+                copy.setSingleStep(original.singleStep())
+                copy.valueChanged.connect(original.setValue)
+                original.valueChanged.connect(copy.setValue)
+                self._settling_widgets.extend((heading, copy))
+            settings.addRow(heading, copy)
+            self._mirrors.append((original, copy))
+        form.addRow(panel)
+        panel.hide()
+        toggle.toggled.connect(panel.setVisible)
+        self.fixed_profile = label()
+        form.addRow(self.fixed_profile)
+        options.addWidget(self.fixed)
+        self.custom = QWidget()
+        editor = QVBoxLayout(self.custom)
+        editor.setContentsMargins(0, 0, 0, 0)
+        self.initial_label = QLabel()
+        self.initial = QSpinBox()
+        self.repeats = QSpinBox(minimum=1, maximum=20)
+        fields = QFormLayout()
+        fields.addRow(self.initial_label, self.initial)
+        fields.addRow("Repeats", self.repeats)
+        self.travel_limit = QLineEdit(placeholderText="Default preview limit")
+        self.travel_label = QLabel("Maximum travel (counts)")
+        fields.addRow(self.travel_label, self.travel_limit)
+        editor.addLayout(fields)
+        self.custom_help = label()
+        editor.addWidget(self.custom_help)
+        self.segments = SegmentEditor()
+        editor.addWidget(self.segments)
+        self.import_csv = button("Import waypoint CSV", self._import)
+        editor.addWidget(self.import_csv)
+        self.preview_note = label()
+        editor.addWidget(self.preview_note)
+        options.addWidget(self.custom)
+        options.addStretch()
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setWidget(content)
+        self.preview_plot, self.preview_velocity = Plot(), Plot()
+        plots = QSplitter(Qt.Orientation.Vertical)
+        plots.addWidget(self.preview_plot)
+        plots.addWidget(self.preview_velocity)
+        self.preview_split = plots
         split = QSplitter(Qt.Orientation.Horizontal)
         split.addWidget(scroll)
-        split.addWidget(self.preview_plot)
-        split.setStretchFactor(1, 1)
-        split.setSizes([420, 530])
-        layout.addWidget(split)
-        self.tabs.addTab(self.setup, "Setup")
+        split.addWidget(plots)
+        split.setSizes([360, 620])
+        layout.addWidget(split, 1)
+        self._preview_timer = QTimer(self, singleShot=True, interval=170)
+        self._preview_timer.timeout.connect(self._preview)
+        for changed in (self.segments.changed, self.initial.valueChanged, self.repeats.valueChanged,
+                        self.travel_limit.textChanged):
+            changed.connect(lambda *_: self._preview_timer.start())
+        self.kind.currentIndexChanged.connect(self._change_profile)
+        self.tabs.addTab(page, "Experiment Setup")
 
-    def _build_live(self):
-        live = QWidget()
-        layout = QVBoxLayout(live)
-        controls = QHBoxLayout()
-        self.basis = QComboBox()
-        self.basis.addItems(("Firmware acquisitions", "Host status snapshots", "Shutdown observations"))
-        self.signal = QComboBox()
-        self.signal.addItems((*SIGNALS, "Position error (counts)", "Velocity error (raw)", "Sampling interval (ms)"))
-        self.autoscroll = QCheckBox("Auto range")
-        self.autoscroll.setChecked(True)
-        self.pause = QCheckBox("Pause plot")
-        self.show_actual = QCheckBox("Observed")
-        self.show_actual.setChecked(True)
-        self.show_reference = QCheckBox("Reference")
-        self.show_reference.setChecked(True)
-        self.visible_window = QSpinBox()
-        self.visible_window.setRange(0, 300)
-        self.visible_window.setSpecialValueText("Full run")
-        self.visible_window.setSuffix(" s")
-        reset = QPushButton("Reset view")
-        reset.clicked.connect(self._reset_plot)
-        for widget in (self.basis, self.signal, self.visible_window, reset):
-            controls.addWidget(widget)
-        controls.addStretch()
-        layout.addLayout(controls)
-        display = QHBoxLayout()
-        for widget in (self.autoscroll, self.pause, self.show_actual, self.show_reference):
-            display.addWidget(widget)
-        display.addStretch()
-        layout.addLayout(display)
-        self.plot = Plot()
-        self.plot.navigated.connect(self._manual_range)
-        layout.addWidget(self.plot)
-        self.plot_note = QLabel()
-        self.plot_note.setWordWrap(True)
-        layout.addWidget(self.plot_note)
-        for widget in (self.basis, self.signal, self.visible_window, self.autoscroll,
-                       self.pause, self.show_actual, self.show_reference):
-            signal = (widget.currentIndexChanged if isinstance(widget, QComboBox)
-                      else widget.valueChanged if isinstance(widget, QSpinBox) else widget.toggled)
-            signal.connect(self._reset_plot)
-        self.tabs.addTab(live, "Live & replay")
-
-    def _build_results(self):
-        results = QWidget()
-        layout = QVBoxLayout(results)
-        controls = QHBoxLayout()
-        self.window_start = QLineEdit("0")
-        self.window_end = QLineEdit()
-        self.window_start.setPlaceholderText("Start (host s)")
-        self.window_end.setPlaceholderText("End (host s)")
-        window = QPushButton("Analyze host-time interval")
-        window.clicked.connect(self._analyze_window)
-        for widget in (self.window_start, self.window_end, window):
-            controls.addWidget(widget)
-        layout.addLayout(controls)
-        self.results = QPlainTextEdit(readOnly=True)
-        self.timeline = QPlainTextEdit(readOnly=True)
-        self.timeline.setMaximumBlockCount(800)
-        self.timeline.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
-        split = QSplitter(Qt.Orientation.Vertical)
-        split.addWidget(self.results)
-        split.addWidget(self.timeline)
-        layout.addWidget(split)
-        self.tabs.addTab(results, "Results & timeline")
-
-    def _build_history(self):
-        panel = QWidget()
-        layout = QVBoxLayout(panel)
-        self.filter = QLineEdit()
-        self.filter.setPlaceholderText("Filter by name, node, mode, date, type or result")
-        self.filter.textChanged.connect(self._load_history)
-        layout.addWidget(self.filter)
-        self.history = QListWidget()
-        self.history.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        layout.addWidget(self.history)
-        buttons = QHBoxLayout()
-        for label, action in (("Replay / compare", self._replay), ("Open results", self._history_results),
-                              ("Export", self._export), ("Copy setup", self._copy_setup),
-                              ("Add note", self._annotate), ("Refresh", self._load_history)):
-            button = QPushButton(label)
-            button.clicked.connect(action)
-            buttons.addWidget(button)
-        layout.addLayout(buttons)
-        self.tabs.addTab(panel, "History")
-
-    def _prepare_recording(self):
-        self.record.setChecked(True)
-        self.mode_view.prepare_button.click()
-
-    def set_context(self, node, connected, busy, state, capabilities):
-        capability = "Firmware telemetry" if "MODE_OBSERVE1" in capabilities else "Legacy status capture"
-        self.context.setText(f"{'Connected' if connected else 'Disconnected'} | "
-                             f"Node {node if node is not None else '—'} | {capability}")
-        self.mode.setEnabled(self.mode_view.mode.isEnabled())
-        for primary, button in ((self.mode_view.prepare_button, self.prepare),
-                                (self.mode_view.start_button, self.start),
-                                (self.mode_view.stop_button, self.stop)):
-            button.setEnabled(primary.isEnabled())
-            button.setToolTip(primary.toolTip())
-        self.end.setEnabled(connected and not busy and state in (1, 2, 5, 6, 7))
+    def _change_profile(self, *_):
+        if self._setup_mode:
+            try:
+                self._drafts[self._setup_mode] = (self.segments.definition(), self.initial.value(),
+                                                 self.repeats.value(), self.travel_limit.text())
+            except ValueError:
+                pass
+        mode = self.kind.currentData()
+        self._setup_mode = mode
+        self.fixed.setVisible(not mode)
+        self.custom.setVisible(bool(mode))
+        self.preview_velocity.setVisible(mode == 7)
+        if mode == 7:
+            self.preview_split.setSizes([240, 240])
+        self.qualification.setText("Existing firmware checks apply" if not mode else "Offline only · Live authorization unavailable")
+        if mode:
+            units = "velocity_raw" if mode == 3 else "counts"
+            mode_help = {
+                1: "Position targets in counts. Set reference to absolute, previous_target, or experiment_start.",
+                3: "Velocity targets in raw units. Set ramp_ms to plan transitions.",
+                7: "Smooth position segments in counts. Use even durations in ms, or import waypoints.",
+            }
+            self.custom_help.setText(mode_help[mode])
+            draft, initial, repeats, limit = self._drafts.get(mode, (EXAMPLES[mode], 0, 1, ""))
+            self.initial_label.setText(f"Initial {'velocity' if mode == 3 else 'position'} ({units})")
+            self.initial.setRange(*((-32768, 32767) if mode == 3 else (-(2**31), 2**31-1)))
+            self.initial.setValue(initial)
+            self.repeats.setValue(repeats)
+            self.travel_limit.setText(limit)
+            self.travel_label.setVisible(mode != 3)
+            self.travel_limit.setVisible(mode != 3)
+            self.segments.populate(mode, draft)
+            self.import_csv.setVisible(mode == 7)
+        self._preview()
+        self.set_context(*self._context)
 
     def _sync_mode(self):
-        self.mode.setCurrentIndex(self.mode_view.mode.currentIndex())
-        mode = self.mode.currentData()
-        _, points = regression_profile(mode)
-        if mode == 7:
-            text = "Nominal relative profile · 9.6 s · ±16384 counts"
-        else:
-            targets = ", ".join(str(point.value) for point in points)
-            text = ("Requested velocity (raw): " if mode == 3 else
-                    "Position offsets, then two relative deltas (counts): ") + targets
-        self.fixed_profile.setText(text)
-
-    def _preview_fixed(self):
-        mode = self.mode.currentData()
-        unit, points = regression_profile(mode)
-        scale = 1000 if mode == 7 else 1
-        self._offline_revision += 1
-        self.preview_note.setText("Fixed regression preview. Timing for Modes 1 and 3 depends on drive response."
-                                  if mode != 7 else "Fixed Mode 7 reference relative to the firmware origin.")
-        self.preview_plot.draw([("Fixed request", [(p.time_ms / scale, p.value) for p in points], mode == 7)],
-                               "Time (s)" if mode == 7 else "Step", unit, self._offline_revision)
+        with QSignalBlocker(self.mode):
+            self.mode.setCurrentIndex(self.mode_view.mode.currentIndex())
+        if not self._setup_mode:
+            self._preview()
+        self.set_context(*self._context)
 
     def _preview(self):
+        mode = self._setup_mode
+        if not mode:
+            fixed = self.mode.currentData()
+            unit, points = regression_profile(fixed)
+            if fixed == 1:
+                series = [("Absolute offsets from start", [(p.time_ms, p.value) for p in points[:8]], "target", REFERENCE[0]),
+                          ("Relative deltas from actual", [(p.time_ms, p.value) for p in points[8:]], "target", REFERENCE[2])]
+                note = "Discrete requests · Steps 1–8 are offsets from start. Steps 9–10 are relative deltas."
+            else:
+                scale = 1000 if fixed == 7 else 1
+                series = [("Requested", [(p.time_ms/scale, p.value) for p in points],
+                           "line" if fixed == 7 else "target", REFERENCE[0])]
+                note = "9.6 s · 4,800 cycles · Nominal position offset" if fixed == 7 else "Discrete velocity requests · Duration depends on drive response."
+            self.fixed_profile.setText(note)
+            self.preview_plot.draw(series, "Planned time (s)" if fixed == 7 else "Step",
+                                   unit, object(), integer_axis=fixed != 7)
+            return
         try:
-            if len(self.definition.toPlainText()) > 65_536:
-                raise ValueError("Profile JSON exceeds 64 KiB")
-            definition = json.loads(self.definition.toPlainText())
-            points, summary = preview(definition)
+            config = {"mode": mode, "initial": self.initial.value(), "repeats": self.repeats.value(),
+                      "unit": "velocity_raw" if mode == 3 else "counts", "steps": self.segments.definition()}
+            if mode != 3 and self.travel_limit.text().strip():
+                config["preview_max_travel"] = int(self.travel_limit.text())
+            points, summary = preview(config)
         except (ValueError, RecursionError) as exc:
             self.preview_note.setText(str(exc))
-            self.preview_plot.draw([], "", "", None)
+            for plot in (self.preview_plot, self.preview_velocity):
+                plot.draw([], "", "", None, empty="Enter a valid profile")
             return
-        self._offline_revision += 1
-        self.preview_note.setText(f"{summary['duration_ms'] / 1000:g} s · {definition['unit']} · "
-                                  "Custom execution requires a qualified firmware envelope.")
-        self.preview_plot.draw([("Requested preview", [(p.time_ms / 1000, p.value) for p in points], True)],
-                               "Planned time (s)", definition["unit"], self._offline_revision)
+        info = [f"{summary['duration_ms']/1000:g} s"]
+        if mode != 3:
+            info.extend((f"Displacement {summary['displacement_counts']} counts",
+                         f"Travel {summary['position_travel_counts']} counts"))
+        else:
+            info.append("Position and travel require verified scaling")
+        if "preview_max_travel" in config:
+            info.append(f"Preview limit {config['preview_max_travel']} counts")
+        if (peak := summary["peak_reference_rate_per_s"]) is not None:
+            info.append(f"Peak rate {peak:.4g} {'counts/s' if mode == 7 else 'raw/s'}")
+        if (accel := summary["peak_segment_acceleration_counts_s2"]) is not None:
+            info.append(f"Peak acceleration {accel:.4g} counts/s²")
+        self.preview_note.setText(" · ".join(info))
+        xy = [(p.time_ms/1000, p.value) for p in (points[1::2] if mode == 1 else points)]
+        self.preview_plot.draw([("Requested", xy, "target" if mode == 1 else "line", REFERENCE[0])],
+                               "Planned time (s)", "Velocity (raw)" if mode == 3 else "Position (counts)", object())
+        if mode == 7:
+            velocity = [((x+xp)/2, (y-yp)/(x-xp)) for (xp, yp), (x, y) in zip(xy, xy[1:]) if x > xp]
+            self.preview_velocity.draw([("Estimated reference velocity", velocity, "line", REFERENCE[0])],
+                                       "Planned time (s)", "Velocity (counts/s)", object())
+            self.preview_velocity.set_time_range(*self.preview_plot.time_range())
 
     def _import(self):
         filename, _ = QFileDialog.getOpenFileName(self, "Import waypoint table", "", "CSV (*.csv)")
         if filename:
             try:
-                self.definition.setPlainText(json.dumps(waypoint_csv(filename), indent=2))
+                config = waypoint_csv(filename)
+                self.initial.setValue(config.pop("initial"))
+                self.segments.populate(7, config["steps"])
                 self._preview()
             except (OSError, ValueError, csv.Error) as exc:
                 self.preview_note.setText(str(exc))
 
+    def set_context(self, node, connected, busy, state, capabilities):
+        was_connected = self._context[1]
+        self._context = (node, connected, busy, state, capabilities)
+        capability = "Firmware telemetry" if "MODE_OBSERVE1" in capabilities else "Legacy status capture"
+        self.context.setText(f"Connected · Node {reporting.display(node)} · {capability}" if connected
+                             else "Disconnected · Offline profiles, replay and demonstrations are available.")
+        if connected and not was_connected and not self._replays:
+            self.basis.setCurrentIndex(0 if "MODE_OBSERVE1" in capabilities else 1)
+        self.mode.setEnabled(not busy and state not in (3, 4))
+        for primary, twin in ((self.mode_view.initialize_button, self.initialize),
+                              (self.mode_view.prepare_button, self.prepare),
+                              (self.mode_view.start_button, self.start),
+                              (self.mode_view.stop_button, self.stop),
+                              (self.mode_view.stop_button, self.live_stop)):
+            twin.setEnabled(primary.isEnabled())
+            twin.setToolTip(primary.toolTip())
+        self.end.setEnabled(connected and not busy and state in (1, 2, 5, 6, 7))
+        for primary, twin in self._mirrors:
+            twin.setEnabled(primary.isEnabled())
+        for widget in self._settling_widgets:
+            widget.setVisible(self.mode.currentData() != 7)
+
+
+    def _live(self):
+        live = QWidget()
+        layout = QVBoxLayout(live)
+        self.dashboard = label("Start a recorded run or select a dataset in Experiment History.")
+        self.dashboard_details = label()
+        layout.addWidget(self.dashboard)
+        layout.addWidget(self.dashboard_details)
+        bar = QGridLayout()
+        self.basis = QComboBox()
+        self.basis.addItems(("Firmware acquisitions", "Host capture time", "Shutdown observations"))
+        self.signal = QComboBox()
+        self.signal.addItems(("No extra plot", "Position error (counts)", "Velocity error (raw)", "Current (raw)",
+                              "Voltage (raw)", "Statusword", "Sampling interval (ms)", "CAN ACK observations",
+                              "CAN transmit errors", "Feedback age (ms)"))
+        self.autoscroll = QCheckBox("Auto-scroll")
+        self.autoscroll.setChecked(True)
+        self.pause = QCheckBox("Pause plots")
+        self.visible_window = QSpinBox(minimum=0, maximum=300, specialValueText="Full run", suffix=" s")
+        self.live_stop = button("Stop motor", self.mode_view.stop_button.click)
+        for i, widget in enumerate((self.basis, self.signal, self.visible_window, button("Reset view", self._full_run),
+                                    self.autoscroll, self.pause, self.live_stop)):
+            bar.addWidget(widget, i//4, i%4)
+        bar.setColumnStretch(1, 1)
+        layout.addLayout(bar)
+        charts = QSplitter(Qt.Orientation.Vertical)
+        self.plot, self.velocity_plot, self.extra_plot = (Plot(show_legend=False) for _ in range(3))
+        for plot in (self.plot, self.velocity_plot, self.extra_plot):
+            charts.addWidget(plot)
+            plot.navigated.connect(self._manual_range)
+            plot.range_changed.connect(self._share_range)
+        self.extra_plot.hide()
+        layout.addWidget(charts, 1)
+        self.plot_note = label("Scroll to zoom, drag to select a range, or middle-drag to pan.")
+        self.plot_note.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(self.plot_note)
+        for change in (self.basis.currentIndexChanged, self.signal.currentIndexChanged,
+                       self.visible_window.valueChanged, self.autoscroll.toggled, self.pause.toggled):
+            change.connect(self._reset_plot)
+        self.tabs.addTab(live, "Live Analysis && Replay")
+
+    def _full_run(self):
+        self.autoscroll.setChecked(True)
+        self.visible_window.setValue(0)
+        self._reset_plot()
+
+    def _manual_range(self):
+        with QSignalBlocker(self.autoscroll):
+            self.autoscroll.setChecked(False)
+
+    def _share_range(self, low, high):
+        for plot in (self.plot, self.velocity_plot, self.extra_plot):
+            plot.set_time_range(low, high)
+
+    def _reset_plot(self, *_):
+        self._plot_revision += 1
+        self._refresh_plot()
+
+    def _live_data(self):
+        recorder = self.session.recorder
+        if recorder is None:
+            return []
+        manifest = {"name": recorder.configuration["name"], "mode": recorder.configuration["mode"],
+                    "node": recorder.configuration["node"], "host_monotonic_origin_ns": recorder.origin_ns,
+                    "queue_drops": recorder.drops, "firmware_result": self.session.terminal,
+                    "captured_count": recorder.sequence - recorder.drops["sample"]}
+        return [(manifest, list(self.session.events), [s.row() for s in self.session.samples], {})]
+
+    def _refresh_plot(self):
+        key = (self.session.changed if not self._replays else 0, self._plot_revision)
+        if key == self._drawn:
+            if self.session.capturing and not self._replays and self.isVisible() and self.tabs.currentIndex() == 1:
+                if live := self._live_data():
+                    self._update_dashboard(live[0], 1)
+            return
+        groups = self._replays or self._live_data()
+        if groups:
+            self._update_dashboard(groups[0], len(groups))
+        if self.pause.isChecked():
+            return
+        self._drawn = key
+        basis = self.basis.currentIndex()
+        manual_range = self.plot.time_range()
+        scope = ("Firmware elapsed time (s)", "Host elapsed time (s)", "Time after verified disable (s)")[basis]
+        if basis == 1 and any(m.get("provenance") == "historical activity" for m, *_ in groups):
+            scope = "Capture elapsed time (s) · historical logs use wall-clock offsets"
+        extra = self.signal.currentText()
+        self.extra_plot.setVisible(self.signal.currentIndex() != 0)
+        axes = [(self.plot, "Position (counts)"), (self.velocity_plot, "Velocity (raw)")]
+        if self.signal.currentIndex():
+            axes.append((self.extra_plot, extra))
+        ranges = []
+        for plot, metric in axes:
+            series = []
+            marks = []
+            for index, group in enumerate(groups):
+                points, refs, markers = self._points(group, basis, metric)
+                prefix = f"{index+1} " if len(groups) > 1 else ""
+                manifest, _, _, metrics = group
+                connected_reference = manifest.get("provenance") == "synthetic" and not metrics.get("observed_sequence_gaps")
+                series.extend(((prefix+"Observed", points, "point", MEASURED[index]),
+                               (prefix+"Requested", refs, "line" if connected_reference else "target", REFERENCE[index])))
+                if index == 0:
+                    marks = markers
+                ranges.extend(x for x, _ in (*points, *refs))
+            plot.draw(series, scope if plot is axes[-1][0] else "", metric,
+                      self._plot_revision, self.autoscroll.isChecked(),
+                      self.visible_window.value(), markers=marks)
+        if ranges and self.autoscroll.isChecked():
+            low, high = min(ranges), max(ranges)
+            pad = max(0.02*(high-low), 0.01)
+            edge = max(low, high-self.visible_window.value()) if self.visible_window.value() else low
+            self._share_range(max(0, edge-pad) if low >= 0 else edge-pad, high+pad)
+        elif not self.autoscroll.isChecked():
+            self._share_range(*manual_range)
+        if ranges:
+            legend = []
+            for index, (manifest, *_) in enumerate(groups):
+                caption = escape(manifest["name"]) + " " if len(groups) > 1 else ""
+                legend.append(f"{caption}<span style='color:{MEASURED[index]}'>Observed</span> "
+                              f"<span style='color:{REFERENCE[index]}'>Requested</span>")
+            legend.append("<span style='color:#7951a5'>Events</span>")
+            self.plot_note.setText(" &nbsp;|&nbsp; ".join(legend))
+            self.plot_note.setToolTip("Scroll to zoom, drag to select a range, or middle-drag to pan.")
+        else:
+            self.plot_note.setText("No observations for this timebase. Try Host capture time or load a dataset.")
+
+    @staticmethod
+    def _points(group, basis, metric):
+        manifest, events, rows, _ = group
+        origin = manifest["host_monotonic_origin_ns"]
+        actual, reference, markers = [], [], []
+        clocks = ("position_time_us", "velocity_time_us", "status_time_us", "voltage_time_us", "firmware_time_us")
+        firmware = [row for row in rows if row["source"] in ("MODE_OBSERVE1", "SYNTHETIC")]
+        statuses = [row for row in rows if row["source"] in ("MODE_STATE", "SYNTHETIC")]
+        first = min((int(row[clock]) for row in firmware for clock in clocks if row.get(clock) not in ("", None)),
+                    default=0)
+        if metric in ("CAN ACK observations", "CAN transmit errors"):
+            if basis == 1:
+                counter = "ack" if metric == "CAN ACK observations" else "tec"
+                for event in events:
+                    raw = event.get("fields", {}).get(counter)
+                    if event["type"] == "TIVA_CAN_STATUS" and str(raw).isdigit():
+                        actual.append(((event["host_monotonic_ns"] - origin)/1e9, int(raw)))
+            return actual, reference, markers
+        error = metric in ("Position error (counts)", "Velocity error (raw)")
+        rate = metric == "Sampling interval (ms)"
+        age = metric == "Feedback age (ms)"
+        if error:
+            metric = "Position (counts)" if metric.startswith("Position") else "Velocity (raw)"
+        measured, requested, clock = MEASURES.get(metric, (None, None, None))
+        rows = firmware if basis == 0 else (statuses or firmware) if basis == 1 else rows
+        previous = None
+        event_sync = []
+        for row in rows:
+            if basis == 0:
+                stamp = row.get(clock or "firmware_time_us")
+                if stamp in (None, "") or row["validity"] not in ("fresh", "synthetic"):
+                    continue
+                x = (int(stamp) - first)/1e6
+                event_sync.append((int(row["host_monotonic_ns"]), x))
+            elif basis == 1:
+                x = (int(row["host_monotonic_ns"]) - origin)/1e9
+            else:
+                delta = row.get("since_verified_disable_us")
+                if delta in ("", None):
+                    continue
+                x = int(delta)/1e6
+            value, demand = row.get(measured), row.get(requested)
+            if not error and measured == "actual_position" and demand in (None, ""):
+                demand = row.get("target_position")
+            if rate:
+                if previous is not None and x > previous:
+                    actual.append((x, (x-previous)*1000))
+                previous = x
+            elif age:
+                snapshot, acquisition = row.get("firmware_time_us"), row.get("position_time_us")
+                if snapshot not in (None, "") and acquisition not in (None, ""):
+                    actual.append((x, (int(snapshot)-int(acquisition))/1000))
+            elif error:
+                if value not in (None, "") and demand not in (None, ""):
+                    actual.append((x, int(demand)-int(value)))
+            else:
+                if value not in (None, ""):
+                    actual.append((x, int(value)))
+                if demand not in (None, ""):
+                    reference.append((x, int(demand)))
+        for event in events:
+            if event["type"] not in {"MODE_STATE", "MOTION_PREFLIGHT", "MODE7_STREAM", "FAILURE",
+                                     "DEMO_START", "DEMO_END", "SYNTHETIC_STEP", "SIMULATED_TELEMETRY_GAP"}:
+                continue
+            stamp = event["host_monotonic_ns"]
+            name = event["type"] + " " + str(event.get("fields", {}).get("state", ""))
+            if basis == 1:
+                markers.append(((stamp-origin)/1e9, name))
+            elif basis == 0 and event_sync:
+                nearest, x = min(event_sync, key=lambda point: abs(point[0]-stamp))
+                if abs(nearest-stamp) <= 350_000_000:
+                    markers.append((x, name + " · nearby sample"))
+        return actual, reference, markers
+
+    def _update_dashboard(self, group, count):
+        manifest, events, rows, metrics = group
+        origin = manifest["host_monotonic_origin_ns"]
+        if not rows:
+            self.dashboard.setText(f"{manifest['name']} · Waiting for observations")
+            self.dashboard_details.clear()
+            return
+        basis = self.basis.currentIndex()
+        displayed = [r for r in rows if (
+            r["source"] in ("MODE_OBSERVE1", "SYNTHETIC") if basis == 0 else
+            r["source"] in ("MODE_STATE", "SYNTHETIC") if basis == 1 else
+            r.get("since_verified_disable_us") not in (None, ""))]
+        displayed = displayed or rows
+        latest = displayed[-1]
+
+        def feedback(key):
+            return next((r[key] for r in reversed(displayed) if r.get(key) not in (None, "")), None)
+
+        samples = [r for r in displayed if r["source"] == latest["source"]][-24:]
+        device_clock = latest["source"] in ("MODE_OBSERVE1", "SYNTHETIC")
+        clock = "firmware_time_us" if device_clock else "host_monotonic_ns"
+        ticks = sorted({int(r[clock]) for r in samples if r.get(clock) not in (None, "")})
+        frequency = (len(ticks)-1) * (1e6 if device_clock else 1e9)/(ticks[-1]-ticks[0]) if len(ticks) > 1 else None
+        can = next((e.get("fields", {}) for e in reversed(events) if e["type"] == "TIVA_CAN_STATUS"), {})
+        health = f"TEC {can.get('tec','?')} / REC {can.get('rec','?')} / ACK {can.get('ack','?')}" if can else "Unavailable"
+        if str(can.get("fault")) == "1":
+            health = "Fault ? " + health
+        elapsed = max(0, (int(rows[-1]["host_monotonic_ns"]) - origin)/1e9)
+        outcome = manifest.get("firmware_result") or {}
+        provenance = manifest.get("provenance", "live capture").upper()
+        total = next((e["fields"].get("total") for e in reversed(events) if e["type"] == "MODE_STATE"), outcome.get("total"))
+        selected = f" · {count} overlays" if count > 1 else ""
+        self.dashboard.setText(f"{provenance} · {manifest['name']}{selected} · Node {reporting.display(manifest.get('node'))} · "
+                               f"Mode {manifest['mode']} · {outcome.get('state', latest['phase'])} · {elapsed:.2f} s · "
+                               f"Step {reporting.display(feedback('step'))}{f'/{total}' if total else ''}")
+        recorded = manifest.get("captured_count", len(rows))
+        losses = max(metrics.get("observed_sequence_gaps", 0), int(feedback("firmware_dropped_total") or 0))
+        if metrics and basis != 2:
+            rate_key = ("synthetic_sampling" if latest["source"] == "SYNTHETIC" else
+                        "firmware_sampling" if basis == 0 else "host_status_sampling")
+            saved_rate = (metrics.get(rate_key) or {}).get("observed_hz")
+            if saved_rate is not None:
+                frequency = saved_rate
+        freshness = str(latest["validity"]).replace("_", " ")
+        if self.session.capturing and not self._replays:
+            age_ms = max(0, (monotonic_ns()-int(latest["host_monotonic_ns"]))/1e6)
+            freshness += f" ? last received {age_ms:.0f} ms ago"
+        self.dashboard_details.setText(
+            f"Position {reporting.display(feedback('actual_position'))} counts · Velocity {reporting.display(feedback('actual_velocity'))} raw · "
+            f"Current {reporting.display(feedback('current_raw'))} raw · Voltage {reporting.display(feedback('voltage_raw'))} raw · CAN {health}\n"
+            f"{latest['source']} · {reporting.display(frequency)} Hz · {recorded} samples · {losses} sequence gaps · "
+            f"{sum((manifest.get('queue_drops') or {}).values())} host drops · {freshness}")
+
+
+    def _results(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        bar = QGridLayout()
+        self.category = QComboBox()
+        self.category.addItems(("All metrics", "Experiment summary", "Position performance", "Velocity performance",
+                                "Trajectory tracking", "Timing performance", "CAN communication quality",
+                                "Shutdown verification", "Dataset quality"))
+        self.category.currentIndexChanged.connect(self._render_metrics)
+        self.window_start = QLineEdit(placeholderText="Start (capture s)")
+        self.window_end = QLineEdit(placeholderText="End (capture s)")
+        bar.addWidget(self.category, 0, 0)
+        bar.addWidget(button("Full run", self._full_results), 0, 1)
+        bar.addWidget(button("Use host plot range", self._use_plot_range), 0, 2)
+        bar.addWidget(self.window_start, 1, 0)
+        bar.addWidget(self.window_end, 1, 1)
+        bar.addWidget(button("Analyze capture interval", self._analyze_window), 1, 2)
+        layout.addLayout(bar)
+        self.result_note = label("Open a run from Experiment History to inspect metrics and diagnostics.")
+        layout.addWidget(self.result_note)
+        self.results = table(("Category", "Metric", "Value", "Unit", "Definition / applicability"))
+        self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.results.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.timeline = table(("Capture (s)", "Wall timestamp", "Event", "Details"))
+        self.timeline.setColumnWidth(1, 185)
+        self.timeline.setColumnWidth(2, 160)
+        self.shutdown = table(("Phase", "After disable (s)", "Position (counts)", "Velocity (raw)",
+                               "Statusword", "Current (raw)", "Source"))
+        self.shutdown.setColumnWidth(0, 175)
+        self.diagnostics = QTabWidget()
+        self.diagnostics.addTab(self.timeline, "Timestamped events")
+        self.diagnostics.addTab(self.shutdown, "Shutdown observations")
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.results)
+        split.addWidget(self.diagnostics)
+        split.setSizes([225, 160])
+        layout.addWidget(split, 1)
+        self.tabs.addTab(page, "Results && Diagnostics")
+
+    def _history(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        self.filter = QLineEdit(placeholderText="Filter by name, node, mode, date, result, or provenance")
+        self.filter.textChanged.connect(self._load_history)
+        layout.addWidget(self.filter)
+        self.history = table(("Run", "Node", "Mode", "Type", "Date", "Duration (s)", "Result", "Quality"))
+        self.history.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.history.setSortingEnabled(True)
+        self.history.setColumnWidth(0, 220)
+        self.history.setColumnWidth(4, 130)
+        self.history.setColumnWidth(7, 170)
+        self.history.itemSelectionChanged.connect(self._history_detail)
+        self.history_note = label()
+        self.history_preview = QPlainTextEdit(readOnly=True)
+        self.history_preview.setPlaceholderText("Select a run for configuration, results and notes.")
+        self.history_preview.setMaximumHeight(135)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.history)
+        split.addWidget(self.history_preview)
+        split.setSizes([220, 105])
+        layout.addWidget(split, 1)
+        layout.addWidget(self.history_note)
+        bar = QGridLayout()
+        actions = (("Replay / overlay", self._replay), ("Results / compare", self._history_results),
+                   ("Export", self._export), ("Copy setup", self._copy_setup),
+                   ("Add note", self._annotate), ("Import existing log", self._import_log),
+                   ("Load demonstrations", self._demos), ("Refresh", self._load_history))
+        for i, (name, action) in enumerate(actions):
+            bar.addWidget(button(name, action), i//4, i%4)
+        layout.addLayout(bar)
+        self.tabs.addTab(panel, "Experiment History")
+
     def _load_history(self):
-        self.history.clear()
+        selected = set(self._selected())
         query = self.filter.text().casefold().split()
-        for path, entry in storage.history(self.session.root):
-            result = (entry.get("firmware_result") or {}).get("state", "interrupted")
-            text = (f"{entry['created_at'][:19]} | {entry['name']} | Node {entry['node']} | "
-                    f"Mode {entry['mode']} | {entry['type']} | {result} / {entry['capture_state']}")
-            if all(word in text.casefold() for word in query):
-                item = QListWidgetItem(text)
-                item.setData(Qt.ItemDataRole.UserRole, str(path))
-                self.history.addItem(item)
+        entries = []
+        for path, manifest in storage.history(self.session.root):
+            try:
+                report = path / "metrics.json"
+                metrics = storage.json_file(report) if report.exists() else {}
+                result = (manifest.get("firmware_result") or {}).get("state", "interrupted")
+                quality = reporting.dataset_quality(manifest, metrics)
+            except (ValueError, OSError):
+                continue
+            duration = manifest.get("duration_s")
+            if duration is None:
+                duration = metrics.get("host_observation_span_s")
+            values = (manifest["name"], manifest["node"], manifest["mode"],
+                      manifest["type"], manifest["created_at"][:19],
+                      round(duration, 3) if duration is not None else None, result, quality)
+            search = " ".join((*map(str, values), manifest.get("provenance", "live recording"))).casefold()
+            if all(term in search for term in query):
+                entries.append((path, values))
+        header = self.history.horizontalHeader()
+        column, order = header.sortIndicatorSection(), header.sortIndicatorOrder()
+        with QSignalBlocker(self.history):
+            self.history.clearContents()
+            self.history.setSortingEnabled(False)
+            put_rows(self.history, (row for _, row in entries))
+            for i, (path, _) in enumerate(entries):
+                self.history.item(i, 0).setData(Qt.ItemDataRole.UserRole, str(path))
+            self.history.setSortingEnabled(True)
+            if column >= 0:
+                self.history.sortItems(column, order)
+            for i in range(self.history.rowCount()):
+                if Path(self.history.item(i, 0).data(Qt.ItemDataRole.UserRole)) in selected:
+                    self.history.selectionModel().select(
+                        self.history.model().index(i, 0),
+                        QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+        self.history_note.setText(f"{len(entries)} runs · Select up to four to compare." if entries else
+                                  "No matching runs. Clear the filter, load demonstrations, or import Raw traffic.")
+        self._history_detail()
 
     def _selected(self):
-        return [Path(item.data(Qt.ItemDataRole.UserRole)) for item in self.history.selectedItems()]
+        return [Path(self.history.item(index.row(), 0).data(Qt.ItemDataRole.UserRole))
+                for index in self.history.selectionModel().selectedRows()
+                if self.history.item(index.row(), 0) is not None]
 
-    def _replay(self):
-        selected = self._selected()
-        if not selected:
+    def _history_detail(self):
+        paths = self._selected()
+        if not paths:
+            self.history_preview.clear()
             return
         try:
-            self._replays = [
-                (path.name[:8], storage.json_file(path / "manifest.json")["host_monotonic_origin_ns"],
-                 deque(storage.iter_samples(path), maxlen=3600)) for path in selected[:4]
-            ]
-            self.tabs.setCurrentIndex(1)
-            self._reset_plot()
+            manifest, config, metrics = reporting.load_report(paths[0])
+            result = manifest.get("firmware_result") or {}
+            lines = [f"{manifest['name']} · {manifest.get('provenance', 'live recording')}",
+                     f"Mode {manifest['mode']} · Node {reporting.display(manifest['node'])} · {result.get('reason', 'Outcome unavailable')}",
+                     config.get("sampling_note", ""), config.get("notes", "")]
+            settings = config.get("requested_initialization")
+            if settings:
+                lines.append("Motor settings · " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in settings.items()))
+            if config.get("settling"):
+                lines.append("Settling · " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in config["settling"].items()))
+            lines.append("Quality · " + reporting.dataset_quality(manifest, metrics))
+            notes = paths[0] / "annotations.jsonl"
+            if notes.exists():
+                lines += [item["note"] for item in (json.loads(line) for line in notes.read_text(encoding="utf8").splitlines())]
+            self.history_preview.setPlainText("\n".join(line for line in lines if line))
         except (OSError, ValueError, KeyError) as exc:
-            self.notice.setText(str(exc))
+            self.history_preview.setPlainText(str(exc))
 
-    def _show_results(self, path):
-        self._selection_path = path
-        manifest = storage.json_file(path / "manifest.json")
-        report = path / "metrics.json"
-        metrics = storage.json_file(report) if report.is_file() else {
-            "capture_state": manifest["capture_state"], "firmware_result": manifest["firmware_result"]}
-        self.results.setPlainText(json.dumps(metrics, indent=2))
-        self._show_timeline(storage.iter_events(path), manifest["host_monotonic_origin_ns"])
-
-    def _show_timeline(self, events, origin):
-        self.timeline.setPlainText("\n".join(
-            f"{(event['host_monotonic_ns'] - origin) / 1e9:8.3f} s  {event['type']}  "
-            + "  ".join([*event.get("labels", ()), *(
-                f"{key}={value}" for key, value in event.get("fields", {}).items())])
-            for event in deque(events, maxlen=800)))
+    def _replay(self, paths=None):
+        paths = self._selected() if paths is None or isinstance(paths, bool) else paths
+        if not paths:
+            return
+        try:
+            groups = []
+            for path in paths[:4]:
+                manifest, _, metrics = reporting.load_report(path)
+                rows = list(storage.iter_samples(path))
+                manifest["captured_count"] = len(rows)
+                if len(rows) > 3600:
+                    rows = [rows[i*(len(rows)-1)//3599] for i in range(3600)]
+                groups.append((manifest, list(storage.iter_events(path)), rows, metrics))
+            self._replays = groups
+            firmware = all(any(r["source"] in ("MODE_OBSERVE1", "SYNTHETIC") for r in rowset)
+                           for _, _, rowset, _ in groups)
+            self.basis.setCurrentIndex(0 if firmware else 1)
+            self.tabs.setCurrentIndex(1)
+            self._full_run()
+        except (OSError, ValueError, KeyError) as exc:
+            self._message(str(exc))
 
     def _history_results(self):
-        if paths := self._selected():
+        paths = self._selected()
+        if paths:
             try:
-                self._show_results(paths[0])
+                self._show_results(paths[:4])
                 self.tabs.setCurrentIndex(2)
             except (OSError, ValueError, KeyError) as exc:
-                self.notice.setText(str(exc))
+                self._message(str(exc))
+
+    def _show_results(self, paths):
+        self._selection_path = paths[0]
+        self._report_paths = paths
+        self._reports = [(manifest, metrics) for manifest, _, metrics in map(reporting.load_report, paths)]
+        self._render_metrics()
+        manifest = self._reports[0][0]
+        events = list(storage.iter_events(paths[0]))
+        self._show_timeline(events, manifest["host_monotonic_origin_ns"])
+        put_rows(self.shutdown, reporting.shutdown_rows(events, storage.iter_samples(paths[0])))
+        if not events:
+            put_rows(self.timeline, [(None, None, "No events", "This dataset has no retained events.")])
+        if not self.shutdown.rowCount():
+            put_rows(self.shutdown, [("No shutdown observations", None, None, None, None, None, None)])
+
+    def _render_metrics(self, *_):
+        if not self._reports:
+            return
+        rendered = [reporting.report_rows(manifest, metrics) for manifest, metrics in self._reports]
+        headers = ["Category", "Metric", *(m["name"] for m, _ in self._reports), "Unit", "Definition / applicability"]
+        self.results.setColumnCount(len(headers))
+        self.results.setHorizontalHeaderLabels(headers)
+        chosen = self.category.currentText()
+        rows = []
+        for index, (category, name, value, unit, details) in enumerate(rendered[0]):
+            if chosen == "All metrics" or chosen == category:
+                values = [run[index][2] for run in rendered]
+                rows.append((category, name, *values, unit, details))
+        put_rows(self.results, rows)
+        for index in range(len(self._reports)):
+            self.results.setColumnWidth(index+2, 180 if len(self._reports) > 1 else 235)
+        run, metrics = self._reports[0]
+        scope = "Full run" if metrics.get("host_window_s") is None else "Selected capture-time interval"
+        self.result_note.setText(f"{scope} · {run.get('provenance', 'live recording').upper()} · "
+                                 "Events and shutdown observations show the first selected run.")
+
+    def _full_results(self):
+        if self._selection_path:
+            try:
+                self._show_results(self._report_paths)
+            except (OSError, ValueError, KeyError) as exc:
+                self._message(str(exc))
+
+    def _use_plot_range(self):
+        if (not self._selection_path or not self._replays or self.basis.currentIndex() != 1
+                or self._replays[0][0].get("run_id") != self._selection_path.name):
+            self._message("Replay the selected run on Host capture time, then zoom to an interval.")
+            return
+        start, end = self.plot.time_range()
+        self.window_start.setText(f"{max(0, start):.3f}")
+        self.window_end.setText(f"{end:.3f}")
 
     def _analyze_window(self):
-        if self._selection_path is None:
+        if not self._selection_path:
             return
         try:
             start, end = float(self.window_start.text()), float(self.window_end.text())
             if not 0 <= start < end < float("inf"):
-                raise ValueError("Enter finite, increasing host times in seconds.")
-            path = self._selection_path
-            terminal = storage.json_file(path / "manifest.json").get("firmware_result") or {}
-            metrics = storage.analyze(path, terminal, (start, end))
-            from uuid import uuid4
-            storage.write_json(path / f"analysis-{uuid4().hex}.json", metrics)
-            self.results.setPlainText(json.dumps(metrics, indent=2))
-        except (OSError, ValueError) as exc:
-            self.notice.setText(str(exc))
+                raise ValueError("Enter increasing, finite capture times in seconds.")
+            self._reports = []
+            for path in self._report_paths:
+                manifest = storage.json_file(path / "manifest.json")
+                metrics = storage.analyze(path, manifest.get("firmware_result") or {}, (start, end))
+                storage.write_json(path / f"analysis-{uuid4().hex}.json", metrics)
+                self._reports.append((manifest, metrics))
+            self._render_metrics()
+        except (OSError, ValueError, KeyError) as exc:
+            self._message(str(exc))
+
+    def _show_timeline(self, events, origin):
+        put_rows(self.timeline, [
+            (round((e["host_monotonic_ns"]-origin)/1e9, 3), e.get("original_timestamp", "—"), e["type"],
+             "  ".join([*e.get("labels", ()), *(f"{k}={v}" for k, v in e.get("fields", {}).items())]))
+            for e in list(events)[-800:]
+        ])
 
     def _export(self):
-        selected = self._selected()
-        if selected and (target := QFileDialog.getExistingDirectory(self, "Export experiment datasets")):
-            for path in selected:
-                try:
+        paths = self._selected()
+        if paths and (target := QFileDialog.getExistingDirectory(self, "Export datasets")):
+            try:
+                for path in paths:
                     recorder = self.session.recorder
                     if recorder and path == recorder.path and not recorder.done.is_set():
-                        raise ValueError("Wait until the active dataset has finished writing")
+                        raise ValueError("Wait for the active dataset to finish writing.")
                     storage.export_run(path, target)
-                except (OSError, ValueError) as exc:
-                    self.notice.setText(str(exc))
-                    return
-            self.notice.setText(f"Exported {len(selected)} dataset(s) to {target}")
+                self._message(f"Exported {len(paths)} dataset(s) to {target}")
+            except (OSError, ValueError) as exc:
+                self._message(str(exc))
 
     def _copy_setup(self):
-        if not (paths := self._selected()):
+        paths = self._selected()
+        if not paths:
             return
-        if self.session.capturing or self.mode_view.stop_button.isEnabled():
-            self.notice.setText("End the active preparation or run before copying a setup.")
+        if self.session.capturing or self._context[3] in (2, 3, 4):
+            self._message("End the active preparation or run before copying setup.")
             return
         try:
             config = storage.json_file(paths[0] / "configuration.json")
+            if config.get("provenance", "live recording") != "live recording":
+                self._message("Setup copy is available for recorded live configurations.")
+                return
             self.mode_view.invalidate_preparation()
+            self.kind.setCurrentIndex(0)
             self.mode_view.mode.setCurrentIndex(self.mode.findData(config["mode"]))
-            settings = config.get("requested_initialization") or {}
-            for name, control in self.mode_view.inputs.items():
-                if name in settings and (index := control.findData(settings[name])) >= 0:
-                    control.setCurrentIndex(index)
-            for name, value in (config.get("settling") or {}).items():
-                self.mode_view.settling_inputs[name].setValue(value)
+            for key, value in (config.get("requested_initialization") or {}).items():
+                original = self.mode_view.inputs.get(key)
+                if original and (index := original.findData(value)) >= 0:
+                    original.setCurrentIndex(index)
+            for key, value in (config.get("settling") or {}).items():
+                self.mode_view.settling_inputs[key].setValue(value)
             self.run_name.setText(config["name"])
             self.notes.setText(config.get("notes", ""))
             self.record.setChecked(True)
             self.tabs.setCurrentIndex(0)
-            self.notice.setText("Setup copied. Review configuration and prepare again.")
-        except (OSError, KeyError, ValueError) as exc:
-            self.notice.setText(str(exc))
+            self._message("Setup copied. Review settings and prepare again.")
+        except (OSError, ValueError, KeyError) as exc:
+            self._message(str(exc))
 
     def _annotate(self):
         if paths := self._selected():
@@ -397,118 +908,60 @@ class ExperimentsView(QWidget):
             if accepted and note.strip():
                 try:
                     storage.add_annotation(paths[0], note)
-                    self.notice.setText("Annotation saved")
+                    self._history_detail()
                 except OSError as exc:
-                    self.notice.setText(str(exc))
+                    self._message(str(exc))
 
-    def _manual_range(self):
-        with QSignalBlocker(self.autoscroll):
-            self.autoscroll.setChecked(False)
+    def _run_job(self, action, *args):
+        if self._job is not None:
+            self._message("An offline dataset is already being prepared.")
+            return
+        self._message("Preparing offline datasets…")
+        self._job = self._pool.submit(action, *args)
 
-    def _reset_plot(self, *_):
-        self._plot_revision += 1
-        self._refresh_plot()
+    def _import_log(self):
+        filename, _ = QFileDialog.getOpenFileName(self, "Import Robot Studio Raw traffic", "", "Activity logs (*.txt *.log)")
+        if filename:
+            self._run_job(datasets.import_activity, Path(filename), self.session.root)
 
-    def _refresh(self):
-        if self.session.poll():
-            self.clear_token.emit()
-        recorder = self.session.recorder
-        if recorder:
-            if recorder.error:
-                if self.session.capturing:
-                    self.session.finish("interrupted", recorder.error)
-                    self.clear_token.emit()
-                self.notice.setText("Recording error: " + recorder.error)
-            elif recorder.done.is_set() and recorder is not self._last_recorder:
-                self._last_recorder = recorder
-                self.notice.setText(f"Run {recorder.run_id[:8]} · {recorder.result['state']} · "
-                                    f"{recorder.result['reason']} · {sum(recorder.drops.values())} host drops")
-                self._load_history()
-                try:
-                    self._show_results(recorder.path)
-                except (OSError, KeyError, ValueError) as exc:
-                    self.notice.setText(str(exc))
-            elif self.session.capturing:
-                label = "Start requested" if self.session.start_requested else "Capturing preparation"
-                if self.session.last_state:
-                    label = " · ".join(self.session.last_state)
-                self.notice.setText(f"Run {recorder.run_id[:8]} · {label} · {sum(recorder.drops.values())} host drops")
-                if self.tabs.currentIndex() == 2:
-                    self._show_timeline(self.session.events, recorder.origin_ns)
-        self._refresh_plot()
+    def _demos(self):
+        self._run_job(datasets.demonstrations, self.session.root)
 
     def follow_live(self):
         self._replays.clear()
-        self._reset_plot()
+        self.pause.setChecked(False)
+        self.basis.setCurrentIndex(0 if "MODE_OBSERVE1" in self._context[-1] else 1)
+        self._full_run()
 
-    def _refresh_plot(self):
-        key = (self.session.changed, self._plot_revision)
-        if self.pause.isChecked() or key == self._drawn_revision:
-            return
-        self._drawn_revision = key
-        basis = self.basis.currentIndex()
-        label = self.signal.currentText()
-        groups = self._replays
-        if not groups and self.session.recorder:
-            groups = [("", self.session.recorder.origin_ns, [sample.row() for sample in self.session.samples])]
-        series = []
-        for name, origin, rows in groups:
-            actual, reference = self._points(rows, origin, basis, label)
-            prefix = name + " " if name else ""
-            if self.show_actual.isChecked():
-                series.append((prefix + "Observed", actual, False))
-            if self.show_reference.isChecked():
-                series.append((prefix + "Command target / reference", reference, False))
-        time_label = ("Firmware time since first observation (s)", "Host time since capture (s)",
-                      "Firmware time since verified disable (s)")[basis]
-        self.plot.draw(series, time_label, label, self._plot_revision,
-                       self.autoscroll.isChecked(), self.visible_window.value())
-        self.plot_note.setText("Scroll to zoom, drag to select a view, middle-drag to pan."
-                               if any(points for _, points, _ in series) else "No observations for this signal and timebase.")
-
-    @staticmethod
-    def _points(rows, origin, basis, label):
-        actual, reference = [], []
-        first_stamp = None
-        previous_stamp = None
-        error = label in ("Position error (counts)", "Velocity error (raw)")
-        rate = label == "Sampling interval (ms)"
-        signal = ({"Position error (counts)": "Position (counts)", "Velocity error (raw)": "Velocity (raw)"}
-                  .get(label, label))
-        measured, requested, clock = SIGNALS.get(signal, SIGNALS["Position (counts)"])
-        for row in rows:
-            source = row["source"]
-            if basis == 0 and source == "MODE_OBSERVE1":
-                stamp = row.get(clock) if clock else row.get("firmware_time_us")
-                if stamp not in (None, ""):
-                    stamp = int(stamp)
-                    if first_stamp is None:
-                        first_stamp = stamp
-                    x = (stamp - first_stamp) / 1e6
-                    if row["validity"] != "fresh":
-                        continue
-                else:
-                    continue
-            elif basis == 1 and source == "MODE_STATE":
-                x = (int(row["host_monotonic_ns"]) - origin) / 1e9
-            elif basis == 2 and row.get("since_verified_disable_us") not in (None, ""):
-                x = int(row["since_verified_disable_us"]) / 1e6
-            else:
-                continue
-            value = row.get(measured)
-            demand = row.get(requested) if requested else None
-            if not error and measured == "actual_position" and demand in (None, ""):
-                demand = row.get("target_position")
-            if rate:
-                if previous_stamp is not None and x > previous_stamp:
-                    actual.append((x, (x - previous_stamp) * 1000))
-                previous_stamp = x
-            elif error:
-                if value not in ("", None) and demand not in ("", None):
-                    actual.append((x, int(demand) - int(value)))
-            else:
-                if value not in ("", None):
-                    actual.append((x, int(value)))
-                if demand not in ("", None):
-                    reference.append((x, int(demand)))
-        return actual, reference
+    def _refresh(self):
+        if self._job is not None and self._job.done():
+            job, self._job = self._job, None
+            try:
+                paths = job.result()
+                self._load_history()
+                self._message(f"Loaded {len(paths)} offline datasets.")
+                self._replay(paths[:1])
+            except (OSError, ValueError, KeyError) as exc:
+                self._message(str(exc))
+        if self.session.poll():
+            self.clear_token.emit()
+        recorder = self.session.recorder
+        if recorder and recorder.error:
+            if self.session.capturing:
+                self.session.finish("interrupted", recorder.error)
+                self.clear_token.emit()
+            self._message("Recording error · " + recorder.error)
+        elif recorder and recorder.done.is_set() and recorder is not self._last_recorder:
+            self._last_recorder = recorder
+            self._load_history()
+            if not self._replays:
+                try:
+                    self._show_results([recorder.path])
+                    self._replay([recorder.path])
+                    self.tabs.setCurrentIndex(2)
+                except (OSError, ValueError, KeyError) as exc:
+                    self._message(str(exc))
+        elif (recorder and self.session.capturing and self.tabs.currentIndex() == 2
+              and self._selection_path in (None, recorder.path)):
+            self._show_timeline(self.session.events, recorder.origin_ns)
+        self._refresh_plot()

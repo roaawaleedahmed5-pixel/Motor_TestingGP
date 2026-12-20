@@ -54,6 +54,10 @@ class MainWindow(QMainWindow):
         row.addWidget(self.recover_button)
         self.fault_disable_button = QPushButton("Fault Disable")
         row.addWidget(self.fault_disable_button)
+        self.activity_button = QPushButton("Activity log")
+        self.activity_button.setCheckable(True)
+        self.activity_button.setChecked(True)
+        row.addWidget(self.activity_button)
         layout.addLayout(row)
         self.status = QLabel("Disconnected")
         layout.addWidget(self.status)
@@ -63,11 +67,14 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.view, "Motor Testing")
         self.tabs.addTab(self.mode_view, "Mode Testing")
         self.experiments_view = ExperimentsView(self.experiments, self.mode_view)
-        self.tabs.addTab(self.experiments_view, "Motor Experiments & Analysis")
+        self.tabs.addTab(self.experiments_view, "Motor Experiments && Analysis")
         self.log = ActivityLogView()
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
         splitter.addWidget(self.log)
+        self._activity_visibility = {False: True, True: False}
+        self.activity_button.toggled.connect(self._set_activity_visibility)
+        self.tabs.currentChanged.connect(self._show_activity_for_tab)
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 1)
         splitter.setChildrenCollapsible(False)
@@ -106,6 +113,15 @@ class MainWindow(QMainWindow):
         self.mode_view.settings_changed.connect(self._settings_changed)
         self.mode_view.profile_changed.connect(self._controls)
         self._refresh_ports()
+
+    def _set_activity_visibility(self, visible):
+        experiments_tab = self.tabs.currentWidget() is self.experiments_view
+        self._activity_visibility[experiments_tab] = visible
+        self.log.setVisible(visible)
+
+    def _show_activity_for_tab(self, _):
+        experiments_tab = self.tabs.currentWidget() is self.experiments_view
+        self.activity_button.setChecked(self._activity_visibility[experiments_tab])
 
     def _refresh_ports(self):
         selected = self.ports.currentText()
@@ -271,7 +287,6 @@ class MainWindow(QMainWindow):
             if not self.experiments.capturing:
                 self._begin_capture(self._prepared_args, "MODE_START")
             self.experiments.start_requested = True
-            self.experiments_view.record.setChecked(False)
         elif not action.startswith("mode_"):
             self._finish_capture("interrupted", action)
         self.experiments.event("OPERATOR_REQUEST", action=action)
