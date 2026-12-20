@@ -61,6 +61,17 @@ const char *motor_service_mode_start(void);
 const char *motor_service_mode_stop(void);
 const char *motor_service_mode_end(void);
 void motor_service_mode_status(MotorModeStatus *result);
+/* Optional read-only copy of observations already acquired by the executor.
+ * Times are monotonic. A zero acquisition time means unavailable. */
+typedef struct {
+    uint8_t node, mode, state;
+    unsigned step;
+    int32_t position, velocity, reference;
+    uint16_t statusword, voltage;
+    int64_t now_us, position_us, velocity_us, status_us, voltage_us, reference_us;
+} MotorObservation;
+bool motor_service_observation(MotorObservation *out);
+bool motor_service_observation_slot(int64_t snapshot_us);
 /* Thread-safe notification only: UART ingress never touches CAN. */
 void motor_service_signal_stop(void);
 /* True only between live 2 ms interpolation cycles; single CAN owner. */

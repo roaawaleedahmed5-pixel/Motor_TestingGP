@@ -975,18 +975,65 @@ static const char *mode_wr(uint16_t idx,uint8_t width,uint32_t value)
     const char *e = exchange_sub(&test.obs,idx,0,width,true,&value,false,false);
     return e ? e : mode_eq(idx,0,width,value);
 }
+static MotorObservation mode_observation;
+static int32_t m7_feedback_reference;
+static int64_t m7_feedback_reference_us;
+
+bool motor_service_observation_slot(int64_t snapshot_us)
+{
+    /* Optional formatting is skipped near the next existing release lead.
+     * The margin is a development budget, not a timing qualification. */
+    return !motor_service_realtime() ||
+        test.m7.release-snapshot_us >= MOTION_RELEASE_LEAD_US+110;
+}
+
+bool motor_service_observation(MotorObservation *out)
+{
+    if (!test.heartbeat || !test.obs.node ||
+        (test.status.state!=MODE_RUNNING && test.status.state!=MODE_STOPPING)) return false;
+    if (test.status.mode==7 && test.stage==2) {
+        if (!test.m7.cycles || test.m7.pending || !test.m7.reply_us) return false;
+        *out=(MotorObservation){
+            .position=test.m7.actual,.statusword=test.m7.statusword,
+            .position_us=test.m7.reply_us,.status_us=test.m7.reply_us,
+            .velocity=mode_observation.velocity,.velocity_us=mode_observation.velocity_us,
+            .reference=m7_feedback_reference,.reference_us=m7_feedback_reference_us
+        };
+    } else if (test.status.mode==1 || test.status.mode==3) {
+        *out=mode_observation;
+        if (!out->position_us) return false;
+    } else return false;
+    out->node=test.obs.node;
+    out->mode=test.status.mode;
+    out->state=test.status.state;
+    out->step=test.status.step;
+    out->now_us=now();
+    return true;
+}
+
 static const char *mode_sample(void)
 {
     uint32_t alarm=0, voltage=0;
     const char *e;
-    if ((e=mode_read(0x6064,0,4,&test.status.position)) ||
-        (e=mode_read(0x606c,0,2,&test.status.velocity)) ||
-        (e=mode_read(0x6041,0,2,&test.status.statusword)) ||
-        (e=mode_read(0x260e,0,2,&alarm)) ||
+    if ((e=mode_read(0x6064,0,4,&test.status.position))) return e;
+    int64_t position_us=now();
+    if ((e=mode_read(0x606c,0,2,&test.status.velocity))) return e;
+    int64_t velocity_us=now();
+    if ((e=mode_read(0x6041,0,2,&test.status.statusword))) return e;
+    int64_t status_us=now();
+    if ((e=mode_read(0x260e,0,2,&alarm)) ||
         (e=mode_read(0x6079,0,2,&voltage))) return e;
     if (alarm || (test.status.statusword & 8U)) return "MOTOR_ALARM";
     if (!motor_supply_matches(test.settings.nominal_voltage,voltage))
         return "MOTOR_VOLTAGE";
+    mode_observation.position=signed32(test.status.position);
+    mode_observation.velocity=signed16(test.status.velocity);
+    mode_observation.statusword=(uint16_t)test.status.statusword;
+    mode_observation.voltage=(uint16_t)voltage;
+    mode_observation.position_us=position_us;
+    mode_observation.velocity_us=velocity_us;
+    mode_observation.status_us=status_us;
+    mode_observation.voltage_us=now();
     return NULL;
 }
 static const char *mode_disabled(void)
@@ -1131,6 +1178,7 @@ const char *motor_service_mode_start(void)
     if (!test.heartbeat || test.status.state!=MODE_PREPARED || lock_reason ||
         now()>test.lease || atomic_load(&stop_requested))
         return "PREPARE_FIRST";
+    mode_observation=(MotorObservation){0};
     /* START response precedes enable. */
     test.status.state=MODE_RUNNING;
     test.finalizing=false;
@@ -1247,6 +1295,12 @@ static const char *mode_issue(void)
             return "VELOCITY_TRAVEL";
         if ((e=mode_wr(0x60ff,4,(uint32_t)test.target))) return e;
         test.deadline=now()+(test.target?2000000:4000000);
+        mode_observation.reference=test.target;
+        mode_observation.reference_us=test.deadline-(test.target?2000000:4000000);
+    }
+    if (test.status.mode==1) {
+        mode_observation.reference=test.target;
+        mode_observation.reference_us=now();
     }
     test.samples=0; test.steady=0;
     test.settle_window=(MotorSettleWindow){0};
@@ -1336,6 +1390,7 @@ static void mode_tick(void)
             return;
         }
         if (!test.stage) {
+            mode_observation.reference_us=0;
             e=test.status.mode==3 ? mode_wr(0x60ff,4,0) : mode_wr(0x6040,2,0x10f);
             if (e) { mode_fault(e); return; }
             test.stage=1; test.deadline=now()+4000000; test.samples=0;
@@ -1741,6 +1796,8 @@ static const char *mode7_observe(void *ctx,const CanFrame *f,int64_t t)
         int32_t speed=raw<=65535?signed16(raw):signed32(raw);
         if(distance(speed,0)>600) return "MOTION_SPEED_LIMIT";
         test.status.velocity=(uint16_t)speed;
+        mode_observation.velocity=speed;
+        mode_observation.velocity_us=t;
         const uint32_t hold_cycles=studio_mode7_profile.hold_ms/2U;
         if(test.status.total>=hold_cycles &&
            test.m7.cycles>=test.status.total-hold_cycles &&
@@ -2017,6 +2074,10 @@ static void mode7_tick(void)
     MotionStreamIo io={.node=test.obs.node,.now_us=platform.now_us,.wait_until=platform.wait_until,
         .send=platform.send_deadline,.receive=platform.receive_timed,.guard=mode7_guard,
         .observe=mode7_observe,.heartbeat=mode7_heartbeat};
+    /* TPDO4 is correlated before this cycle's SYNC. Its applied command
+     * is the preceding successfully synchronized target. */
+    m7_feedback_reference=test.m7.last_target;
+    m7_feedback_reference_us=test.m7.last_sync;
     e=motion_stream_cycle(&test.m7,&io,&studio_mode7_profile);
     test.status.step=test.m7.cycles;
     test.status.position=(uint32_t)test.m7.actual;

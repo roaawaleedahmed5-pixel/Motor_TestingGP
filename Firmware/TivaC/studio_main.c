@@ -58,6 +58,11 @@ static bool realtime_output(const char *line)
     return false;
 }
 
+static bool observation_output(const char *line)
+{
+    return !queue_fault && !cmd_count && tiva_uart_tx_enqueue_optional(line);
+}
+
 int main(void)
 {
     MotorServicePlatform platform = tiva_platform_init();
@@ -68,6 +73,7 @@ int main(void)
         for (;;) {}
     }
     studio_set_realtime_output(realtime_output);
+    studio_set_observation_output(observation_output);
     puts("STUDIO_BOOT,3");
     fflush(stdout);
 

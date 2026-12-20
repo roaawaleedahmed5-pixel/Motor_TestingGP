@@ -102,6 +102,18 @@ bool tiva_uart_tx_enqueue_line(const char *line)
     return true;
 }
 
+bool tiva_uart_tx_enqueue_optional(const char *line)
+{
+    /* At most one optional frame behind the existing reply. Leave room
+     * for at least two full ordinary replies even before the UART drains. */
+    unsigned length=0;
+    while (length<135U && line[length]) ++length;
+    if (length>=135U || uart_tx_count>UART_TX_LINE_MAX+2U ||
+        length+2U+2U*(UART_TX_LINE_MAX+2U)>UART_TX_QUEUE_CAP-uart_tx_count)
+        return false;
+    return tiva_uart_tx_enqueue_line(line);
+}
+
 void tiva_uart_tx_poll(void)
 {
     for (unsigned i = 0U; i < UART_TX_POLL_BUDGET && uart_tx_count; ++i) {

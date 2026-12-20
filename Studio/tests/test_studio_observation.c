@@ -1,0 +1,95 @@
+/* Host-only optional transport tests. These mocks never touch CAN. */
+#include "studio_protocol.h"
+#include "motor_service.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static MotorModeStatus mode={.state=3,.mode=7,.step=100,.total=4800,.reason="NONE"};
+static bool realtime=true, optional_ready=true, time_available=true;
+static bool required_ready=true;
+static unsigned stops, replies, offered;
+static int64_t clock_us=UINT64_C(4294967396);
+static char optional_line[160];
+
+static bool required(const char *line)
+{
+    ++replies;
+    assert(strncmp(line,"STUDIO,3,",9)==0);
+    return required_ready;
+}
+static bool optional(const char *line)
+{
+    ++offered;
+    assert(strlen(line)<sizeof(optional_line));
+    strcpy(optional_line,line);
+    return optional_ready;
+}
+
+bool motor_service_realtime(void) { return realtime; }
+bool motor_service_observation(MotorObservation *out)
+{
+    *out=(MotorObservation){.node=5,.mode=7,.state=3,.step=100,
+        .now_us=clock_us,.position_us=clock_us-20,.reference_us=clock_us-1000,
+        .position=-2,.reference=-4,.statusword=0x437,.status_us=clock_us-20};
+    return true;
+}
+bool motor_service_observation_slot(int64_t snapshot_us) { assert(snapshot_us==clock_us); return time_available; }
+void motor_service_mode_status(MotorModeStatus *out) { *out=mode; }
+void motor_service_signal_stop(void) { ++stops; }
+void motor_service_report_transport(void) {}
+const char *motor_service_mode_prepare(uint8_t a,const MotorSettling *b) { (void)a; (void)b; return NULL; }
+const char *motor_service_mode_start(void) { return NULL; }
+const char *motor_service_mode_stop(void) { ++stops; return NULL; }
+const char *motor_service_mode_end(void) { return NULL; }
+const char *motor_service_recover_transport(void) { return NULL; }
+const char *motor_service_fault_disable(uint8_t node,MotorInitReport *out) { (void)node; (void)out; return NULL; }
+const char *motor_service_initialize(uint8_t node,const MotorInitSettings *settings,MotorInitReport *out)
+{ (void)node; (void)settings; (void)out; return NULL; }
+const char *motor_service_detect(MotorDetection *out) { (void)out; return NULL; }
+const char *motor_service_apply_node(uint8_t old,uint8_t next,MotorDetection *out)
+{ (void)old; (void)next; (void)out; return NULL; }
+const char *motor_service_save_node(uint8_t node,MotorDetection *out) { (void)node; (void)out; return NULL; }
+
+int main(void)
+{
+    studio_set_realtime_output(required);
+    studio_dispatch("MODE_STATUS,1");
+    assert(replies==1 && !offered && !stops);
+    studio_set_observation_output(optional);
+    studio_dispatch("MODE_STATUS,2,13");
+    assert(replies==2 && offered==1 && !stops);
+    assert(strlen(optional_line)==127);
+    assert(!strncmp(optional_line,"STUDIO_TEL,1,0000000d00000000",29));
+    studio_dispatch("MODE_STATUS,3,13");
+    assert(replies==3 && offered==1); /* rate limit */
+    clock_us+=250000;
+    optional_ready=false;
+    studio_dispatch("MODE_STATUS,4,13");
+    assert(replies==4 && offered==2 && !stops);
+    clock_us+=250000;
+    optional_ready=true;
+    time_available=false;
+    studio_dispatch("MODE_STATUS,5,13");
+    assert(replies==5 && offered==2 && !stops); /* schedule margin */
+    clock_us+=250000;
+    time_available=true;
+    studio_dispatch("MODE_STATUS,6,13");
+    assert(replies==6 && offered==3 && !stops);
+    assert(!strncmp(optional_line,"STUDIO_TEL,1,0000000d00000003",29));
+    assert(!strcmp(optional_line + strlen(optional_line) - 4,"0002"));
+    studio_dispatch("MODE_STATUS,7,13bad");
+    assert(replies==7 && offered==3);
+    studio_dispatch("MODE_STOP,8");
+    assert(replies==8 && stops==1);
+    required_ready=false;
+    studio_dispatch("MODE_STATUS,9,13");
+    assert(replies==9 && stops==2 && offered==3);
+    realtime=false;
+    mode.state=6;
+    studio_dispatch("MODE_STATUS,10,13");
+    assert(!strcmp(optional_line,"STUDIO_TEL_END,token=13,attempted=4,dropped=2"));
+    studio_dispatch("HELLO,11");
+    puts("Studio observation framing, backpressure, Stop and terminal accounting passed");
+    return 0;
+}
