@@ -31,10 +31,11 @@ def json_file(path):
 class Recorder:
     """Single producer. Closing signals the writer independently of queue capacity."""
 
-    def __init__(self, root, configuration, nominal_profile, queue_size=2048):
+    def __init__(self, root, configuration, nominal_profile, queue_size=2048,
+                 *, origin_ns=None, created_at=None):
         self.run_id = uuid4().hex
-        self.created_at = datetime.now(timezone.utc).isoformat()
-        self.origin_ns = time.monotonic_ns()
+        self.created_at = created_at or datetime.now(timezone.utc).isoformat()
+        self.origin_ns = time.monotonic_ns() if origin_ns is None else origin_ns
         self.path = Path(root) / self.run_id
         self.configuration = configuration
         self.profile = nominal_profile
@@ -48,12 +49,20 @@ class Recorder:
         self._thread = Thread(target=self._write, name="studio-experiment-recorder", daemon=True)
         self._thread.start()
 
-    def offer(self, kind, value):
+    def offer(self, kind, value, *, wait=False):
         if self._closing.is_set() or self.done.is_set():
             return False
         if kind == "sample":
             value = value.identified(self.sequence)
             self.sequence += 1
+        while wait and not self.done.is_set():
+            try:
+                self._queue.put((kind, value), timeout=0.1)
+                return True
+            except Full:
+                continue
+        if wait:
+            raise OSError(self.error or "Offline recorder closed")
         try:
             self._queue.put_nowait((kind, value))
             return True
@@ -72,6 +81,8 @@ class Recorder:
                 "node": self.configuration["node"], "mode": self.configuration["mode"],
                 "name": self.configuration["name"], "type": self.configuration["type"],
                 "capture_state": capture_state, "queue_drops": self.drops,
+                "provenance": self.configuration.get("provenance", "live recording"),
+                "duration_s": self.configuration.get("duration_s"),
                 "firmware_result": self.result}
 
     def _write(self):
@@ -106,7 +117,7 @@ class Recorder:
                     stream.flush()
                     os.fsync(stream.fileno())
             write_json(self.path / "manifest.json", self._manifest(
-                "complete" if self.result.get("authoritative") else "incomplete"))
+                "complete" if self.result.get("authoritative") or self.result.get("capture_complete") else "incomplete"))
             metrics = analyze(self.path, self.result)
             write_json(self.path / "metrics.json", metrics)
             outcome = self.result["state"]

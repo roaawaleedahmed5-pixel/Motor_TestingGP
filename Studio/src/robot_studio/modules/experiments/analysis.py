@@ -75,13 +75,14 @@ def calculate(samples, events, result):
     velocity_pairs = []
     observations = []
     confirmed_times = []
+    synthetic_times = []
     last_snapshot_us = None
     lost = duplicates = reordered = 0
     last_sequence = None
     for row in samples:
         if row["source"] == "MODE_STATE":
             observations.append(row)
-        if row["source"] != "MODE_OBSERVE1":
+        if row["source"] not in ("MODE_OBSERVE1", "SYNTHETIC"):
             continue
         seq = int(row["firmware_sequence"])
         if last_sequence is not None and seq <= last_sequence:
@@ -90,14 +91,15 @@ def calculate(samples, events, result):
             continue
         lost += seq - (last_sequence if last_sequence is not None else -1) - 1
         last_sequence = seq
-        if row["validity"] != "fresh":
+        if row["validity"] not in ("fresh", "synthetic"):
             continue
         clock = "velocity_time_us" if int(row["mode"]) == 3 else "position_time_us"
         stamp = int(row[clock])
         if last_snapshot_us is not None and stamp <= last_snapshot_us:
             continue
         last_snapshot_us = stamp
-        confirmed_times.append(stamp / 1e6)
+        source_times = synthetic_times if row["source"] == "SYNTHETIC" else confirmed_times
+        source_times.append(stamp / 1e6)
         for name, pairs in (("position", position_pairs), ("velocity", velocity_pairs)):
             reference = row.get(f"reference_{name}")
             measured = row.get(f"actual_{name}")
@@ -131,20 +133,27 @@ def calculate(samples, events, result):
         disable = "1"
     if disable is None and result.get("authoritative") and result.get("state") in {"completed", "stopped"}:
         disable = "1"
+    step = {"availability": "insufficient data", "reason": "No independently timestamped qualified step boundary"}
+    if synthetic_times and "SYNTHETIC_STEP" in reports:
+        pairs = velocity_pairs if not position_pairs else position_pairs
+        if pairs and pairs[-1].reference != 0 and synthetic_times[-1] > 1.0:
+            step = step_response(pairs, 1.0, 6.0, 0, pairs[-1].reference, 0.35, 0.26,
+                                 result.get("state") == "completed")
+            step["reason"] = "Known synthetic step at 1 s"
     return {"firmware_result": result, "status_observations": len(observations),
             "host_observation_span_s": host_span,
             "initial_position_snapshot": observations[0]["actual_position"] if observations else None,
             "disable_verified": disable == "1" if disable is not None else None,
             "host_status_sampling": sampling([int(r["host_monotonic_ns"]) / 1e9 for r in observations]),
-            "firmware_sampling": sampling(confirmed_times), "observed_sequence_gaps": lost,
+            "firmware_sampling": sampling(confirmed_times), "synthetic_sampling": sampling(synthetic_times),
+            "observed_sequence_gaps": lost,
             "duplicate_sequences": duplicates, "out_of_order_sequences": reordered,
             "firmware_export": reports.get("STUDIO_TEL_END"),
             "final_position_snapshot": observations[-1]["actual_position"] if observations else None,
             "final_velocity_snapshot": observations[-1]["actual_velocity"] if observations else None,
             "position_tracking": tracking(position_pairs, 0.5),
             "velocity_tracking": tracking(velocity_pairs, 0.5),
-            "step_response": {"availability": "insufficient data",
-                              "reason": "No independently timestamped qualified step boundary"},
+            "step_response": step,
             "trajectory_completion_percent": 100 * int(cycles) / total
             if total and str(cycles).isdecimal() else None,
             "sampled_ack_observation_delta": ack_delta,
