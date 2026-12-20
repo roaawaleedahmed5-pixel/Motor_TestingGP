@@ -4,7 +4,7 @@ from time import monotonic, monotonic_ns, time_ns
 
 from .profiles import regression_profile
 from .storage import Recorder
-from .telemetry import STATES, diagnostic, firmware_sample, shutdown_sample, status_sample
+from .telemetry import STATES, diagnostic, firmware_sample, shutdown_sample, signed, status_sample
 
 
 class ExperimentSession:
@@ -82,6 +82,9 @@ class ExperimentSession:
                                  "step": value.step, "total": value.total, "authoritative": True,
                                  "firmware_statusword": value.statusword,
                                  "terminal_host_wall_ns": wall}
+                if value.state == 6:
+                    self.terminal.update(fault_position=signed(value.position, 32),
+                                         fault_velocity=signed(value.velocity, 16))
                 self.terminal_due = monotonic() + (2.2 if mode == 7 else 0.3)
             return
         self.recorder.offer("raw", {"host_monotonic_ns": mono, "host_wall_ns": wall, "line": value})

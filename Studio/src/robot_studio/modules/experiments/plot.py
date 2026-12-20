@@ -2,10 +2,24 @@
 from PySide6.QtCharts import QChart, QChartView, QLineSeries, QScatterSeries, QValueAxis
 from PySide6.QtCore import QMargins, Qt, QPointF, Signal
 from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPen
-from PySide6.QtWidgets import QApplication, QToolTip
+from PySide6.QtWidgets import QApplication, QGraphicsSimpleTextItem, QToolTip
 
 MEASURED = ("#2673cb", "#168773", "#8751a2", "#665743")
 REFERENCE = ("#bf691e", "#377cb0", "#b54871", "#6b8534")
+
+
+def trace_segments(points, max_gap, *, staircase=False):
+    """Break a line on sequence discontinuities and excessive time gaps."""
+    segments = []
+    last = None
+    for x, y, seq in points:
+        if last is None or seq != last[2] + 1 or not 0 < x-last[0] <= max_gap:
+            segments.append([])
+        elif staircase:
+            segments[-1].append((x, last[1]))
+        segments[-1].append((x, y))
+        last = (x, y, seq)
+    return segments
 
 
 class Plot(QChartView):
@@ -21,6 +35,7 @@ class Plot(QChartView):
         self._drag = None
         self._revision = None
         self._markers = ()
+        self._event_labels = []
         self._axes = QValueAxis(), QValueAxis()
         self.chart().addAxis(self._axes[0], Qt.AlignmentFlag.AlignBottom)
         self.chart().addAxis(self._axes[1], Qt.AlignmentFlag.AlignLeft)
@@ -42,12 +57,17 @@ class Plot(QChartView):
 
     def set_time_range(self, low, high):
         self._axes[0].setRange(low, high)
+        self._place_event_labels()
 
     def draw(self, series, x_title, y_title, revision, auto_range=True, window=0,
              *, integer_axis=False, markers=(), empty="No observations for this signal"):
         preserve = self._revision == revision and not auto_range
         self._revision = revision
         self._markers = tuple(markers)
+        for _, item in self._event_labels:
+            item.setParentItem(None)
+            self.chart().scene().removeItem(item)
+        self._event_labels.clear()
         self.chart().removeAllSeries()
         left = low = float("inf")
         right = high = float("-inf")
@@ -55,9 +75,9 @@ class Plot(QChartView):
             if not points:
                 continue
             color = QColor(color_arg[0] if color_arg else (MEASURED + REFERENCE)[index % 8])
-            if style in (True, "line"):
+            if style in (True, "line", "solid"):
                 line = QLineSeries()
-                line.setPen(QPen(color, 1.5, Qt.PenStyle.DashLine))
+                line.setPen(QPen(color, 1.5, Qt.PenStyle.SolidLine if style == "solid" else Qt.PenStyle.DashLine))
             else:
                 line = QScatterSeries()
                 line.setColor(color)
@@ -79,6 +99,11 @@ class Plot(QChartView):
         self._axes[0].setLabelFormat("%.0f" if integer_axis else "%.2g")
         self._axes[0].setTickCount(min(16, max(2, int(right-left)+1)) if integer_axis and has_data else 6)
         self.chart().legend().setVisible(has_data and self._show_legend)
+        names = set()
+        for graphic in self.chart().legend().markers():
+            name = graphic.series().name()
+            graphic.setVisible(name not in names)
+            names.add(name)
         if not preserve:
             if has_data:
                 x_pad = 0 if integer_axis and right > left else max((right - left) * 0.02, 0.01)
@@ -100,6 +125,31 @@ class Plot(QChartView):
             self._add(events, [(x, y_axis.max() - 0.07*(y_axis.max()-y_axis.min()))
                                for x, _ in self._markers])
             events.hovered.connect(self._event_hovered)
+            for x, text in self._markers:
+                item = QGraphicsSimpleTextItem(text, self.chart())
+                item.setFont(self._axes[0].labelsFont())
+                item.setBrush(QColor("#65458b"))
+                self._event_labels.append((x, item))
+            self._place_event_labels()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_event_labels()
+
+    def _place_event_labels(self):
+        if not self._event_labels:
+            return
+        area = self.chart().plotArea()
+        low, high = self.time_range()
+        right_edge = area.left()
+        for x, item in sorted(self._event_labels, key=lambda entry: entry[0]):
+            point = self.chart().mapToPosition(QPointF(x, self._axes[1].max()))
+            left = max(area.left(), min(point.x()+5, area.right()-item.boundingRect().width()))
+            visible = low <= x <= high and left >= right_edge and area.height() > 28
+            item.setVisible(visible)
+            if visible:
+                item.setPos(left, area.top()+1)
+                right_edge = left + item.boundingRect().width()+8
 
     def _add(self, series, points):
         self.chart().addSeries(series)

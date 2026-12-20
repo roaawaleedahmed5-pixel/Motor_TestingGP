@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import datasets, reporting, storage
-from .plot import MEASURED, REFERENCE, Plot
+from .plot import MEASURED, REFERENCE, Plot, trace_segments
 from .profiles import preview, regression_profile, waypoint_csv
 from .segment_editor import SegmentEditor
 
@@ -82,6 +82,7 @@ class ExperimentsView(QWidget):
         self.session = session
         self.mode_view = mode_view
         self._replays = []
+        self._open_paths = []
         self._reports = []
         self._last_recorder = None
         self._selection_path = None
@@ -279,13 +280,15 @@ class ExperimentsView(QWidget):
             fixed = self.mode.currentData()
             unit, points = regression_profile(fixed)
             if fixed == 1:
-                series = [("Absolute offsets from start", [(p.time_ms, p.value) for p in points[:8]], "target", REFERENCE[0]),
-                          ("Relative deltas from actual", [(p.time_ms, p.value) for p in points[8:]], "target", REFERENCE[2])]
+                series = [("Absolute offsets from start", trace_segments([(p.time_ms, p.value, i) for i, p in enumerate(points[:8])], 1, staircase=True)[0], "line", REFERENCE[0]),
+                          ("Relative deltas from actual", trace_segments([(p.time_ms, p.value, i) for i, p in enumerate(points[8:])], 1, staircase=True)[0], "line", REFERENCE[2])]
                 note = "Discrete requests · Steps 1–8 are offsets from start. Steps 9–10 are relative deltas."
             else:
                 scale = 1000 if fixed == 7 else 1
-                series = [("Requested", [(p.time_ms/scale, p.value) for p in points],
-                           "line" if fixed == 7 else "target", REFERENCE[0])]
+                values = [(p.time_ms/scale, p.value) for p in points]
+                if fixed == 3:
+                    values = trace_segments([(x, y, i) for i, (x, y) in enumerate(values)], 1, staircase=True)[0]
+                series = [("Requested", values, "line", REFERENCE[0])]
                 note = "9.6 s · 4,800 cycles · Nominal position offset" if fixed == 7 else "Discrete velocity requests · Duration depends on drive response."
             self.fixed_profile.setText(note)
             self.preview_plot.draw(series, "Planned time (s)" if fixed == 7 else "Step",
@@ -315,8 +318,8 @@ class ExperimentsView(QWidget):
         if (accel := summary["peak_segment_acceleration_counts_s2"]) is not None:
             info.append(f"Peak acceleration {accel:.4g} counts/s²")
         self.preview_note.setText(" · ".join(info))
-        xy = [(p.time_ms/1000, p.value) for p in (points[1::2] if mode == 1 else points)]
-        self.preview_plot.draw([("Requested", xy, "target" if mode == 1 else "line", REFERENCE[0])],
+        xy = [(p.time_ms/1000, p.value) for p in (points[1:] if mode == 1 else points)]
+        self.preview_plot.draw([("Requested", xy, "line", REFERENCE[0])],
                                "Planned time (s)", "Velocity (raw)" if mode == 3 else "Position (counts)", object())
         if mode == 7:
             velocity = [((x+xp)/2, (y-yp)/(x-xp)) for (xp, yp), (x, y) in zip(xy, xy[1:]) if x > xp]
@@ -367,7 +370,7 @@ class ExperimentsView(QWidget):
         layout.addWidget(self.dashboard_details)
         bar = QGridLayout()
         self.basis = QComboBox()
-        self.basis.addItems(("Firmware acquisitions", "Host capture time", "Shutdown observations"))
+        self.basis.addItems(("Firmware acquisitions", "Host capture time", "Shutdown observations", "Synthetic model time"))
         self.signal = QComboBox()
         self.signal.addItems(("No extra plot", "Position error (counts)", "Velocity error (raw)", "Current (raw)",
                               "Voltage (raw)", "Statusword", "Sampling interval (ms)", "CAN ACK observations",
@@ -375,10 +378,11 @@ class ExperimentsView(QWidget):
         self.autoscroll = QCheckBox("Auto-scroll")
         self.autoscroll.setChecked(True)
         self.pause = QCheckBox("Pause plots")
+        self.connect_lines = QCheckBox("Connect observations")
         self.visible_window = QSpinBox(minimum=0, maximum=300, specialValueText="Full run", suffix=" s")
         self.live_stop = button("Stop motor", self.mode_view.stop_button.click)
         for i, widget in enumerate((self.basis, self.signal, self.visible_window, button("Reset view", self._full_run),
-                                    self.autoscroll, self.pause, self.live_stop)):
+                                    self.autoscroll, self.pause, self.live_stop, self.connect_lines)):
             bar.addWidget(widget, i//4, i%4)
         bar.setColumnStretch(1, 1)
         layout.addLayout(bar)
@@ -394,7 +398,7 @@ class ExperimentsView(QWidget):
         self.plot_note.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(self.plot_note)
         for change in (self.basis.currentIndexChanged, self.signal.currentIndexChanged,
-                       self.visible_window.valueChanged, self.autoscroll.toggled, self.pause.toggled):
+                       self.visible_window.valueChanged, self.autoscroll.toggled, self.pause.toggled, self.connect_lines.toggled):
             change.connect(self._reset_plot)
         self.tabs.addTab(live, "Live Analysis && Replay")
 
@@ -440,7 +444,8 @@ class ExperimentsView(QWidget):
         self._drawn = key
         basis = self.basis.currentIndex()
         manual_range = self.plot.time_range()
-        scope = ("Firmware elapsed time (s)", "Host elapsed time (s)", "Time after verified disable (s)")[basis]
+        scope = ("Firmware acquisition elapsed (s)", "Host capture elapsed (s)", "Time after verified disable (s)",
+                 "Synthetic model elapsed (s)")[basis]
         if basis == 1 and any(m.get("provenance") == "historical activity" for m, *_ in groups):
             scope = "Capture elapsed time (s) · historical logs use wall-clock offsets"
         extra = self.signal.currentText()
@@ -455,13 +460,23 @@ class ExperimentsView(QWidget):
             for index, group in enumerate(groups):
                 points, refs, markers = self._points(group, basis, metric)
                 prefix = f"{index+1} " if len(groups) > 1 else ""
-                manifest, _, _, metrics = group
-                connected_reference = manifest.get("provenance") == "synthetic" and not metrics.get("observed_sequence_gaps")
-                series.extend(((prefix+"Observed", points, "point", MEASURED[index]),
-                               (prefix+"Requested", refs, "line" if connected_reference else "target", REFERENCE[index])))
-                if index == 0:
+                manifest = group[0]
+                synthetic = manifest.get("provenance") == "synthetic"
+                gap = 0.16 if synthetic else 0.40
+                step = (metric == "Position (counts)" and manifest["mode"] == 1) or (
+                    metric == "Velocity (raw)" and manifest["mode"] == 3)
+                if self.connect_lines.isChecked():
+                    for segment in trace_segments(points, gap):
+                        series.append((prefix+"Observed", segment, "solid" if len(segment) > 1 else "point",
+                                       MEASURED[index]))
+                else:
+                    series.append((prefix+"Observed", [(x, y) for x, y, _ in points], "point", MEASURED[index]))
+                for segment in trace_segments(refs, gap, staircase=step):
+                    series.append((prefix+"Requested", segment, "line" if len(segment) > 1 else "target",
+                                   REFERENCE[index]))
+                if index == 0 and plot is self.plot:
                     marks = markers
-                ranges.extend(x for x, _ in (*points, *refs))
+                ranges.extend(x for x, _, _ in (*points, *refs))
             plot.draw(series, scope if plot is axes[-1][0] else "", metric,
                       self._plot_revision, self.autoscroll.isChecked(),
                       self.visible_window.value(), markers=marks)
@@ -490,7 +505,7 @@ class ExperimentsView(QWidget):
         origin = manifest["host_monotonic_origin_ns"]
         actual, reference, markers = [], [], []
         clocks = ("position_time_us", "velocity_time_us", "status_time_us", "voltage_time_us", "firmware_time_us")
-        firmware = [row for row in rows if row["source"] in ("MODE_OBSERVE1", "SYNTHETIC")]
+        firmware = [row for row in rows if row["source"] == ("SYNTHETIC" if basis == 3 else "MODE_OBSERVE1")]
         statuses = [row for row in rows if row["source"] in ("MODE_STATE", "SYNTHETIC")]
         first = min((int(row[clock]) for row in firmware for clock in clocks if row.get(clock) not in ("", None)),
                     default=0)
@@ -500,7 +515,7 @@ class ExperimentsView(QWidget):
                 for event in events:
                     raw = event.get("fields", {}).get(counter)
                     if event["type"] == "TIVA_CAN_STATUS" and str(raw).isdigit():
-                        actual.append(((event["host_monotonic_ns"] - origin)/1e9, int(raw)))
+                        actual.append(((event["host_monotonic_ns"] - origin)/1e9, int(raw), len(actual)))
             return actual, reference, markers
         error = metric in ("Position error (counts)", "Velocity error (raw)")
         rate = metric == "Sampling interval (ms)"
@@ -508,11 +523,13 @@ class ExperimentsView(QWidget):
         if error:
             metric = "Position (counts)" if metric.startswith("Position") else "Velocity (raw)"
         measured, requested, clock = MEASURES.get(metric, (None, None, None))
-        rows = firmware if basis == 0 else (statuses or firmware) if basis == 1 else rows
+        rows = firmware if basis in (0, 3) else (statuses or firmware) if basis == 1 else rows
         previous = None
         event_sync = []
-        for row in rows:
-            if basis == 0:
+        for index, row in enumerate(rows):
+            seq = reporting.number(row.get("firmware_sequence")) if row["source"] in ("MODE_OBSERVE1", "SYNTHETIC") else None
+            seq = index if seq is None else seq
+            if basis in (0, 3):
                 stamp = row.get(clock or "firmware_time_us")
                 if stamp in (None, "") or row["validity"] not in ("fresh", "synthetic"):
                     continue
@@ -530,32 +547,44 @@ class ExperimentsView(QWidget):
                 demand = row.get("target_position")
             if rate:
                 if previous is not None and x > previous:
-                    actual.append((x, (x-previous)*1000))
+                    actual.append((x, (x-previous)*1000, seq))
                 previous = x
             elif age:
                 snapshot, acquisition = row.get("firmware_time_us"), row.get("position_time_us")
                 if snapshot not in (None, "") and acquisition not in (None, ""):
-                    actual.append((x, (int(snapshot)-int(acquisition))/1000))
+                    actual.append((x, (int(snapshot)-int(acquisition))/1000, seq))
             elif error:
                 if value not in (None, "") and demand not in (None, ""):
-                    actual.append((x, int(demand)-int(value)))
+                    actual.append((x, int(demand)-int(value), seq))
             else:
                 if value not in (None, ""):
-                    actual.append((x, int(value)))
+                    actual.append((x, int(value), seq))
                 if demand not in (None, ""):
-                    reference.append((x, int(demand)))
-        for event in events:
-            if event["type"] not in {"MODE_STATE", "MOTION_PREFLIGHT", "MODE7_STREAM", "FAILURE",
-                                     "DEMO_START", "DEMO_END", "SYNTHETIC_STEP", "SIMULATED_TELEMETRY_GAP"}:
+                    reference.append((x, int(demand), seq))
+        named_events = {"MOTION_PREFLIGHT": "Preflight", "MODE7_STREAM": "Stream ended",
+                        "FAILURE": "Operation failed", "HISTORICAL_START_REQUEST": "Start requested",
+                        "START_ACKNOWLEDGED": "Start accepted", "DEMO_START": "Demo start",
+                        "SYNTHETIC_STEP": "Command step", "SIMULATED_TELEMETRY_GAP": "Telemetry gap"}
+        recorded = set()
+        for event in sorted(events, key=lambda item: item["host_monotonic_ns"]):
+            kind = event["type"]
+            fields = event.get("fields") or {}
+            if kind in ("MODE_STATE", "DEMO_END"):
+                state = fields.get("state")
+                name = {"prepared": "Prepared", "completed": "Completed", "stopped": "Stopped", "fault": "Fault"}.get(state)
+            else:
+                name = named_events.get(kind)
+            if not name or name in recorded:
                 continue
             stamp = event["host_monotonic_ns"]
-            name = event["type"] + " " + str(event.get("fields", {}).get("state", ""))
-            if basis == 1:
+            if basis == 1 or (basis == 3 and manifest.get("provenance") == "synthetic"):
                 markers.append(((stamp-origin)/1e9, name))
+                recorded.add(name)
             elif basis == 0 and event_sync:
                 nearest, x = min(event_sync, key=lambda point: abs(point[0]-stamp))
                 if abs(nearest-stamp) <= 350_000_000:
-                    markers.append((x, name + " · nearby sample"))
+                    markers.append((x, name + " (nearby)"))
+                    recorded.add(name)
         return actual, reference, markers
 
     def _update_dashboard(self, group, count):
@@ -567,7 +596,8 @@ class ExperimentsView(QWidget):
             return
         basis = self.basis.currentIndex()
         displayed = [r for r in rows if (
-            r["source"] in ("MODE_OBSERVE1", "SYNTHETIC") if basis == 0 else
+            r["source"] == "MODE_OBSERVE1" if basis == 0 else
+            r["source"] == "SYNTHETIC" if basis == 3 else
             r["source"] in ("MODE_STATE", "SYNTHETIC") if basis == 1 else
             r.get("since_verified_disable_us") not in (None, ""))]
         displayed = displayed or rows
@@ -582,9 +612,9 @@ class ExperimentsView(QWidget):
         ticks = sorted({int(r[clock]) for r in samples if r.get(clock) not in (None, "")})
         frequency = (len(ticks)-1) * (1e6 if device_clock else 1e9)/(ticks[-1]-ticks[0]) if len(ticks) > 1 else None
         can = next((e.get("fields", {}) for e in reversed(events) if e["type"] == "TIVA_CAN_STATUS"), {})
-        health = f"TEC {can.get('tec','?')} / REC {can.get('rec','?')} / ACK {can.get('ack','?')}" if can else "Unavailable"
+        health = f"TEC {can.get('tec', reporting.UNKNOWN)} / REC {can.get('rec', reporting.UNKNOWN)} / ACK {can.get('ack', reporting.UNKNOWN)}" if can else "Unavailable"
         if str(can.get("fault")) == "1":
-            health = "Fault ? " + health
+            health = "Fault · " + health
         elapsed = max(0, (int(rows[-1]["host_monotonic_ns"]) - origin)/1e9)
         outcome = manifest.get("firmware_result") or {}
         provenance = manifest.get("provenance", "live capture").upper()
@@ -594,21 +624,26 @@ class ExperimentsView(QWidget):
                                f"Mode {manifest['mode']} · {outcome.get('state', latest['phase'])} · {elapsed:.2f} s · "
                                f"Step {reporting.display(feedback('step'))}{f'/{total}' if total else ''}")
         recorded = manifest.get("captured_count", len(rows))
-        losses = max(metrics.get("observed_sequence_gaps", 0), int(feedback("firmware_dropped_total") or 0))
+        counts = (reporting.sequence_gaps(manifest, metrics), reporting.number(feedback("firmware_dropped_total")))
+        losses = max((n for n in counts if n is not None), default=None)
+        loss_label = reporting.UNKNOWN if losses is None else str(losses)
+        if manifest.get("provenance") == "historical activity":
+            loss_label += " (source loss unknown)" if losses is not None else ""
         if metrics and basis != 2:
             rate_key = ("synthetic_sampling" if latest["source"] == "SYNTHETIC" else
                         "firmware_sampling" if basis == 0 else "host_status_sampling")
             saved_rate = (metrics.get(rate_key) or {}).get("observed_hz")
             if saved_rate is not None:
                 frequency = saved_rate
-        freshness = str(latest["validity"]).replace("_", " ")
+        freshness = (reporting.UNKNOWN if latest["validity"] == "snapshot_freshness_unknown"
+                     else str(latest["validity"]).replace("_", " "))
         if self.session.capturing and not self._replays:
             age_ms = max(0, (monotonic_ns()-int(latest["host_monotonic_ns"]))/1e6)
-            freshness += f" ? last received {age_ms:.0f} ms ago"
+            freshness += f" · last received {age_ms:.0f} ms ago"
         self.dashboard_details.setText(
             f"Position {reporting.display(feedback('actual_position'))} counts · Velocity {reporting.display(feedback('actual_velocity'))} raw · "
             f"Current {reporting.display(feedback('current_raw'))} raw · Voltage {reporting.display(feedback('voltage_raw'))} raw · CAN {health}\n"
-            f"{latest['source']} · {reporting.display(frequency)} Hz · {recorded} samples · {losses} sequence gaps · "
+            f"{latest['source']} · {reporting.display(frequency)} Hz · {recorded} samples · {loss_label} sequence gaps · "
             f"{sum((manifest.get('queue_drops') or {}).values())} host drops · {freshness}")
 
 
@@ -617,9 +652,7 @@ class ExperimentsView(QWidget):
         layout = QVBoxLayout(page)
         bar = QGridLayout()
         self.category = QComboBox()
-        self.category.addItems(("All metrics", "Experiment summary", "Position performance", "Velocity performance",
-                                "Trajectory tracking", "Timing performance", "CAN communication quality",
-                                "Shutdown verification", "Dataset quality"))
+        self.category.addItems(("All metrics", *reporting.CATEGORIES))
         self.category.currentIndexChanged.connect(self._render_metrics)
         self.window_start = QLineEdit(placeholderText="Start (capture s)")
         self.window_end = QLineEdit(placeholderText="End (capture s)")
@@ -633,17 +666,25 @@ class ExperimentsView(QWidget):
         self.result_note = label("Open a run from Experiment History to inspect metrics and diagnostics.")
         layout.addWidget(self.result_note)
         self.results = table(("Category", "Metric", "Value", "Unit", "Definition / applicability"))
-        self.results.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-        self.results.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
+        self.results.setColumnWidth(0, 152)
+        self.results.setColumnWidth(1, 218)
+        self.results.horizontalHeader().setTextElideMode(Qt.TextElideMode.ElideRight)
         self.timeline = table(("Capture (s)", "Wall timestamp", "Event", "Details"))
         self.timeline.setColumnWidth(1, 185)
         self.timeline.setColumnWidth(2, 160)
-        self.shutdown = table(("Phase", "After disable (s)", "Position (counts)", "Velocity (raw)",
-                               "Statusword", "Current (raw)", "Source"))
+        self.shutdown = table(("Phase", "From disable (s)", "Position (counts)", "Velocity (raw)",
+                               "Statusword", "Current (raw)", "NMT", "Source"))
         self.shutdown.setColumnWidth(0, 175)
         self.diagnostics = QTabWidget()
         self.diagnostics.addTab(self.timeline, "Timestamped events")
         self.diagnostics.addTab(self.shutdown, "Shutdown observations")
+        shutdown_charts = QSplitter(Qt.Orientation.Vertical)
+        self.shutdown_position, self.shutdown_velocity = Plot(), Plot()
+        shutdown_charts.addWidget(self.shutdown_position)
+        shutdown_charts.addWidget(self.shutdown_velocity)
+        self.shutdown_position.range_changed.connect(self.shutdown_velocity.set_time_range)
+        self.shutdown_velocity.range_changed.connect(self.shutdown_position.set_time_range)
+        self.diagnostics.addTab(shutdown_charts, "Shutdown plots")
         split = QSplitter(Qt.Orientation.Vertical)
         split.addWidget(self.results)
         split.addWidget(self.diagnostics)
@@ -657,13 +698,17 @@ class ExperimentsView(QWidget):
         self.filter = QLineEdit(placeholderText="Filter by name, node, mode, date, result, or provenance")
         self.filter.textChanged.connect(self._load_history)
         layout.addWidget(self.filter)
-        self.history = table(("Run", "Node", "Mode", "Type", "Date", "Duration (s)", "Result", "Quality"))
+        self.history = table(("Run", "Node", "Mode", "Type", "Date", "Capture (s)", "Result", "Quality"))
         self.history.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.history.setSortingEnabled(True)
         self.history.setColumnWidth(0, 220)
         self.history.setColumnWidth(4, 130)
         self.history.setColumnWidth(7, 170)
+        self._open_timer = QTimer(self, singleShot=True, interval=135)
+        self._open_timer.timeout.connect(self._open_selection)
         self.history.itemSelectionChanged.connect(self._history_detail)
+        self.history.itemSelectionChanged.connect(lambda: self._open_timer.start())
+        self.history.itemDoubleClicked.connect(lambda _: self._replay())
         self.history_note = label()
         self.history_preview = QPlainTextEdit(readOnly=True)
         self.history_preview.setPlaceholderText("Select a run for configuration, results and notes.")
@@ -685,7 +730,7 @@ class ExperimentsView(QWidget):
         self.tabs.addTab(panel, "Experiment History")
 
     def _load_history(self):
-        selected = set(self._selected())
+        selected = set(self._selected()) | set(self._open_paths)
         query = self.filter.text().casefold().split()
         entries = []
         for path, manifest in storage.history(self.session.root):
@@ -696,9 +741,12 @@ class ExperimentsView(QWidget):
                 quality = reporting.dataset_quality(manifest, metrics)
             except (ValueError, OSError):
                 continue
-            duration = manifest.get("duration_s")
+            duration = manifest.get("capture_duration_s")
             if duration is None:
-                duration = metrics.get("host_observation_span_s")
+                duration = metrics.get("capture_duration_s")
+            if duration is None:
+                duration = manifest.get("duration_s") if manifest.get("provenance") == "historical activity" else (
+                    metrics.get("host_observation_span_s"))
             values = (manifest["name"], manifest["node"], manifest["mode"],
                       manifest["type"], manifest["created_at"][:19],
                       round(duration, 3) if duration is not None else None, result, quality)
@@ -754,50 +802,89 @@ class ExperimentsView(QWidget):
         except (OSError, ValueError, KeyError) as exc:
             self.history_preview.setPlainText(str(exc))
 
+    def _open_selection(self):
+        if paths := self._selected():
+            self._activate_runs(paths)
+
     def _replay(self, paths=None):
         paths = self._selected() if paths is None or isinstance(paths, bool) else paths
-        if not paths:
-            return
+        if paths and self._activate_runs(paths):
+            self.tabs.setCurrentIndex(1)
+
+    def _history_results(self):
+        paths = self._selected()
+        if paths and self._activate_runs(paths):
+            self.tabs.setCurrentIndex(2)
+
+    def _activate_runs(self, paths):
+        paths = list(dict.fromkeys(paths))[:4]
+        if set(paths) == set(self._open_paths):
+            return True
         try:
             groups = []
-            for path in paths[:4]:
+            for path in paths:
                 manifest, _, metrics = reporting.load_report(path)
                 rows = list(storage.iter_samples(path))
                 manifest["captured_count"] = len(rows)
                 if len(rows) > 3600:
                     rows = [rows[i*(len(rows)-1)//3599] for i in range(3600)]
                 groups.append((manifest, list(storage.iter_events(path)), rows, metrics))
+            self._open_paths = paths
+            self._selection_path = paths[0]
+            self._report_paths = paths
             self._replays = groups
-            firmware = all(any(r["source"] in ("MODE_OBSERVE1", "SYNTHETIC") for r in rowset)
-                           for _, _, rowset, _ in groups)
-            self.basis.setCurrentIndex(0 if firmware else 1)
-            self.tabs.setCurrentIndex(1)
+            self._reports = [(manifest, metrics) for manifest, _, _, metrics in groups]
+            with QSignalBlocker(self.history), QSignalBlocker(self.basis), QSignalBlocker(self.pause):
+                self.history.clearSelection()
+                for i in range(self.history.rowCount()):
+                    if Path(self.history.item(i, 0).data(Qt.ItemDataRole.UserRole)) in paths:
+                        self.history.selectionModel().select(
+                            self.history.model().index(i, 0),
+                            QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows)
+                self.pause.setChecked(False)
+                if all(m.get("provenance") == "synthetic" for m, *_ in groups):
+                    self.basis.setCurrentIndex(3)
+                else:
+                    device_time = all(any(r["source"] == "MODE_OBSERVE1" for r in rows)
+                                      for _, _, rows, _ in groups)
+                    self.basis.setCurrentIndex(0 if device_time else 1)
+            self._history_detail()
+            self._render_metrics()
+            self._render_diagnostics(groups[0])
             self._full_run()
+            return True
         except (OSError, ValueError, KeyError) as exc:
             self._message(str(exc))
-
-    def _history_results(self):
-        paths = self._selected()
-        if paths:
-            try:
-                self._show_results(paths[:4])
-                self.tabs.setCurrentIndex(2)
-            except (OSError, ValueError, KeyError) as exc:
-                self._message(str(exc))
+            return False
 
     def _show_results(self, paths):
-        self._selection_path = paths[0]
-        self._report_paths = paths
-        self._reports = [(manifest, metrics) for manifest, _, metrics in map(reporting.load_report, paths)]
-        self._render_metrics()
-        manifest = self._reports[0][0]
-        events = list(storage.iter_events(paths[0]))
+        if self._activate_runs(paths):
+            self._full_results()
+
+    def _render_diagnostics(self, group):
+        manifest, events, samples, metrics = group
         self._show_timeline(events, manifest["host_monotonic_origin_ns"])
-        put_rows(self.shutdown, reporting.shutdown_rows(events, storage.iter_samples(paths[0])))
+        shutdown = (metrics.get("shutdown") or {}).get("rows")
+        records = list(reporting.shutdown_rows(events, samples, manifest.get("firmware_result"),
+                                               observations=shutdown))
+        put_rows(self.shutdown, records or [("No shutdown observations", None, None, None, None, None, None, None)])
         if not events:
             put_rows(self.timeline, [(None, None, "No events", "This dataset has no retained events.")])
-        if not self.shutdown.rowCount():
-            put_rows(self.shutdown, [("No shutdown observations", None, None, None, None, None, None)])
+        timed = [row for row in records if row[1] is not None]
+        for plot, column, unit in ((self.shutdown_position, 2, "Position (counts)"),
+                                   (self.shutdown_velocity, 3, "Velocity (raw)")):
+            series = []
+            for index, phase in enumerate(("Pre-disable hold", "Post-disable check", "Fault-triggering check", "Passive after fault")):
+                xy = [(row[1], row[column]) for row in timed if row[0] == phase and row[column] is not None]
+                series.append((phase, xy, "target" if index == 2 else "point", MEASURED[index]))
+            plot.draw(series, "Time relative to verified disable (s)", unit, object(),
+                      markers=[(0, "Disable verified")] if timed else (),
+                      empty="Verified-disable timing or feedback unavailable")
+        if timed:
+            low, high = min(0, *(row[1] for row in timed)), max(0.001, *(row[1] for row in timed))
+            pad = max(0.003, (high-low)*0.04)
+            for plot in (self.shutdown_position, self.shutdown_velocity):
+                plot.set_time_range(low-pad, high+pad)
 
     def _render_metrics(self, *_):
         if not self._reports:
@@ -813,19 +900,22 @@ class ExperimentsView(QWidget):
                 values = [run[index][2] for run in rendered]
                 rows.append((category, name, *values, unit, details))
         put_rows(self.results, rows)
-        for index in range(len(self._reports)):
-            self.results.setColumnWidth(index+2, 180 if len(self._reports) > 1 else 235)
+        viewport = self.results.viewport().width()
+        count = len(self._reports)
+        for index in range(count):
+            self.results.setColumnWidth(index+2, max(114, min(210, (viewport-505)//count)))
+            for row in range(self.results.rowCount()):
+                self.results.item(row, index+2).setToolTip(self.results.item(row, index+2).text())
+        self.results.setColumnWidth(count+2, 92)
         run, metrics = self._reports[0]
         scope = "Full run" if metrics.get("host_window_s") is None else "Selected capture-time interval"
         self.result_note.setText(f"{scope} · {run.get('provenance', 'live recording').upper()} · "
                                  "Events and shutdown observations show the first selected run.")
 
     def _full_results(self):
-        if self._selection_path:
-            try:
-                self._show_results(self._report_paths)
-            except (OSError, ValueError, KeyError) as exc:
-                self._message(str(exc))
+        if self._replays:
+            self._reports = [(manifest, metrics) for manifest, _, _, metrics in self._replays]
+            self._render_metrics()
 
     def _use_plot_range(self):
         if (not self._selection_path or not self._replays or self.basis.currentIndex() != 1
@@ -857,7 +947,7 @@ class ExperimentsView(QWidget):
         put_rows(self.timeline, [
             (round((e["host_monotonic_ns"]-origin)/1e9, 3), e.get("original_timestamp", "—"), e["type"],
              "  ".join([*e.get("labels", ()), *(f"{k}={v}" for k, v in e.get("fields", {}).items())]))
-            for e in list(events)[-800:]
+            for e in sorted(events, key=lambda entry: entry["host_monotonic_ns"])[-800:]
         ])
 
     def _export(self):
@@ -929,6 +1019,17 @@ class ExperimentsView(QWidget):
 
     def follow_live(self):
         self._replays.clear()
+        self._open_paths.clear()
+        self._reports.clear()
+        self._selection_path = None
+        with QSignalBlocker(self.history):
+            self.history.clearSelection()
+        for data in (self.results, self.timeline, self.shutdown):
+            data.setRowCount(0)
+        for plot in (self.shutdown_position, self.shutdown_velocity):
+            plot.draw([], "", "", object(), empty="Waiting for shutdown evidence")
+        self.result_note.setText("Waiting for the current recording to finish.")
+        self._open_timer.stop()
         self.pause.setChecked(False)
         self.basis.setCurrentIndex(0 if "MODE_OBSERVE1" in self._context[-1] else 1)
         self._full_run()
@@ -956,9 +1057,8 @@ class ExperimentsView(QWidget):
             self._load_history()
             if not self._replays:
                 try:
-                    self._show_results([recorder.path])
-                    self._replay([recorder.path])
-                    self.tabs.setCurrentIndex(2)
+                    if self._activate_runs([recorder.path]):
+                        self.tabs.setCurrentIndex(2)
                 except (OSError, ValueError, KeyError) as exc:
                     self._message(str(exc))
         elif (recorder and self.session.capturing and self.tabs.currentIndex() == 2

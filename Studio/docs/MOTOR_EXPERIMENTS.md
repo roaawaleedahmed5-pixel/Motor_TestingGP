@@ -40,6 +40,21 @@ capture offsets. Cached feedback freshness and unavailable fields remain unknown
 evicted records is marked incomplete. Activity event summaries and arbitrary console text are outside
 the supported import format.
 
+### Evidence review
+
+Opening a run in Experiment History updates Live Analysis and Results together. Select up to four
+runs for comparison. Use **Connect observations** for line segments with sequence and timing breaks.
+Discrete recorded commands use a staircase over contiguous samples. Synthetic model time, firmware
+acquisition time and host capture offsets are labeled separately.
+
+Imported Raw traffic uses correlated readbacks for motor identity and keeps capture time separate
+from nominal Mode 7 cycle time. Legacy sample loss and freshness are unknown. Only recorded,
+validated references are plotted. Re-import earlier archives to recover node and session context.
+Results distinguish first observed position from initialization readback and separate cumulative CAN
+counters from bracketed run changes. The shutdown charts align observations to verified disable
+where possible. The pre-hold offset is estimated from hold age and disable latency. Passive
+stationary evidence and residual velocity remain separate from the firmware terminal fault.
+
 ### Demonstration screenshots
 
 [Experiment Setup](images/experiments/experiment-setup.png) ?
@@ -133,7 +148,7 @@ Local ARM GCC 14.3.1 built both images against TivaWare 2.2.0.295. The base imag
 | Feature | 96,172 B | 2,172 B | 4,968 B | 98,344 B |
 | Difference | +2,424 B | 0 B | +120 B | +2,424 B |
 
-The 127-character optional frame is 129 bytes with CRLF. With the existing 250 ms poll this is at most 516 B/s of sample TX overhead. The firmware also enforces a 5 Hz ceiling, which corresponds to 645 B/s of frames if the same transport were polled faster. A 115200 baud 8N1 link has a nominal capacity of 11,520 bytes/s per direction. Existing replies, Tiva queue residency, diagnostics and physical link timing still require on-target measurement. Host tests cover framing, optional saturation, sequence loss, Stop, MCU-reset handling, invalid profiles and recording recovery. The four original portable C programs and the new observation test passed. The separate standalone V5 image also built. The desktop suite passed 57 tests including offscreen GUI workflows, historical log import and all 4,800 C/Python reference comparisons.
+The 127-character optional frame is 129 bytes with CRLF. With the existing 250 ms poll this is at most 516 B/s of sample TX overhead. The firmware also enforces a 5 Hz ceiling, which corresponds to 645 B/s of frames if the same transport were polled faster. A 115200 baud 8N1 link has a nominal capacity of 11,520 bytes/s per direction. Existing replies, Tiva queue residency, diagnostics and physical link timing still require on-target measurement. Host tests cover framing, optional saturation, sequence loss, Stop, MCU-reset handling, invalid profiles and recording recovery. The four original portable C programs and the new observation test passed. The separate standalone V5 image also built. The desktop suite passed 58 tests including offscreen GUI workflows, historical log import and all 4,800 C/Python reference comparisons.
 
 ### Separate flashing procedure
 

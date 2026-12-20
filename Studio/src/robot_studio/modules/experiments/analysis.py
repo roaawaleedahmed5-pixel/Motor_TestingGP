@@ -1,6 +1,8 @@
 """Metrics over observed data with explicit timing and coverage rules."""
 from dataclasses import dataclass
 from math import sqrt
+
+from .telemetry import shutdown_sample, signed
 from statistics import mean, median, pstdev
 
 
@@ -70,7 +72,131 @@ def sampling(times_s):
             "observed_hz": len(intervals) / sum(intervals) if intervals else None}
 
 
-def calculate(samples, events, result):
+def number(value):
+    if isinstance(value, bool) or value in (None, ""):
+        return None
+    try:
+        return int(value)
+    except (ValueError, TypeError):
+        return None
+
+
+def _shutdown(events, samples, result):
+    """Keep hold, checked SDO, and passive bus evidence on their own terms."""
+    rows = []
+    hold = next((entry.get("fields", {}) for entry in reversed(events)
+                 if entry["type"] == "MODE7_FINAL_HOLD"), {})
+    stream = next((entry for entry in reversed(events) if entry["type"] == "MODE7_STREAM"), {})
+    if hold and (number(hold.get("frames")) or hold.get("frames") is None):
+        age = number(hold.get("age_us"))
+        disable = number(hold.get("disable_us"))
+        offset = -(age + disable) if str(hold.get("disable_verified")) == "1" and (
+            age is not None and age >= 0 and disable is not None and disable > 0) else None
+        rows.append({"phase": "Pre-disable hold", "time_us": offset,
+                     "position": number(hold.get("pos")), "velocity": number(hold.get("vel")),
+                     "source": "MODE7_FINAL_HOLD", "estimated_time": offset is not None})
+    post = []
+    shutdown_sources = {"MODE7_FINAL_SAMPLE", "MODE7_PASSIVE_VEL", "MODE7_PASSIVE_STATUS",
+                        "MODE7_PASSIVE_HEARTBEAT", "SYNTHETIC_SHUTDOWN"}
+    for row in samples:
+        offset = number(row.get("since_verified_disable_us"))
+        if offset is None or row["source"] not in shutdown_sources:
+            if row.get("phase") == "stopping" and row["source"] in ("MODE_STATE", "MODE_OBSERVE1"):
+                rows.append({"phase": "Stopping snapshot (unaligned)", "time_us": None,
+                             "position": number(row.get("actual_position")), "velocity": number(row.get("actual_velocity")),
+                             "statusword": number(row.get("statusword")), "current": number(row.get("current_raw")),
+                             "nmt": number(row.get("nmt")), "source": row["source"]})
+            continue
+        post.append({"phase": "Passive after fault" if row["source"].startswith("MODE7_PASSIVE")
+                     else "Post-disable check", "time_us": offset,
+                     "position": number(row.get("actual_position")), "velocity": number(row.get("actual_velocity")),
+                     "statusword": number(row.get("statusword")), "current": number(row.get("current_raw")),
+                     "nmt": number(row.get("nmt")), "source": row["source"], "index": number(row.get("firmware_sequence"))})
+    # Keep any additional records retained only in the diagnostic stream.
+    identities = {(row["source"], row["time_us"], row["index"]) for row in post}
+    for entry in events:
+        sample = shutdown_sample("", None, 7, entry)
+        if sample is None:
+            continue
+        identity = sample.source, sample.since_verified_disable_us, sample.firmware_sequence
+        if identity not in identities:
+            identities.add(identity)
+            post.append({"phase": "Passive after fault" if sample.source.startswith("MODE7_PASSIVE")
+                         else "Post-disable check", "time_us": sample.since_verified_disable_us,
+                         "position": sample.actual_position, "velocity": sample.actual_velocity,
+                         "statusword": sample.statusword, "current": sample.current_raw, "nmt": sample.nmt,
+                         "source": sample.source, "index": sample.firmware_sequence})
+    post.sort(key=lambda row: row["time_us"])
+    checks = [row for row in post if row["source"] == "MODE7_FINAL_SAMPLE" and row["velocity"] is not None]
+    reason = result.get("reason")
+    trigger = None
+    if reason == "MODE7_STATIONARY_VELOCITY" and checks:
+        last = checks[-1]
+        indexes = [row["index"] for row in checks]
+        # This firmware records the failing check before returning the velocity
+        # fault. Require a matching stream report and contiguous check trace.
+        if (reason in stream.get("labels", ()) and indexes == list(range(len(indexes))) and
+                abs(last["velocity"]) > 1 and (
+                    result.get("fault_position") is None or
+                    (last["position"], last["velocity"]) ==
+                    (result["fault_position"], result.get("fault_velocity")))):
+            trigger = last
+            trigger["phase"] = "Fault-triggering check"
+    if trigger is None and reason == "MODE7_STATIONARY_VELOCITY" and result.get("fault_velocity") is not None:
+        rows.append({"phase": "Fault snapshot", "time_us": None, "source": "MODE_STATE",
+                     "position": result.get("fault_position"), "velocity": result["fault_velocity"]})
+    passive = [row for row in post if row["phase"] == "Passive after fault"]
+    passive_velocity = [row for row in passive if row["velocity"] is not None]
+    passive_position = [row for row in passive if row["position"] is not None]
+    positions = [row for row in post if row["position"] is not None]
+    end = next((entry.get("fields", {}) for entry in reversed(events)
+                if entry["type"] == "MODE7_PASSIVE_END"), {})
+    summary = next((entry.get("fields", {}) for entry in reversed(events)
+                    if entry["type"] in ("MODE7_SHUTDOWN_OBSERVATION", "MODE7_PASSIVE_SUMMARY")), {})
+    def span(entries):
+        return (entries[-1]["time_us"] - entries[0]["time_us"])/1e6 if len(entries) > 1 else None
+
+    return {"rows": rows + post,
+            "trigger_velocity": trigger["velocity"] if trigger else (
+                result.get("fault_velocity") if reason == "MODE7_STATIONARY_VELOCITY" else None),
+            "trigger_time_s": trigger["time_us"]/1e6 if trigger else None,
+            "post_disable_displacement_counts": positions[-1]["position"] - positions[0]["position"]
+            if len(positions) > 1 else None,
+            "passive_displacement_counts": passive_position[-1]["position"] - passive_position[0]["position"]
+            if len(passive_position) > 1 else None,
+            "last_passive_velocity_raw": passive_velocity[-1]["velocity"] if passive_velocity else None,
+            "post_disable_span_s": span(post), "passive_span_s": span(passive),
+            "passive_window_us": number(end.get("window_us")), "passive_dropped": number(end.get("dropped")),
+            "stationary_evidence": summary.get("result")}
+
+
+def _can_metrics(events):
+    counters = [(e["host_monotonic_ns"], e["fields"]) for e in events if e["type"] == "TIVA_CAN_STATUS"]
+    fields = ("ack", "tec", "rec", "peak_tec", "peak_rec", "tx_ok", "tx_att", "rx_hw")
+    result = {key: next((value for _, counters_at_time in reversed(counters)
+                        if (value := number(counters_at_time.get(key))) is not None), None)
+              for key in fields}
+    start = next((e["host_monotonic_ns"] for e in events if e["type"] in (
+        "HISTORICAL_START_REQUEST", "DEMO_START") or (e["type"] == "OPERATOR_REQUEST" and
+        e["fields"].get("action") == "mode_start")), None)
+    end = next((e["host_monotonic_ns"] for e in events if e["type"] == "MODE_STATE" and
+                e["fields"].get("state") in ("completed", "fault", "stopped") and
+                start is not None and e["host_monotonic_ns"] > start), None)
+    result["ack_delta"] = None
+    if start is not None and end is not None:
+        prior = next(((t, number(v.get("ack"))) for t, v in reversed(counters) if t <= start), None)
+        later = next(((t, number(v.get("ack"))) for t, v in counters if t >= end), None)
+        if prior and later and start-prior[0] <= 1_000_000_000 and later[0]-end <= 1_000_000_000:
+            readings = [number(v.get("ack")) for t, v in counters if prior[0] <= t <= later[0]]
+            reset = any(e["type"] == "CONTROLLER_SESSION_START" and prior[0] < e["host_monotonic_ns"] <= later[0]
+                        for e in events)
+            if not reset and all(v is not None for v in readings) and readings == sorted(readings):
+                result["ack_delta"] = readings[-1] - readings[0]
+                result["ack_delta_span_s"] = (later[0]-prior[0])/1e9
+    return result
+
+
+def calculate(samples, events, result, configuration=None, *, sliced=False):
     position_pairs = []
     velocity_pairs = []
     observations = []
@@ -79,22 +205,43 @@ def calculate(samples, events, result):
     last_snapshot_us = None
     lost = duplicates = reordered = 0
     last_sequence = None
+    events = sorted(events, key=lambda event: event["host_monotonic_ns"])
+    configuration = configuration or {}
+    usable = []
+    shutdown = []
+    freshness = set()
+    observed_bounds = []
     for row in samples:
+        if row.get("since_verified_disable_us") not in (None, "") or row.get("phase") == "stopping":
+            shutdown.append(row)
+        if row["source"] in ("MODE_STATE", "MODE_OBSERVE1", "SYNTHETIC"):
+            freshness.add({"snapshot_freshness_unknown": "Unknown", "fresh": "Firmware reported fresh",
+                           "stale": "Firmware reported stale", "synthetic": "Synthetic"}.get(row.get("validity"), "Unknown"))
+            observed_bounds.append(int(row["host_monotonic_ns"]))
+            if row.get("validity") not in ("stale", "invalid"):
+                usable.append(row)
         if row["source"] == "MODE_STATE":
             observations.append(row)
         if row["source"] not in ("MODE_OBSERVE1", "SYNTHETIC"):
             continue
-        seq = int(row["firmware_sequence"])
+        seq = number(row.get("firmware_sequence"))
+        if seq is None:
+            continue
         if last_sequence is not None and seq <= last_sequence:
             duplicates += seq == last_sequence
             reordered += seq < last_sequence
             continue
-        lost += seq - (last_sequence if last_sequence is not None else -1) - 1
+        if last_sequence is not None:
+            lost += seq-last_sequence-1
+        elif not sliced and configuration.get("provenance") != "historical activity":
+            lost += seq
         last_sequence = seq
         if row["validity"] not in ("fresh", "synthetic"):
             continue
         clock = "velocity_time_us" if int(row["mode"]) == 3 else "position_time_us"
-        stamp = int(row[clock])
+        stamp = number(row.get(clock))
+        if stamp is None:
+            continue
         if last_snapshot_us is not None and stamp <= last_snapshot_us:
             continue
         last_snapshot_us = stamp
@@ -104,7 +251,9 @@ def calculate(samples, events, result):
             reference = row.get(f"reference_{name}")
             measured = row.get(f"actual_{name}")
             if reference not in ("", None) and measured not in ("", None):
-                pairs.append(Pair(stamp / 1e6, int(reference), int(measured), seq))
+                acquired = number(row.get(f"{name}_time_us"))
+                if acquired is not None and (not pairs or acquired/1e6 > pairs[-1].time_s):
+                    pairs.append(Pair(acquired / 1e6, int(reference), int(measured), seq))
     reports = {}
     for event in events:
         if "fields" in event and event["type"] not in {
@@ -114,16 +263,44 @@ def calculate(samples, events, result):
                 reports.setdefault("first_can_status", event["fields"])
             reports[event["type"]] = event["fields"]
     mode7 = reports.get("MODE7_STREAM", {})
+    if configuration.get("provenance") == "historical activity" and result.get("state") == "unknown":
+        diagnostic = next((entry for entry in reversed(events) if entry["type"] == "MODE7_STREAM"), {})
+        reason = next((item for item in diagnostic.get("labels", ()) if item.startswith("MODE7_")), None)
+        if reason:
+            result = {**result, "state": "fault", "reason": reason, "reported_by": "MODE7_STREAM"}
     total = result.get("total")
     cycles = mode7.get("cycles")
-    can_before = reports.get("first_can_status", {})
-    can_after = reports.get("TIVA_CAN_STATUS", {})
-    ack_before, ack_after = can_before.get("ack"), can_after.get("ack")
-    ack_delta = None
-    if can_before is not can_after and ack_before and ack_after and ack_after.isdecimal() and ack_before.isdecimal():
-        ack_delta = int(ack_after) - int(ack_before)
-        if ack_delta < 0:
-            ack_delta = None
+    can = _can_metrics(events)
+    ordered = sorted(usable, key=lambda row: int(row["host_monotonic_ns"]))
+    applicable_mode = configuration.get("mode") or next((int(r["mode"]) for r in ordered), None)
+    def observed(key, reverse=False):
+        for row in reversed(ordered) if reverse else ordered:
+            value = number(row.get(key))
+            if value is not None:
+                return value, row["source"]
+        return None, None
+
+    initial, initial_source = observed("actual_position")
+    final, final_source = observed("actual_position", True)
+    final_velocity, _ = observed("actual_velocity", True)
+    init_raw = number((configuration.get("initialization") or {}).get("position"))
+    if init_raw is not None:
+        init_raw = signed(init_raw, 32)
+    cycles_number = number(cycles)
+    matched_stream = cycles_number is not None and cycles_number > 0 and (
+        number(mode7.get("rpdo")) == number(mode7.get("sync")) == cycles_number and
+        number(mode7.get("pending")) == 0)
+    span = configuration.get("capture_duration_s")
+    if span is None:
+        stamps = observed_bounds + [int(r["host_monotonic_ns"]) for r in shutdown]
+        stamps.extend(event["host_monotonic_ns"] for event in events)
+        span = (max(stamps)-min(stamps))/1e9 if len(stamps) > 1 else None
+    starts = [e["host_monotonic_ns"] for e in events if e["type"] == "HISTORICAL_START_REQUEST" or (
+        e["type"] == "OPERATOR_REQUEST" and e["fields"].get("action") == "mode_start")]
+    terminal_time = next((e["host_monotonic_ns"] for e in events if starts and e["type"] == "MODE_STATE"
+                          and e["host_monotonic_ns"] > starts[0] and e["fields"].get("state")
+                          in ("completed", "fault", "stopped")), None)
+    terminal_latency = (terminal_time-starts[0])/1e9 if terminal_time is not None else None
     host_span = (int(observations[-1]["host_monotonic_ns"]) -
                  int(observations[0]["host_monotonic_ns"])) / 1e9 if len(observations) >= 2 else None
     terminal_hold = reports.get("MODE7_FINAL_HOLD", {})
@@ -131,9 +308,14 @@ def calculate(samples, events, result):
     disable = terminal_hold.get("disable_verified")
     if disable is None and lifecycle.get("disable") == "verified":
         disable = "1"
+    shutdown_result = _shutdown(events, shutdown, result)
+    if disable is None and any(row["source"].startswith("MODE7_PASSIVE") for row in shutdown_result["rows"]):
+        disable = "1"
     if disable is None and result.get("authoritative") and result.get("state") in {"completed", "stopped"}:
         disable = "1"
     step = {"availability": "insufficient data", "reason": "No independently timestamped qualified step boundary"}
+    if applicable_mode == 7:
+        step = {"availability": "not applicable", "reason": "Interpolated trajectory"}
     if synthetic_times and "SYNTHETIC_STEP" in reports:
         pairs = velocity_pairs if not position_pairs else position_pairs
         if pairs and pairs[-1].reference != 0 and synthetic_times[-1] > 1.0:
@@ -142,19 +324,24 @@ def calculate(samples, events, result):
             step["reason"] = "Known synthetic step at 1 s"
     return {"firmware_result": result, "status_observations": len(observations),
             "host_observation_span_s": host_span,
-            "initial_position_snapshot": observations[0]["actual_position"] if observations else None,
+            "initial_position_snapshot": initial, "initial_position_source": initial_source,
+            "initialization_position": init_raw, "final_position_source": final_source,
+            "capture_duration_s": span, "motion_duration_s": cycles_number * 0.002 if matched_stream else None,
+            "start_request_to_terminal_s": terminal_latency, "feedback_freshness": ", ".join(sorted(freshness)) or "Unknown",
+            "shutdown": shutdown_result, "can": can, "evidence_version": 2,
             "disable_verified": disable == "1" if disable is not None else None,
             "host_status_sampling": sampling([int(r["host_monotonic_ns"]) / 1e9 for r in observations]),
             "firmware_sampling": sampling(confirmed_times), "synthetic_sampling": sampling(synthetic_times),
-            "observed_sequence_gaps": lost,
-            "duplicate_sequences": duplicates, "out_of_order_sequences": reordered,
+            "observed_sequence_gaps": lost if last_sequence is not None else None,
+            "duplicate_sequences": duplicates if last_sequence is not None else None,
+            "out_of_order_sequences": reordered if last_sequence is not None else None,
             "firmware_export": reports.get("STUDIO_TEL_END"),
-            "final_position_snapshot": observations[-1]["actual_position"] if observations else None,
-            "final_velocity_snapshot": observations[-1]["actual_velocity"] if observations else None,
+            "final_position_snapshot": final,
+            "final_velocity_snapshot": final_velocity,
             "position_tracking": tracking(position_pairs, 0.5),
             "velocity_tracking": tracking(velocity_pairs, 0.5),
             "step_response": step,
             "trajectory_completion_percent": 100 * int(cycles) / total
             if total and str(cycles).isdecimal() else None,
-            "sampled_ack_observation_delta": ack_delta,
+            "sampled_ack_observation_delta": can["ack_delta"],
             "diagnostics": reports}

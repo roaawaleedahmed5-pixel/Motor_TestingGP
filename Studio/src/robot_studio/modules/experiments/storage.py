@@ -83,6 +83,7 @@ class Recorder:
                 "capture_state": capture_state, "queue_drops": self.drops,
                 "provenance": self.configuration.get("provenance", "live recording"),
                 "duration_s": self.configuration.get("duration_s"),
+                "capture_duration_s": self.configuration.get("capture_duration_s"),
                 "firmware_result": self.result}
 
     def _write(self):
@@ -162,7 +163,13 @@ def analyze(path, result, window=None):
         start, end = window
         origin = json_file(path / "manifest.json")["host_monotonic_origin_ns"]
         rows = (row for row in rows if start <= (int(row["host_monotonic_ns"]) - origin) / 1e9 <= end)
-    metrics = calculate(rows, iter_events(path), result)
+    config_path = path / "configuration.json"
+    config = json_file(config_path) if config_path.is_file() else {}
+    metrics = calculate(rows, iter_events(path), result, config, sliced=window is not None)
+    if window is not None:
+        whole = calculate(iter_samples(path), iter_events(path), result, config)
+        for key in ("capture_duration_s", "motion_duration_s", "start_request_to_terminal_s", "shutdown"):
+            metrics[key] = whole[key]
     metrics["host_window_s"] = window
     return metrics
 

@@ -1,12 +1,13 @@
 """Offline activity import and deterministic demonstration runs."""
+from dataclasses import asdict
 from datetime import datetime, timezone
 from math import exp, pi, sin, cos
 from pathlib import Path
 import re
 
-from ...communication.protocol import ProtocolError, parse_mode_state
+from ...communication.protocol import MotorSettings, ProtocolError, parse_detection, parse_initialized, parse_mode_state
 from .storage import Recorder, history
-from .telemetry import Sample, STATES, diagnostic, firmware_sample, shutdown_sample, status_sample
+from .telemetry import Sample, STATES, diagnostic, firmware_sample, shutdown_sample, signed, status_sample
 
 MAX_ACTIVITY_BYTES = 16 * 1024 * 1024
 DEMONSTRATIONS = (
@@ -140,6 +141,54 @@ def _mode_state(payload):
         return None
 
 
+def _motor_contexts(rows):
+    """Recover session identity from correlated, successful readbacks."""
+    node, initialization, request = None, None, None
+    for _, _, payload in rows:
+        if payload.startswith(("> HELLO,", "STUDIO_BOOT,", "rst:", "> APPLY_NODE,", "> SAVE_NODE,")):
+            node, initialization, request = None, None, None
+        fields = payload.split(",")
+        command = fields[0]
+        if command.startswith("> "):
+            request = fields
+            if command == "> DETECT":
+                node, initialization = None, None
+            elif command == "> MOTOR_INIT":
+                initialization = None
+                if len(fields) > 2 and str(node) != fields[2]:
+                    node = None
+        elif len(fields) >= 4 and fields[:2] == ["STUDIO", "3"] and request and len(request) >= 2 and (
+                fields[2] == request[1]):
+            try:
+                identifier = int(fields[2])
+                if request[0] == "> DETECT":
+                    detection = parse_detection(payload, identifier)
+                    if detection.phase in (0, 3):
+                        node = detection.node
+                elif request[0] == "> MOTOR_INIT" and len(request) >= 8:
+                    values = tuple(map(int, request[3:8]))
+                    supply = int(request[9]) if len(request) > 9 else 36
+                    reply = parse_initialized(payload, identifier, int(request[2]), MotorSettings(*values, supply))
+                    node, initialization = reply.node, asdict(reply)
+            except (ProtocolError, ValueError):
+                pass
+            request = None
+        yield node, initialization
+
+
+def _observation(payload, run_id, mode, offset, wall):
+    if not payload.startswith("STUDIO_TEL,1,"):
+        return None
+    packed = payload[13:]
+    try:
+        candidate = int(packed[16:18], 16)
+        if 1 <= candidate <= 126:
+            return firmware_sample(run_id, candidate, mode, int(packed[:8], 16), payload, offset, wall)
+    except ValueError:
+        pass
+    return None
+
+
 def import_activity(path, root):
     """Import single-run or multi-run Raw traffic exports as offline evidence."""
     with Path(path).open("rb") as stream:
@@ -150,54 +199,83 @@ def import_activity(path, root):
     evictions = re.search(r"^# Captured activity lines; older lines evicted: (\d+)", decoded)
     evicted = int(evictions.group(1)) if evictions else None
     rows = _activity_rows(decoded)
+    contexts = list(_motor_contexts(rows))
     starts = [i for i, row in enumerate(rows) if row[2].startswith("> MODE_START,")]
-    bounds = [0, *starts[1:], len(rows)]
+    bounds = [0]
+    for prior, start in zip(starts, starts[1:]):
+        prep = next((i for i in range(start-1, prior, -1) if rows[i][2].startswith("> MODE_PREPARE,")), start)
+        bounds.append(prep)
+    bounds.append(len(rows))
     paths = []
     for first, last in zip(bounds, bounds[1:]):
         chunk = rows[first:last]
-        states = [status for _, _, payload in chunk if (status := _mode_state(payload)) and status.mode]
+        states = [(i, state) for i, (_, _, payload) in enumerate(chunk)
+                  if (state := _mode_state(payload)) and state.mode]
         if not states:
             continue
-        motion = next((status for status in states if status.state == 3), states[-1])
-        mode = motion.mode
-        started = next((index for index, row in enumerate(chunk) if row[2].startswith("> MODE_START,")), 0)
-        terminal = next((s for _, _, payload in reversed(chunk[started:])
-                         if (s := _mode_state(payload)) and s.mode == mode and s.state in (5, 6, 7)), None)
-        config = {"name": f"{Path(path).stem} · {len(paths) + 1}", "node": None,
+        started = next((i for i, row in enumerate(chunk) if row[2].startswith("> MODE_START,")), 0)
+        running = next(((i, state) for i, state in states if i >= started and state.state == 3), None)
+        mode = running[1].mode if running else states[-1][1].mode
+        first_status = running[0] if running else next(i for i, state in states if state.mode == mode)
+        terminal = next((state for i, state in states if i >= first_status and state.mode == mode and
+                         state.state in (5, 6, 7)), None)
+        node, init = contexts[first + first_status]
+        candidates = {sample.node for _, wall, payload in chunk
+                      if (sample := _observation(payload, "", mode, 0, wall)) is not None}
+        candidates.update(n for n, _ in contexts[first+first_status:last] if n is not None)
+        if node is not None:
+            candidates.add(node)
+        node = next(iter(candidates)) if len(candidates) == 1 else None
+        if init and init["node"] != node:
+            init = None
+        stamps = [row[1] for row in chunk]
+        origin = stamps[0]
+        config = {"name": f"{Path(path).stem} · {len(paths) + 1}", "node": node,
                   "mode": mode, "type": "Imported activity", "provenance": "historical activity",
-                  "source_filename": Path(path).name,
-                  "sampling_note": "Wall-clock capture timing. Legacy snapshots have unknown freshness."
+                  "source_filename": Path(path).name, "initialization": init,
+                  "sampling_note": "Wall-clock capture timing. Legacy snapshots have unknown freshness and sample loss."
                                    + (f" Export reports {evicted} evicted lines." if evicted is not None else ""),
                   "export_evicted_lines": evicted,
-                  "duration_s": max(0, (chunk[-1][1] - chunk[0][1]) / 1e9)}
+                  "capture_duration_s": (max(stamps) - min(stamps)) / 1e9}
         result = {"state": STATES[terminal.state] if terminal else "unknown",
                   "reason": terminal.reason if terminal else "No terminal MODE_STATE in supplied export",
                   "authoritative": False, "capture_complete": bool(terminal) and not evicted}
         if terminal:
-            result.update(total=terminal.total, step=terminal.step)
+            result.update(total=terminal.total, step=terminal.step, reported_by="MODE_STATE")
+            if terminal.state == 6:
+                result.update(fault_position=signed(terminal.position, 32), fault_velocity=signed(terminal.velocity, 16))
+        elif mode == 7:
+            stream = next((payload.split(",")[1] for _, _, payload in reversed(chunk)
+                           if payload.startswith("MODE7_STREAM,MODE7_")), None)
+            if stream:
+                result.update(state="fault", reason=stream, reported_by="MODE7_STREAM",
+                              total=running[1].total if running else None)
 
         def populate(recorder):
-            for stamp, wall, payload in chunk:
-                offset = wall - chunk[0][1]
+            for i, (stamp, wall, payload) in enumerate(chunk):
+                offset = wall - origin
                 recorder.offer("raw", {"original_timestamp": stamp, "host_wall_ns": wall,
                                        "host_monotonic_ns": offset, "line": payload}, wait=True)
                 state = _mode_state(payload)
                 entry = diagnostic(payload, offset, wall)
                 sample = None
+                if i == started and payload.startswith("> MODE_START,"):
+                    kind = "HISTORICAL_START_REQUEST"
+                elif payload.startswith(("> HELLO,", "STUDIO_BOOT,", "rst:", "> CAN_RECOVER,")):
+                    kind = "CONTROLLER_SESSION_START"
+                else:
+                    kind = None
+                if kind:
+                    entry = {"type": kind, "host_monotonic_ns": offset, "host_wall_ns": wall, "fields": {}}
                 if state and state.mode == mode:
-                    sample = status_sample(recorder.run_id, None, mode, state, offset, wall)
+                    sample = status_sample(recorder.run_id, node, mode, state, offset, wall)
                     entry = {"type": "MODE_STATE", "host_monotonic_ns": offset, "host_wall_ns": wall,
                              "fields": {"state": STATES[state.state], "reason": state.reason,
                                         "step": state.step, "total": state.total}}
                 elif entry:
-                    sample = shutdown_sample(recorder.run_id, None, mode, entry)
-                elif payload.startswith("STUDIO_TEL,1,"):
-                    packed = payload[13:]
-                    try:
-                        sample = firmware_sample(recorder.run_id, int(packed[16:18], 16), mode,
-                                                 int(packed[:8], 16), payload, offset, wall)
-                    except ValueError:
-                        pass
+                    sample = shutdown_sample(recorder.run_id, node, mode, entry)
+                else:
+                    sample = _observation(payload, recorder.run_id, mode, offset, wall)
                 if entry:
                     entry["original_timestamp"] = stamp
                     recorder.offer("event", entry, wait=True)
