@@ -22,7 +22,8 @@ python -m robot_studio.acquisition --port COM7 --node 5 --output aq-j5-tpdo3 --c
    initial frames and the upload is closed with a client abort.
 3. Attest to independent inhibition and capture the existing traffic at 10 Hz.
    The MCU requires operational NMT, a supported disabled statusword and zero
-   controlword, PWM and alarm. If a guard fails, keep torque inhibited and
+   controlword, PWM and alarm. It also checks velocity against the existing
+   idle tolerance using the observed SDO width. If a guard fails, keep torque inhibited and
    investigate the fault. AQ does not initialize the drive or produce controller
    heartbeats for a detached motion session.
 4. Review DLCs, per-signal rates, missing slots, losses and CAN diagnostics. A

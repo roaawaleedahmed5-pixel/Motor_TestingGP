@@ -6,6 +6,7 @@ static int64_t clock_us = 0xffffffffLL - 3600000LL;
 static int64_t next_heartbeat;
 static unsigned frames_pending, guarded_seconds;
 static unsigned timer_value = 100, writes, cancel_requests;
+static unsigned velocity_width = 3, velocity_bits = 0xf0ffee;
 static bool inhibit = true, fail_restore, drop_transport, refuse_timer, emcy;
 static CanFrame reply;
 static MotorAqFrame capture_storage[MOTOR_AQ_CAPACITY];
@@ -77,7 +78,8 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     reply.data[0] = 0x4bU;
     switch (index) {
     case 0x100a: reply.data[0] = 0x41U; value = 9; break;
-    case 0x606c: reply.data[0] = 0x47U; value = 0xf0ffee; break;
+    case 0x606c: reply.data[0] = (uint8_t)(0x43U | (4U-velocity_width)*4U);
+                 value = velocity_bits; break;
     case 0x2612: reply.data[0] = 0x80U; value = 0x06020000; break;
     case 0x6040: ++guarded_seconds; value = inhibit ? 0 : 15; break;
     case 0x6041: value = 0x0414; break;
@@ -118,6 +120,12 @@ int main(int argc, char **argv)
     assert(motor_service_aq_start(10,200,50,1,50));
     assert(writes == 0 && guarded_seconds == 1);
     inhibit = true;
+    assert(!strcmp(motor_service_aq_start(10,200,50,1,50),"AQ_VELOCITY_WIDTH"));
+    velocity_width = 4;
+    velocity_bits = 0x0000ffff;
+    assert(!strcmp(motor_service_aq_start(10,200,50,1,50),"AQ_NOT_STATIONARY"));
+    assert(writes == 0);
+    velocity_bits = 0xffffffffU;
     refuse_timer = true;
     assert(motor_service_aq_start(10,200,50,1,50));
     assert(timer_value == 100 && writes == 1);

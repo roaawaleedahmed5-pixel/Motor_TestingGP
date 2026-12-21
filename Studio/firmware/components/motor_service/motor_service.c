@@ -529,8 +529,8 @@ static void aq_poll(void)
         int64_t received_us;
         CanBackendResult rc = platform.receive_timed(&f, &received_us);
         if (rc == CAN_BACKEND_WOULD_BLOCK) {
-            if (aq.active && fresh(&aq.obs) && platform.transport_clean() &&
-                now() >= aq.deadline) {
+            if (aq.active && now() >= aq.deadline && fresh(&aq.obs) &&
+                platform.transport_clean()) {
                 aq_finish("COMPLETE");
                 aq.status.ended_us = aq.deadline;
             }
@@ -696,6 +696,20 @@ const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned
         if (i == 1U ? !motor_lifecycle_disabled_status(value) : value != 0U)
             return "AQ_DISABLE_READBACK";
     }
+    if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
+    MotorAqRead velocity;
+    const char *velocity_error = motor_service_aq_read(0x606cU,0,&velocity);
+    if (velocity_error) return velocity_error;
+    if (!velocity.size_known || (velocity.size != 2U && velocity.size != 4U))
+        return "AQ_VELOCITY_WIDTH";
+    uint32_t raw = 0;
+    for (unsigned i=0; i < velocity.size; ++i)
+        raw |= (uint32_t)velocity.frame.data[i+4U] << (8U*i);
+    /* Use the existing idle tolerance with the verified upload width.
+     * A four-byte 0x0000ffff must not alias the two-byte -1. */
+    if (velocity.size == 4U && raw == UINT32_MAX) raw = UINT16_MAX;
+    else if (velocity.size == 4U && raw == UINT16_MAX) return "AQ_NOT_STATIONARY";
+    if (!motor_lifecycle_idle_velocity(raw)) return "AQ_NOT_STATIONARY";
     if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
     if (timer_slot) {
         uint16_t index = (uint16_t)(0x1800U + timer_slot - 1U);
