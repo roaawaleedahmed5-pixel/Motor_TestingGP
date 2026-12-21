@@ -42,18 +42,26 @@ CANDIDATE_BITS = {
     0x6041: {"manual": 16, "eds": 16},
     0x260E: {"manual": 16},
 }
+TPDO_COMMUNICATION = range(0x1800, 0x1804)
+PDO_MAPPING = range(0x1A00, 0x1A04)
+# Record layouts are sparse. Array entries are contiguous and bounded by subindex 0.
+RECORD_SUBINDICES = {
+    **dict.fromkeys(TPDO_COMMUNICATION, (1, 2, 3, 5)),
+    0x1018: (1, 2, 3, 4),
+    0x60F9: (1, 2),
+    0x60FB: (1, 2),
+}
+ARRAY_LIMITS = {0x1016: 8, **dict.fromkeys(PDO_MAPPING, 64)}
 OBJECT_GROUPS = (
     ("essential_feedback", tuple((i, 0) for i in (0x6064, 0x606C, 0x6078, 0x6079))),
     ("acquisition_configuration", (
-        *((i, s) for i in range(0x1800, 0x1804) for s in (0, 1, 2, 3, 5, 6)),
-        *((i, 0) for i in range(0x1A00, 0x1A04)),
+        *((i, 0) for i in (*TPDO_COMMUNICATION, *PDO_MAPPING)),
         *((i, 0) for i in (0x6040, 0x6041, 0x2613, 0x260E, 0x2612, 0x6081, 0x6083, 0x1017)),
         (0x1016, 0),
     )),
+    ("optional_configuration", ((0x60F9, 0), (0x60FB, 0))),
     ("optional_metadata", (
-        *((i, 0) for i in (0x1000, 0x260A, 0x260B)),
-        *((0x1018, s) for s in range(5)),
-        *((i, s) for i in (0x60F9, 0x60FB) for s in (1, 2)),
+        *((i, 0) for i in (0x1000, 0x260A, 0x260B, 0x1018)),
         *((i, 0) for i in (0x1008, 0x1009, 0x100A)),
     )),
 )
@@ -157,7 +165,7 @@ def survey(read_request, node, records):
         try:
             parts = read_request(index, sub, record)
             if parts in (["AQ_TIMEOUT", "RECOVERED"], ["AQ_TIMEOUT", "RETIRED"]):
-                if category != "optional_metadata":
+                if category not in ("optional_configuration", "optional_metadata"):
                     raise ProtocolError("Unexpected timeout recovery for a required SDO read")
                 recovered = parts[1] == "RECOVERED"
                 if record.get("firmware_result") != ("TIMED_OUT" if recovered else "RETIRED"):
@@ -186,11 +194,18 @@ def survey(read_request, node, records):
     for category, objects in OBJECT_GROUPS:
         for index, sub in objects:
             record = read(category, index, sub)
-            count = record["value_unsigned"] if record["returned_size"] == 1 else None
-            if sub == 0 and count is not None and (index == 0x1016 or 0x1A00 <= index <= 0x1A03):
-                limit = 8 if index == 0x1016 else 64
-                for entry in range(1, min(count, limit) + 1):
-                    read(category, index, entry)
+            highest = record["value_unsigned"] if record["returned_size"] == 1 else None
+            if highest is None:
+                continue
+            supported = RECORD_SUBINDICES.get(index, ())
+            if index in ARRAY_LIMITS:
+                supported = range(1, min(highest, ARRAY_LIMITS[index]) + 1)
+            for entry in supported:
+                if entry <= highest:
+                    child_category = (
+                        "optional_configuration" if index in TPDO_COMMUNICATION and entry in (3, 5)
+                        else category)
+                    read(child_category, index, entry)
 
 
 def read_value(records, idx, sub, width):
@@ -351,6 +366,7 @@ def write_csv(path, fields, rows):
 def export(output, node, objects, frames, commands, events, diagnostics, quality):
     start_us, end_us = quality.get("started_us"), quality.get("ended_us")
     rows = []
+    discovery_responses = [record for record in objects.values() if "data_hex" in record]
     if start_us is not None and end_us is not None:
         maps = pdo_maps(objects)
         rows = [frame_row(frame, node, start_us, maps.get(frame.can_id)) for frame in frames]
@@ -365,8 +381,7 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
             quality["observed_can_occupancy_upper_estimate"] = sum(
                 47 + 8 * len(f.data) + (33 + 8 * len(f.data)) // 4 for f in frames) / duration
     else:
-        responses = (record for record in objects.values() if "data_hex" in record)
-        ordered = sorted(responses, key=lambda record: record["timestamp_us"])
+        ordered = sorted(discovery_responses, key=lambda record: record["timestamp_us"])
         if ordered:
             origin = ordered[0]["timestamp_us"]
             for seq, record in enumerate(ordered):
@@ -390,7 +405,9 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
         for key in counter_names
     }
     gap = expected - len(frames) if expected is not None else None
-    quality.update({"received_frames": len(frames), "transport_missing_expected_frames": gap,
+    quality.update({"capture_window_received_frames": len(frames),
+                    "discovery_sdo_responses": len(discovery_responses),
+                    "transport_missing_expected_frames": gap,
                     "motor_heartbeat_stale": quality.get("terminal_reason") == "HEARTBEAT_STALE"
                     if quality.get("terminal_reason") is not None else None,
                     "controller_heartbeat_deadline_misses": None, "host_buffer_overflows": None,

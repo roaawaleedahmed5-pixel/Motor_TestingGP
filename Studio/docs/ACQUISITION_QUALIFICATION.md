@@ -59,19 +59,31 @@ publisher, missing mappings or transport loss. Logs report these separately.
 ### Discovery timeout diagnostics
 
 Discovery reads essential feedback and PDO/configuration before optional
-metadata. Each discovery upload has a record in `motor_metadata.json` and
+metadata. Subindex 0 bounds each structured object. TPDO communication
+reads the documented fields at 1, 2, 3 and 5 when advertised; PDO mappings and
+heartbeat consumer entries use the reported array size. An unreadable or
+invalid subindex 0 leaves the children unqueried. COB-ID, transmission type,
+and mapping reads are required; inhibit time, event timer and controller
+tuning are optional discovery fields.
+
+Each discovery upload has a record in `motor_metadata.json` and
 `raw_traffic.jsonl`, including index and subindex, request and available
 response timestamps, timeout disposition, abort codes and bracketed
 `TIVA_CAN_STATUS` fields. MCU request time marks submission to the CAN backend.
 If the host loses the serial link before a field arrives, the export leaves it
 unknown and keeps the command and any diagnostics already received.
 
-After a 250 ms timeout on optional metadata, the controller can continue only
+After a 250 ms timeout on an optional discovery field, the controller can continue only
 if the CAN channel and heartbeat remain healthy. It sends the indexed CANopen
 client abort for timeout and drains for a bounded 50 ms. It retires the exact
 node, index and subindex for the rest of the MCU boot so delayed initiation or
-abort frames cannot satisfy a later read. Required reads, unexpected responses,
-and failed abort transmissions retain the normal fault handling. Absent-object
+abort frames cannot satisfy a later read. Required reads, unexpected responses
+and failed abort transmissions retain the normal fault handling. Capture safety
+checks and timer verification still require their readbacks. Absent-object
 aborts, timeouts and segmented responses with no decoded value are recorded
 separately.
 [CANopenNode SDO abort codes](https://github.com/CANopenNode/CANopenNode/blob/master/301/CO_SDOserver.h)
+
+In `acquisition_quality.json`, `capture_window_received_frames` counts frames
+retrieved from the capture window. `discovery_sdo_responses` counts recorded
+SDO response frames, including aborts and undecoded segmented initiations.

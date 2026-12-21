@@ -110,6 +110,8 @@ def test_partial_pull_and_export(tmp_path):
     quality = json.loads((tmp_path / "acquisition_quality.json").read_text())
     assert quality["timer_test"]["restoration"] == "VERIFIED"
     assert quality["mcu_capture_dropped_minimum"] == 1
+    assert quality["capture_window_received_frames"] == 1
+    assert quality["discovery_sdo_responses"] == 0
     assert quality["host_buffer_overflows"] is None
 
 
@@ -205,3 +207,56 @@ def test_cli_keeps_failed_mandatory_request_and_diagnostics(monkeypatch, tmp_pat
     with (output / "dataset.csv").open(newline="") as file:
         row, = csv.DictReader(file)
     assert row["position_raw"] == "100"
+
+
+def test_survey_uses_sparse_record_bounds_and_array_counts():
+    records = {}
+    bounds = {
+        0x1800: 5, 0x1801: 2, 0x1802: None, 0x1803: 8,
+        0x1A00: 2, 0x1A01: 0, 0x1A02: 3, 0x1A03: None,
+        0x1016: 2, 0x1018: 2, 0x60F9: 1, 0x60FB: 2,
+    }
+
+    def read(index, sub, record):
+        if index == 0x1800 and sub == 3:
+            record["firmware_result"] = "TIMED_OUT"
+            return ["AQ_TIMEOUT", "RECOVERED"]
+        if index == 0x1802 and sub == 0:
+            return upload(0x4B, index, b"\x05\0\0\0")
+        if sub == 0 and index in bounds and bounds[index] is None:
+            return upload(0x80, index, b"\0\0\x02\x06", status="ABORT", width=-1)
+        count = bounds.get(index, 0) or 0
+        return upload(0x4F, index, bytes((count, 0, 0, 0)), width=1, sub=sub)
+
+    survey(read, 5, records)
+    assert {index: [sub for idx, sub in records if idx == index] for index in bounds} == {
+        0x1800: [0, 1, 2, 3, 5], 0x1801: [0, 1, 2], 0x1802: [0], 0x1803: [0, 1, 2, 3, 5],
+        0x1A00: [0, 1, 2], 0x1A01: [0], 0x1A02: [0, 1, 2, 3], 0x1A03: [0],
+        0x1016: [0, 1, 2], 0x1018: [0, 1, 2], 0x60F9: [0, 1], 0x60FB: [0, 1, 2],
+    }
+    assert records[0x1800, 1]["category"] == "acquisition_configuration"
+    assert records[0x1800, 3]["category"] == records[0x1800, 5]["category"] == "optional_configuration"
+    assert records[0x1800, 3]["result"] == "timed_out"
+
+
+def test_j5_tpdo1_discovery_counts_nine_responses_before_next_object(tmp_path):
+    records = {}
+    replies = {
+        (0x6064, 0): (4, 206693), (0x606C, 0): (2, 0), (0x6078, 0): (2, 8),
+        (0x6079, 0): (2, 7986), (0x1800, 0): (1, 5), (0x1800, 1): (4, 389),
+        (0x1800, 2): (1, 255), (0x1800, 3): (2, 0), (0x1800, 5): (2, 100),
+    }
+
+    def read(index, sub, _):
+        if (index, sub) == (0x1801, 0):
+            raise DeviceError("SDO_TIMEOUT")
+        size, value = replies[index, sub]
+        return upload(0x43 | ((4 - size) << 2), index, value.to_bytes(4, "little"), width=size, sub=sub)
+
+    with pytest.raises(DeviceError, match="SDO_TIMEOUT"):
+        survey(read, 5, records)
+    assert list(records) == [*replies, (0x1801, 0)]
+    export(tmp_path, 5, records, [], [], [], {}, {})
+    quality = json.loads((tmp_path / "acquisition_quality.json").read_text())
+    assert quality["capture_window_received_frames"] == 0
+    assert quality["discovery_sdo_responses"] == 9

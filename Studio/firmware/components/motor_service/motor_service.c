@@ -143,7 +143,7 @@ static struct {
     int64_t deadline;
     bool active, open, restore_pending;
     MotorAqFrame *frames;
-    AqUploadKey retired[16];
+    AqUploadKey retired[24];
     unsigned retired_count;
 } aq;
 
@@ -308,14 +308,15 @@ static const char *aq_observe(Observation *o, const CanFrame *frame)
     return NULL;
 }
 
-/* Optional metadata is the only AQ timeout exception. No safety read,
- * feedback read, PDO configuration read or download can use it. */
-static bool aq_optional_metadata(uint16_t index, uint8_t sub)
+/* Only survey reads of these optional fields can use timeout recovery.
+ * Internal capture and timer verification reads still require a response. */
+static bool aq_optional_survey_read(uint16_t index, uint8_t sub)
 {
     return (sub == 0U && (index == 0x1000U || index == 0x1008U || index == 0x1009U ||
                          index == 0x100aU || index == 0x260aU || index == 0x260bU)) ||
            (index == 0x1018U && sub <= 4U) ||
-           ((index == 0x60f9U || index == 0x60fbU) && (sub == 1U || sub == 2U));
+           ((index == 0x60f9U || index == 0x60fbU) && sub <= 2U) ||
+           (index >= 0x1800U && index <= 0x1803U && (sub == 3U || sub == 5U));
 }
 
 static bool aq_retired(uint8_t node, uint16_t index, uint8_t sub)
@@ -425,7 +426,7 @@ static const char *aq_recover_upload_timeout(Observation *o, const CanFrame *req
 static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub,
                             uint8_t width, bool write, uint32_t *value,
                             bool route_probe, bool initialization_write,
-                            MotorAqRead *aq_read)
+                            MotorAqRead *aq_read, bool optional_survey_read)
 {
     const char *e = drain(o, true);
     if (e) return e;
@@ -550,7 +551,7 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
     }
     if (aq_read) {
         aq_read->timed_out = true;
-        if (!write && aq_optional_metadata(index, sub))
+        if (optional_survey_read)
             return aq_recover_upload_timeout(o, &request, index, sub, aq_read);
         if (!platform.transport_clean()) return lock("TRANSPORT");
         if (!fresh(o)) return lock("HEARTBEAT_STALE");
@@ -569,7 +570,7 @@ static const char *exchange_sub(Observation *o, uint16_t index, uint8_t sub,
                                 bool route_probe, bool initialization_write)
 {
     return exchange_sub_full(o, index, sub, width, write, value,
-                             route_probe, initialization_write, NULL);
+                             route_probe, initialization_write, NULL, false);
 }
 
 static const char *exchange(Observation *o, uint16_t index, uint8_t width,
@@ -703,7 +704,8 @@ void motor_service_aq_close(void)
     aq.open = false;
 }
 
-const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *result)
+static const char *aq_read_object(uint16_t index, uint8_t sub, MotorAqRead *result,
+                                  bool optional_survey_read)
 {
     if (!result) return "AQ_OBJECT";
     *result = (MotorAqRead){0};
@@ -717,22 +719,28 @@ const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *resu
         index == 0x6041U || index == 0x6064U || index == 0x606cU ||
         index == 0x6078U || index == 0x6079U || index == 0x6081U || index == 0x6083U)) ||
         (index == 0x1018U && sub <= 4U) || (index == 0x1016U && sub <= 8U) ||
-        ((index == 0x60f9U || index == 0x60fbU) && (sub == 1U || sub == 2U)) ||
-        (index >= 0x1800U && index <= 0x1803U && sub <= 6U) ||
+        ((index == 0x60f9U || index == 0x60fbU) && sub <= 2U) ||
+        (index >= 0x1800U && index <= 0x1803U && (sub <= 3U || sub == 5U)) ||
         (index >= 0x1a00U && index <= 0x1a03U && sub <= 64U);
     if (!allowed) return "AQ_OBJECT";
     if (aq_retired(aq.obs.response_node, index, sub)) {
+        if (!optional_survey_read) return "AQ_SDO_RETIRED";
         result->retired = true;
         return NULL;
     }
     uint32_t value = 0;
-    return exchange_sub_full(&aq.obs,index,sub,0,false,&value,false,false,result);
+    return exchange_sub_full(&aq.obs,index,sub,0,false,&value,false,false,result,optional_survey_read);
+}
+
+const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *result)
+{
+    return aq_read_object(index,sub,result,aq_optional_survey_read(index,sub));
 }
 
 static const char *aq_limited_read(uint16_t index, uint8_t sub, uint8_t width, uint32_t *value)
 {
     MotorAqRead r;
-    const char *e = motor_service_aq_read(index,sub,&r);
+    const char *e = aq_read_object(index,sub,&r,false);
     if (e) return e;
     if (!r.size_known || r.size != width) return "AQ_OBJECT_WIDTH";
     *value = 0U;
@@ -744,7 +752,7 @@ static const char *aq_write_timer(uint16_t index, uint16_t value)
 {
     MotorAqRead reply = {0};
     uint32_t data = value;
-    const char *e = exchange_sub_full(&aq.obs,index,5U,2U,true,&data,false,false,&reply);
+    const char *e = exchange_sub_full(&aq.obs,index,5U,2U,true,&data,false,false,&reply,false);
     return e ? e : reply.aborted ? "AQ_TIMER_ABORT" : NULL;
 }
 
@@ -793,7 +801,7 @@ const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned
     for (unsigned i = 0; i < sizeof guards / sizeof guards[0]; ++i) {
         if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
         MotorAqRead r;
-        const char *e = motor_service_aq_read(guards[i],0,&r);
+        const char *e = aq_read_object(guards[i],0,&r,false);
         if (e) return e;
         if (!r.size_known || r.size != 2U) return "AQ_DISABLE_WIDTH";
         unsigned value = r.frame.data[4] | ((unsigned)r.frame.data[5] << 8);
@@ -802,7 +810,7 @@ const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned
     }
     if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
     MotorAqRead velocity;
-    const char *velocity_error = motor_service_aq_read(0x606cU,0,&velocity);
+    const char *velocity_error = aq_read_object(0x606cU,0,&velocity,false);
     if (velocity_error) return velocity_error;
     if (!velocity.size_known || (velocity.size != 2U && velocity.size != 4U))
         return "AQ_VELOCITY_WIDTH";

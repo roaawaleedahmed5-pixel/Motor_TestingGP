@@ -13,6 +13,7 @@ static MotorAqFrame capture_storage[MOTOR_AQ_CAPACITY];
 static bool reply_pending;
 static bool suppress_heartbeat, fail_cancel, inject_next;
 static uint16_t missing_index;
+static uint8_t missing_sub;
 static int64_t late_at_us, transport_loss_at_us;
 static unsigned upload_requests;
 
@@ -64,7 +65,7 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     memcpy(&reply.data[1],&frame->data[1],3);
     reply_pending = true;
     if (frame->data[0] == 0x80U) {
-        assert((index == 0x100a || index == 0x1008) && frame->data[6] == 4);
+        assert((index == 0x100a || index == 0x1008 || index == 0x1800) && frame->data[6] == 4);
         assert(frame->data[4] == (index == 0x100a ? 1 : 0) && frame->data[7] == 5);
         reply_pending = false;
         ++cancel_requests;
@@ -85,7 +86,7 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     }
     assert(frame->data[0] == 0x40U);
     ++upload_requests;
-    if (index == missing_index) {
+    if (index == missing_index && frame->data[3] == missing_sub) {
         reply_pending = false;
         return CAN_BACKEND_OK;
     }
@@ -114,6 +115,30 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     }
     for (unsigned i=0; i < 4U; ++i) reply.data[4U+i]=(uint8_t)(value>>(8U*i));
     return CAN_BACKEND_OK;
+}
+
+static void test_optional_configuration(bool strict)
+{
+    MotorAqRead record;
+    assert(!strcmp(motor_service_aq_read(0x1800,4,&record),"AQ_OBJECT"));
+    assert(!strcmp(motor_service_aq_read(0x1800,6,&record),"AQ_OBJECT"));
+    assert(upload_requests == 0);
+    missing_index = 0x1800;
+    missing_sub = 5;
+    velocity_width = 2;
+    velocity_bits = 0;
+    if (strict) {
+        assert(!strcmp(motor_service_aq_start(10,200,50,1,50),"SDO_TIMEOUT"));
+        assert(!strncmp(motor_service_aq_read(0x6064,0,&record),"LOCKED_",7));
+        assert(cancel_requests == 0);
+    } else {
+        assert(!motor_service_aq_read(0x1800,5,&record) && record.timed_out);
+        assert(record.client_abort_code == 0x05040000U);
+        assert(!motor_service_aq_read(0x6064,0,&record) && record.size == 4);
+        assert(!strcmp(motor_service_aq_start(10,200,50,1,50),"AQ_SDO_RETIRED"));
+        assert(cancel_requests == 1);
+    }
+    assert(writes == 0 && !motor_service_aq_active());
 }
 
 static void test_discovery(const char *scenario)
@@ -176,7 +201,9 @@ int main(int argc, char **argv)
     assert(motor_service_aq_enable(capture_storage,MOTOR_AQ_CAPACITY));
     assert(!motor_service_aq_open(5));
     if (argc > 1 && strcmp(argv[1],"transport")) {
-        test_discovery(argv[1]);
+        if (!strcmp(argv[1],"optional_config") || !strcmp(argv[1],"strict_timer"))
+            test_optional_configuration(!strcmp(argv[1],"strict_timer"));
+        else test_discovery(argv[1]);
         return 0;
     }
     MotorAqRead r;
