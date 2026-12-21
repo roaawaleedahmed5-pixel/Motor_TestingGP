@@ -24,6 +24,7 @@ static uint32_t observation_token, observation_sequence, finished_token;
 static uint16_t observation_drops, slot_waits, superseded, uart_rejected;
 static int64_t next_observation_us;
 static bool summary_pending;
+static bool dynamic_enabled, dynamic_terminal;
 static const uint8_t observation_widths[]={8,8,2,2,2,4,8,8,8,8,8,8,8,8,4,4,4,8,4};
 static struct {
     MotorObservation sample;
@@ -66,27 +67,72 @@ static void drop_observation(uint16_t *cause)
     pending_observation.active=false;
 }
 
-static void send_observation(uint32_t token, bool terminal)
+static void queue_observation(const MotorObservation *s, uint32_t sequence)
 {
-    if (!observation_output || !token || token==finished_token) return;
+    pending_observation.sample=*s;
+    pending_observation.sequence=sequence;
+    pending_observation.active=true;
+    pending_observation.field=0;
+    pending_observation.offset=0;
+}
+
+static void add_drops(uint16_t *counter, uint32_t count)
+{
+    *counter=count>(uint32_t)(UINT16_MAX-*counter) ? UINT16_MAX :
+        (uint16_t)(*counter+count);
+}
+
+/* Single latest-sample mailbox, not a backlog. Sequence counts actual
+ * complete acquisitions, so skipped groups and UART rejection remain visible. */
+static void poll_dynamic_observation(void)
+{
+    if (!dynamic_enabled || pending_observation.active || summary_pending) return;
+    MotorObservation s;
+    uint32_t count;
+    if (motor_service_dynamic_observation(&s,&count) && count>observation_sequence &&
+        (dynamic_terminal || s.now_us>=next_observation_us)) {
+        uint32_t skipped=count-observation_sequence-1U;
+        add_drops(&observation_drops,skipped);
+        add_drops(&superseded,skipped);
+        observation_sequence=count;
+        next_observation_us=s.now_us+50000;
+        queue_observation(&s,count-1U);
+    } else if (dynamic_terminal) {
+        dynamic_enabled=false;
+        summary_pending=true;
+    }
+}
+
+static void send_observation(uint32_t token, bool terminal, bool dynamic)
+{
+    if (!observation_output) return;
+    if (!token) {
+        if (dynamic_enabled) pending_observation.active=false;
+        dynamic_enabled=dynamic_terminal=false;
+        return;
+    }
+    if (token==finished_token) return;
     if (observation_token!=token) {
         observation_sequence=0;
         observation_drops=slot_waits=superseded=uart_rejected=0;
         next_observation_us=0;
         pending_observation.active=false;
         summary_pending=false;
+        dynamic_enabled=dynamic_terminal=false;
         observation_token=token;
     }
     if (summary_pending) return;
+    if (dynamic) {
+        dynamic_enabled=true;
+        dynamic_terminal=terminal;
+        return; /* formatting and sample lookup only in optional poll */
+    }
+    dynamic_enabled=dynamic_terminal=false;
     MotorObservation s;
     if (motor_service_observation(&s) && (terminal || s.now_us>=next_observation_us)) {
         if (pending_observation.active) drop_observation(&superseded);
         next_observation_us=s.now_us+200000;
-        pending_observation.sample=s;
-        pending_observation.sequence=observation_sequence++;
-        pending_observation.active=true;
-        pending_observation.field=0;
-        pending_observation.offset=0;
+        queue_observation(&s,observation_sequence++);
     }
     summary_pending=terminal;
 }
@@ -109,6 +155,7 @@ static void start_observation_frame(void)
 
 void studio_observation_poll(void)
 {
+    poll_dynamic_observation();
     if (pending_observation.active) {
         if (!motor_service_observation_slot()) {
             increment(&slot_waits);
@@ -180,9 +227,16 @@ void studio_dispatch(const char *line)
     bool status = len == 11 && !memcmp(line,"MODE_STATUS",len);
     bool end = len == 8 && !memcmp(line,"MODE_END",len);
     uint32_t token=0;
+    bool dynamic=false;
     if (status && observation_output && *p==',') {
         ++p;
         if (!decimal(&p,&token) || !token) return;
+        if (*p==',') {
+            uint32_t rate=0;
+            ++p;
+            if (!decimal(&p,&rate) || rate!=20 || *p) return;
+            dynamic=true;
+        }
     }
     if (motor_service_realtime()) {
         char reply[160];
@@ -199,7 +253,7 @@ void studio_dispatch(const char *line)
                 s.position,s.velocity,s.statusword,s.reason);
         }
         if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
-        else if(!e && status) send_observation(token,false);
+        else if(!e && status) send_observation(token,false,false);
         return;
     }
     if (acquisition_handler && acquisition_handler(line, (unsigned)len, id, p)) return;
@@ -245,6 +299,10 @@ void studio_dispatch(const char *line)
         fflush(stdout);
         return;
     }
+    if (prepare || end) {
+        if (dynamic_enabled) pending_observation.active=false;
+        dynamic_enabled=dynamic_terminal=false;
+    }
     if (prepare || start || stop || status || end) {
         const char *e=prepare?motor_service_mode_prepare((uint8_t)a,(a==1 || a==3)?&settling:NULL):
             start?motor_service_mode_start():stop?motor_service_mode_stop():
@@ -258,7 +316,8 @@ void studio_dispatch(const char *line)
                 s.position,s.velocity,s.statusword,s.reason);
         }
         fflush(stdout);
-        if (!e && status) send_observation(token,s.state==5 || s.state==6 || s.state==7);
+        if (!e && status) send_observation(token,s.state==5 || s.state==6 || s.state==7,
+            dynamic && (s.mode==1 || s.mode==3));
         return;
     }
     if (!init) {
@@ -268,8 +327,10 @@ void studio_dispatch(const char *line)
     if (hello) {
         if (acquisition_handler)
             printf("STUDIO_CAP,3,%" PRIu32 ",AQ1\n",id);
-        if(observation_output)
+        if(observation_output) {
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE1\n",id);
+            printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE20\n",id);
+        }
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);
         return;

@@ -205,6 +205,7 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
     last_snapshot_us = None
     lost = duplicates = reordered = 0
     last_sequence = None
+    native_rows = native_invalid = 0
     events = sorted(events, key=lambda event: event["host_monotonic_ns"])
     configuration = configuration or {}
     usable = []
@@ -224,6 +225,13 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
             observations.append(row)
         if row["source"] not in ("MODE_OBSERVE1", "SYNTHETIC"):
             continue
+        if row["source"] == "MODE_OBSERVE1":
+            native_rows += 1
+            if row.get("validity") != "fresh" or any(
+                    number(row.get(f)) is None for f in ("position_time_us", "velocity_time_us",
+                        "status_time_us", "voltage_time_us", "actual_position",
+                        "actual_velocity", "statusword", "voltage_raw")):
+                native_invalid += 1
         seq = number(row.get("firmware_sequence"))
         if seq is None:
             continue
@@ -322,7 +330,23 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
             step = step_response(pairs, 1.0, 6.0, 0, pairs[-1].reference, 0.35, 0.26,
                                  result.get("state") == "completed")
             step["reason"] = "Known synthetic step at 1 s"
+    dynamic_quality = None
+    if configuration.get("native_observation_target_hz") == 20 and not sliced:
+        footer = reports.get("STUDIO_TEL_END", {})
+        expected = number(footer.get("attempted"))
+        dropped = number(footer.get("dropped"))
+        complete = (expected is not None and expected > 0 and dropped == 0 and
+                    native_rows == expected and last_sequence == expected-1 and
+                    not (lost or duplicates or reordered or native_invalid))
+        dynamic_quality = {"target_hz": 20, "completed_groups_reported": expected,
+                           "firmware_dropped_groups": dropped,
+                           "received_native_groups": native_rows,
+                           "invalid_groups": native_invalid,
+                           "footer_received": expected is not None,
+                           "all_groups_received": complete,
+                           "current_available": False, "pwm_available": False}
     return {"firmware_result": result, "status_observations": len(observations),
+            "dynamic_capture_quality": dynamic_quality,
             "host_observation_span_s": host_span,
             "initial_position_snapshot": initial, "initial_position_source": initial_source,
             "initialization_position": init_raw, "final_position_source": final_source,

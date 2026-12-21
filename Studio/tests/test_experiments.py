@@ -236,7 +236,7 @@ def test_portable_wire_and_preview_against_c(tmp_path):
                     str(studio / "tests/test_studio_observation.c"), str(wire / "studio_protocol.c"),
                     "-o", str(executable)], check=True)
     lines = subprocess.check_output([str(executable)], text=True).splitlines()
-    assert lines[1:3] == ["STUDIO_CAP,3,11,MODE_OBSERVE1", "STUDIO,3,11,READY"]
+    assert lines[1:4] == ["STUDIO_CAP,3,11,MODE_OBSERVE1", "STUDIO_CAP,3,11,MODE_OBSERVE20", "STUDIO,3,11,READY"]
 
 
 def test_connected_status_failure_seals_capture(tmp_path, monkeypatch):

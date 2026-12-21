@@ -142,7 +142,7 @@ def firmware_sample(run_id, node, mode, token, line, monotonic_ns, wall_ns):
         time_at, (pos_age, vel_age, status_age, voltage_age, ref_age))
     if mode == 3 and (vel_time is None or ref_time is not None and ref_time > vel_time):
         ref_time = None
-    if mode == 7 and (pos_time is None or ref_time is not None and ref_time > pos_time):
+    if mode in (1, 7) and (pos_time is None or ref_time is not None and ref_time > pos_time):
         ref_time = None
     primary_age = pos_age if mode != 3 else vel_age
     return Sample(run_id, node, mode, "MODE_OBSERVE1", STATES[state], monotonic_ns, wall_ns,

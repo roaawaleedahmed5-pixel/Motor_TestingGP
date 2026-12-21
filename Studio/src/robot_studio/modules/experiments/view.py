@@ -342,7 +342,8 @@ class ExperimentsView(QWidget):
     def set_context(self, node, connected, busy, state, capabilities):
         was_connected = self._context[1]
         self._context = (node, connected, busy, state, capabilities)
-        capability = "Firmware telemetry" if "MODE_OBSERVE1" in capabilities else "Legacy status capture"
+        capability = ("Firmware telemetry (Mode 1/3 up to 20 Hz)" if "MODE_OBSERVE20" in capabilities
+                      else "Firmware telemetry" if "MODE_OBSERVE1" in capabilities else "Legacy status capture")
         self.context.setText(f"Connected · Node {reporting.display(node)} · {capability}" if connected
                              else "Disconnected · Offline profiles, replay and demonstrations are available.")
         if connected and not was_connected and not self._replays:

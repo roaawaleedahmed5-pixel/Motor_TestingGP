@@ -11,6 +11,15 @@ static bool required_ready=true, sample_ready=true;
 static unsigned stops, replies, offered;
 static int64_t clock_us=UINT64_C(4294967396);
 static char optional_line[160];
+static uint32_t dynamic_count;
+static MotorObservation dynamic_sample;
+bool motor_service_dynamic_observation(MotorObservation *out,uint32_t *count)
+{
+    if (!dynamic_count) return false;
+    *out=dynamic_sample;
+    *count=dynamic_count;
+    return true;
+}
 
 static bool required(const char *line)
 {
@@ -139,6 +148,42 @@ int main(void)
     realtime=false;
     studio_dispatch("AQ_OPEN,12,5");
     assert(aq_commands==1 && replies==before+1);
+    studio_set_acquisition_handler(NULL);
+    /* Dynamic recording uses the already acquired group, not host status
+     * timing. Repeated polling does not duplicate a cached sample. */
+    mode.mode=1; mode.state=3; mode.step=1;
+    studio_dispatch("MODE_STATUS,13,99,20");
+    unsigned first=offered;
+    service_optional();
+    assert(offered==first);
+    dynamic_count=1;
+    dynamic_sample=(MotorObservation){.node=5,.mode=1,.state=3,.step=1,
+        .now_us=clock_us,.position_us=clock_us-20,.velocity_us=clock_us-10,
+        .voltage_us=clock_us,.position=-4,.velocity=2};
+    service_optional();
+    assert(offered==first+1);
+    assert(!strncmp(optional_line,"STUDIO_TEL,1,0000006300000000",29));
+    service_optional();
+    assert(offered==first+1);
+    dynamic_count=3;
+    dynamic_sample.now_us+=100000;
+    service_optional();
+    assert(offered==first+2);
+    assert(!strncmp(optional_line,"STUDIO_TEL,1,0000006300000002",29));
+    assert(!strcmp(optional_line+strlen(optional_line)-4,"0001"));
+    dynamic_count=4;
+    dynamic_sample.now_us+=50000;
+    optional_ready=false;
+    service_optional();
+    assert(offered==first+3 && stops==2);
+    optional_ready=true;
+    mode.state=5;
+    studio_dispatch("MODE_STATUS,14,99,20");
+    service_optional();
+    assert(offered==first+4);
+    assert(!strcmp(optional_line,"STUDIO_TEL_END,token=99,attempted=4,dropped=2,slot_wait=0,superseded=1,uart_rejected=1"));
+    service_optional();
+    assert(offered==first+4);
     puts("Studio observation framing, deferral, backpressure, Stop and terminal accounting passed");
     return 0;
 }

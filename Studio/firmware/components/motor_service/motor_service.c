@@ -181,6 +181,8 @@ static const char *aq_restore_timer(void);
 static int64_t now(void) { return platform.now_us(); }
 
 static MotorObservation mode_observation;
+static MotorObservation dynamic_observation;
+static uint32_t dynamic_count;
 static bool capture_initialization;
 static int32_t signed32(uint32_t value);
 static int32_t signed16(uint32_t value);
@@ -1744,6 +1746,7 @@ const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *
                       .restore_heartbeat=init_restore_heartbeat,
                       .pause=init_pause, .nmt=init_nmt};
     mode_observation=(MotorObservation){0};
+    dynamic_count=0;
     capture_initialization=true;
     e = motor_initialization_run(&io, expected, settings, result);
     capture_initialization=false;
@@ -1893,6 +1896,18 @@ bool motor_service_observation(MotorObservation *out)
     return true;
 }
 
+bool motor_service_dynamic_observation(MotorObservation *out, uint32_t *count)
+{
+    if (test.status.mode!=1 && test.status.mode!=3) return false;
+    if (test.status.state!=MODE_RUNNING && test.status.state!=MODE_STOPPING &&
+        test.status.state!=MODE_COMPLETE && test.status.state!=MODE_STOPPED &&
+        test.status.state!=MODE_FAULT) return false;
+    if (!dynamic_count) return false;
+    *out=dynamic_observation;
+    *count=dynamic_count;
+    return true;
+}
+
 static const char *mode_sample(void)
 {
     uint32_t alarm=0, voltage=0;
@@ -1916,6 +1931,20 @@ static const char *mode_sample(void)
     mode_observation.velocity_us=velocity_us;
     mode_observation.status_us=status_us;
     mode_observation.voltage_us=now();
+    /* Publish as one complete group before mode_issue changes the reference
+     * or the executor advances the step. Partial/failed reads never publish. */
+    if ((test.status.mode==1 || test.status.mode==3) &&
+        (test.status.state==MODE_RUNNING || test.status.state==MODE_STOPPING)) {
+        dynamic_observation=mode_observation;
+        dynamic_observation.node=test.obs.node;
+        dynamic_observation.mode=test.status.mode;
+        dynamic_observation.state=test.status.state;
+        dynamic_observation.step=test.status.step;
+        dynamic_observation.now_us=mode_observation.voltage_us;
+        if (test.finalizing || dynamic_observation.reference_us>position_us)
+            dynamic_observation.reference_us=0;
+        ++dynamic_count;
+    }
     return NULL;
 }
 static const char *mode_disabled(void)
@@ -2024,6 +2053,7 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
     if (mode!=1 && mode!=3) return "MODE_UNSUPPORTED";
     if (test.status.state==MODE_RUNNING || test.status.state==MODE_STOPPING) return "MODE_RUNNING";
     if (mode==1 && !test.settings.profile_velocity) return "POSITION_SPEED_ZERO";
+    dynamic_count=0;
     test.status.state=MODE_READY;
     const char *e;
     if(test.m7_configured && (e=mode7_restore())) { mode_fault(e); return e; }
@@ -2046,6 +2076,7 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
     test.status.mode=mode;
     test.status.step=0;
     test.status.total=mode==1 ? 10 : 16;
+    dynamic_count=0;
     test.status.state=MODE_PREPARED;
     test.status.reason="NONE";
     test.lease=now()+3000000;
@@ -2061,6 +2092,7 @@ const char *motor_service_mode_start(void)
         now()>test.lease || atomic_load(&stop_requested))
         return "PREPARE_FIRST";
     mode_observation=(MotorObservation){0};
+    dynamic_count=0;
     /* START response precedes enable. */
     test.status.state=MODE_RUNNING;
     test.finalizing=false;

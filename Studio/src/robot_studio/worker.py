@@ -22,6 +22,7 @@ class Worker(QObject):
         super().__init__()
         self._connection = Connection(self._log_line)
         self._observation_token = None
+        self._observed_mode = None
         self._motor = MotorService(self._connection)
         self._modes = ModeTestingService(self._connection)
         self._timer = None
@@ -73,6 +74,8 @@ class Worker(QObject):
                 if action == "initialize_motor":
                     self._mode_session = True
                     self._next_status = 0.0
+                if action.startswith("mode_"):
+                    self._observed_mode = completion.value.mode
                 if self._observation_token is not None and action.startswith("mode_"):
                     self._observe("status", completion.value)
                 if action == "mode_status":
@@ -100,7 +103,9 @@ class Worker(QObject):
                 self._action = "mode_status"
                 token = (self._observation_token
                          if "MODE_OBSERVE1" in self._connection.capabilities else None)
-                self._modes.operation("STATUS", observation_token=token)
+                rate = (20 if token is not None and self._observed_mode in (1, 3)
+                        and "MODE_OBSERVE20" in self._connection.capabilities else None)
+                self._modes.operation("STATUS", observation_token=token, observation_rate=rate)
         except Exception as exc:
             self._failure(self._action or "connection", exc)
 

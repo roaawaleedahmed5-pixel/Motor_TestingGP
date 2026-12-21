@@ -85,10 +85,17 @@ class ExperimentSession:
                 if value.state == 6:
                     self.terminal.update(fault_position=signed(value.position, 32),
                                          fault_velocity=signed(value.velocity, 16))
-                self.terminal_due = monotonic() + (2.2 if mode == 7 else 0.3)
+                # Keep the recorder alive for the bounded optional footer;
+                # the firmware's terminal state is already authoritative.
+                self.terminal_due = monotonic() + (2.2 if mode == 7 else
+                    1.0 if self.recorder.configuration.get("native_observation_target_hz") == 20 else 0.3)
             return
         self.recorder.offer("raw", {"host_monotonic_ns": mono, "host_wall_ns": wall, "line": value})
         event = diagnostic(value, mono, wall)
+        if event and event["type"] == "STUDIO_TEL_END":
+            if event["fields"].get("token") != str(self.token):
+                self.event("TELEMETRY_REJECTED", reason="Footer token mismatch")
+                event = None
         if event:
             self._event(event)
             self._sample(shutdown_sample(run_id, node, mode, event))

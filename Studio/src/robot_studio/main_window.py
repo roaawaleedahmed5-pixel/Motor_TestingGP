@@ -267,7 +267,10 @@ class MainWindow(QMainWindow):
             "desktop_version": version("robot-studio"), "firmware_revision": None,
             "connection_session": self._connection_session, "protocol_version": 3,
             "capabilities": sorted(self._capabilities),
-            "status_poll_period_ms": 250, "encoder_resolution": None, "gear_ratio": None,
+            "status_poll_period_ms": 250,
+            "native_observation_target_hz": (20 if args[0] in (1, 3) and
+                                             "MODE_OBSERVE20" in self._capabilities else 5),
+            "encoder_resolution": None, "gear_ratio": None,
             "units": {"position": "counts", "velocity": "raw", "current": "raw", "voltage": "raw"},
         }, boundary)
         self.observation_token.emit(token)
