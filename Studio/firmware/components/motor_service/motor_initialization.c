@@ -35,12 +35,12 @@ static bool settings_valid(const MotorInitSettings *s)
 /* Reissue only an explicit initialization command after proving the same
  * isolated state still exists. No retries on unclassified errors. */
 static const char *cold_disable(const MotorInitIo *io,uint8_t expected,bool confirmed,
-    const MotorInitReport *anchor,MotorInitReport *result,unsigned *writes)
+    const MotorInitReport *anchor,unsigned *writes)
 {
     MotorInitReport after=*anchor;
     after.cw=0;after.pwm=0;after.sw=0x0434;
     for(unsigned attempt=1;attempt<=INIT_WRITE_ATTEMPTS;++attempt) {
-        *writes=attempt;result->disable_writes=attempt;
+        *writes=attempt;
         const char *e=io->disable(io->context);
         if(!requalification_required(e)) return e;
         bool applied=false;
@@ -57,6 +57,56 @@ static const char *cold_disable(const MotorInitIo *io,uint8_t expected,bool conf
         printf("INIT_ACK_RECOVERY,WRITE_REISSUE,index=6040,attempt=%u,enable=0\n",attempt+1U);
     }
     return "INIT_DISABLE_RETRY_EXHAUSTED";
+}
+
+static const char *stable_entry(const MotorInitIo *io, uint8_t expected, bool confirmed,
+                                const MotorInitReport *anchor, MotorEntry entry, MotorInitReport *sample)
+{
+    *sample = *anchor;
+    /* The anchor and two more stationary observations precede any download. */
+    for (unsigned i = 0; i < 2; ++i) {
+        const char *e = io->pause(io->context);
+        if (e || (e = motor_lifecycle_snapshot(io,sample))) return e;
+        if (motor_lifecycle_classify(sample,expected,confirmed) != entry ||
+            !motor_lifecycle_unchanged(anchor,sample)) return "INIT_ENTRY_UNSTABLE";
+    }
+    return NULL;
+}
+
+static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, bool confirmed,
+                                      const MotorInitReport *anchor, unsigned *writes, MotorInitReport *sample)
+{
+    const char *e = cold_disable(io,expected,confirmed,anchor,writes);
+    if (e) return e;
+    for (unsigned i = 0; i < 3; ++i) {
+        if ((i && (e = io->pause(io->context))) || (e = motor_lifecycle_snapshot(io,sample))) return e;
+        if (motor_lifecycle_classify(sample,expected,confirmed) != ENTRY_DISABLED ||
+            !motor_lifecycle_unchanged(anchor,sample)) return "INIT_DISABLE_READBACK";
+    }
+    return NULL;
+}
+
+const char *motor_initialization_guarded_disable(const MotorInitIo *io, uint8_t expected,
+                                                 MotorInitReport *observed)
+{
+    if (!io || !io->read || !io->disable || !io->pause || !io->nmt || !observed)
+        return "INTERNAL";
+    MotorInitReport anchor = {0};
+    *observed = (MotorInitReport){0};
+    const char *e = motor_lifecycle_snapshot(io,&anchor);
+    if (e) return e;
+    *observed = anchor;
+    /* AQ authorization does not attest to clearance of a retained target. */
+    e = motor_lifecycle_entry_reason(&anchor,expected,false);
+    if (e) return e;
+    MotorEntry entry = motor_lifecycle_classify(&anchor,expected,false);
+    if (entry == ENTRY_DISABLED) return NULL;
+    if (entry != ENTRY_COLD) return "INIT_UNQUALIFIED_ENTRY";
+    if ((e = stable_entry(io,expected,false,&anchor,entry,observed))) return e;
+    unsigned writes = 0;
+    e = disable_and_verify(io,expected,false,&anchor,&writes,observed);
+    observed->disable_writes = writes;
+    return e;
 }
 
 /* Map only the five common volatile initialization fields. No generic
@@ -149,24 +199,15 @@ const char *motor_initialization_run(const MotorInitIo *io, uint8_t expected,
         uint32_t old_time=anchor.current_limit%10, new_time=settings->current_limit%10;
         if(old_time && (!new_time || new_time>old_time)) return "INIT_CURRENT_DURATION_INCREASE";
     }
-    sample = anchor;
-    // Three complete stationary observations before any download.
-    for (unsigned i = 0; i < 2; ++i) {
-        if ((e = io->pause(io->context)) || (e = motor_lifecycle_snapshot(io, &sample))) return e;
-        if (motor_lifecycle_classify(&sample, expected, confirmed) != entry || !motor_lifecycle_unchanged(&anchor, &sample))
-            return "INIT_ENTRY_UNSTABLE";
-    }
+    if ((e = stable_entry(io,expected,confirmed,&anchor,entry,&sample))) return e;
     unsigned writes = 0;
     if (entry == ENTRY_WATCHDOG) {
         if((e=motor_lifecycle_restore_watchdog(io,expected,&anchor,&sample,confirmed))) return e;
     }
     if (entry == ENTRY_COLD) {
-        if ((e = cold_disable(io,expected,confirmed,&anchor,result,&writes))) return e;
-        for (unsigned i = 0; i < 3; ++i) {
-            if ((i && (e = io->pause(io->context))) || (e = motor_lifecycle_snapshot(io, &sample))) return e;
-            if (motor_lifecycle_classify(&sample, expected, confirmed) != ENTRY_DISABLED || !motor_lifecycle_unchanged(&anchor, &sample))
-                return "INIT_DISABLE_READBACK";
-        }
+        e = disable_and_verify(io,expected,confirmed,&anchor,&writes,&sample);
+        result->disable_writes = writes;
+        if (e) return e;
     }
     if((e=motor_lifecycle_normalize_sync(io,expected,&anchor,&sample,confirmed))) return e;
     /* Retain the regression PRE-OP constraint for producer changes.

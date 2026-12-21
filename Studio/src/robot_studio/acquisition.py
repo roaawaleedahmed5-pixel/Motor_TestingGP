@@ -505,18 +505,24 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
             print(json.dumps({"source": "CAN_RX", **frame.record()}), file=out)
 
 
-def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=None):
+def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=None,
+        prepare_disable=False, torque_inhibited=False):
+    if prepare_disable and (not capture or not torque_inhibited):
+        raise ValueError("Guarded disable requires capture and independent torque inhibition")
     output.mkdir(parents=True, exist_ok=False)
     objects, frames, commands, events, diagnostics, quality = {}, [], [], [], {}, {}
     active_diagnostic = None
     active_sdo = None
     active_preparation = None
+    disable_trace = None
+    disable_request_id = None
+    pending_disable_step = None
     status_request_id = None
     preparation_offer = None
     capture_started = False
 
     def log(line):
-        nonlocal status_request_id, preparation_offer
+        nonlocal status_request_id, preparation_offer, disable_request_id, pending_disable_step
         if line.startswith("> "):
             sent = time.monotonic()
             commands.append(dict(host_monotonic_s=sent, command=line[2:]))
@@ -524,6 +530,8 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
                 active_sdo.update(request_id=line.split(",")[1], host_request_monotonic_s=sent)
             if active_preparation is not None and line.startswith("> AQ_PREP,"):
                 active_preparation["request_id"] = line.split(",")[1]
+            if line.startswith("> AQ_DISABLE,"):
+                disable_request_id = line.split(",")[1]
             if line.startswith("> AQ_STATUS,"):
                 status_request_id = line.split(",")[1]
                 preparation_offer = None
@@ -538,12 +546,22 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
                 if not 0 <= count <= PREPARATION_CAPACITY or dropped < 0:
                     raise ProtocolError("Invalid preparation count")
                 preparation_offer = count, dropped
-        elif active_preparation is not None and line.startswith("AQ_PREP_CAN,"):
+        elif line.startswith("AQ_PREP_CAN,"):
             parts = line.split(",")
-            if (len(parts) >= 5 and parts[1:3] == ["3", active_preparation.get("request_id")]
-                    and parts[3] in ("before", "after")):
-                active_preparation["can_" + parts[3]] = dict(
-                    field.split("=", 1) for field in parts[4:] if "=" in field)
+            if len(parts) >= 5 and parts[1] == "3" and parts[3] in ("before", "after"):
+                phase = "can_" + parts[3]
+                snapshot = dict(field.split("=", 1) for field in parts[4:] if "=" in field)
+                if active_preparation is not None and parts[2] == active_preparation.get("request_id"):
+                    active_preparation[phase] = snapshot
+                elif disable_trace is not None and parts[2] == disable_request_id:
+                    pending_disable_step[phase] = snapshot
+        elif disable_trace is not None and line.startswith("AQ_DISABLE_STEP,"):
+            parts = line.split(",")
+            if parts[1:3] == ["3", disable_request_id]:
+                sequence = len(disable_trace["transactions"])
+                pending_disable_step.update(preparation_record(parts[3:], sequence))
+                disable_trace["transactions"].append(pending_disable_step)
+                pending_disable_step = {}
         if active_diagnostic and line.startswith("TIVA_CAN_STATUS,"):
             diagnostics[active_diagnostic] = dict(
                 field.split("=", 1) for field in line.split(",")[1:] if "=" in field)
@@ -557,10 +575,10 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             time.sleep(0.001)
         return result.value
 
-    def request(verb, *args):
+    def request(verb, *args, timeout=5):
         connection.request(
             lambda ident: ",".join(map(str, (verb, ident, *args))),
-            lambda line, ident: _response_parts(line, ident)[3:], 5)
+            lambda line, ident: _response_parts(line, ident)[3:], timeout)
         return wait_response()
 
     def read_request(index, sub, record):
@@ -587,8 +605,8 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             finally:
                 active_preparation = None
 
-    def expect_ok(verb, *args):
-        if request(verb, *args) != ["AQ_OK"]:
+    def expect_ok(verb, *args, timeout=5):
+        if request(verb, *args, timeout=timeout) != ["AQ_OK"]:
             raise ProtocolError("Unexpected qualification response")
 
     try:
@@ -601,6 +619,21 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         if capture:
             quality.update(plan_capture(rate, duration_ms, objects, timer))
             quality["requested_timer_test"] = list(timer) if timer else None
+            if prepare_disable:
+                disable_trace = {"transactions": []}
+                pending_disable_step = {}
+                quality["guarded_disable"] = disable_trace
+                try:
+                    expect_ok("AQ_DISABLE", int(torque_inhibited), 1, timeout=45)
+                except (OSError, ValueError, KeyboardInterrupt) as exc:
+                    reason = str(exc) or type(exc).__name__
+                    disable_trace["result"] = quality["terminal_reason"] = reason
+                    raise
+                else:
+                    disable_trace["result"] = "VERIFIED"
+                finally:
+                    if pending_disable_step:
+                        disable_trace["partial_transaction"] = pending_disable_step
             active_diagnostic = "before"
             expect_ok("AQ_DIAG")
             try:
@@ -673,6 +706,8 @@ def main(argv=None):
     parser.add_argument("--capture", action="store_true", help="Record a stationary PDO window")
     parser.add_argument("--torque-inhibited", action="store_true",
                         help="Confirm independent physical torque inhibition")
+    parser.add_argument("--prepare-disable", action="store_true",
+                        help="Authorize one guarded disable if the drive qualifies for cold entry")
     parser.add_argument("--rate", type=int, choices=RATES, default=10)
     parser.add_argument("--duration-ms", type=int, default=400)
     parser.add_argument("--test-timer", nargs=2, type=int, metavar=("TPDO", "MS"),
@@ -680,12 +715,15 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.capture and not args.torque_inhibited:
         parser.error("--capture requires independent inhibition confirmed with --torque-inhibited")
+    if args.prepare_disable and (not args.capture or not args.torque_inhibited):
+        parser.error("--prepare-disable requires --capture and --torque-inhibited")
     if args.test_timer and (not args.capture or args.test_timer[0] not in (1, 3)
                             or not 1 <= args.test_timer[1] <= 1000):
         parser.error("--test-timer requires --capture and TPDO 1 or 3 with 1..1000 ms")
     try:
         return run(args.port, args.node, args.output, capture=args.capture,
-                   rate=args.rate, duration_ms=args.duration_ms, timer=args.test_timer)
+                   rate=args.rate, duration_ms=args.duration_ms, timer=args.test_timer,
+                   prepare_disable=args.prepare_disable, torque_inhibited=args.torque_inhibited)
     except OSError as exc:
         parser.exit(1, f"{exc}\n")
 

@@ -15,7 +15,8 @@ static bool suppress_heartbeat, fail_cancel, inject_next;
 static uint16_t missing_index;
 static uint8_t missing_sub;
 static int64_t late_at_us, transport_loss_at_us;
-static unsigned upload_requests;
+static unsigned upload_requests, disable_requests, position_cache;
+static bool disable_abort, keep_pwm, move_after_disable;
 static uint16_t controlword, statusword = 0x0414, pwm, alarm, delayed_index, abort_index;
 static int64_t reply_at_us, reply_delay_us;
 static MotorAqPreparation last_step, status_step;
@@ -89,6 +90,21 @@ static CanBackendResult send(void *context, const CanFrame *frame)
         ++cancel_requests;
         return fail_cancel ? CAN_BACKEND_ERROR : CAN_BACKEND_OK;
     }
+    if (frame->data[0] == 0x2BU && index == 0x6040U) {
+        assert(!frame->data[3] && !frame->data[4] && !frame->data[5]);
+        ++disable_requests;
+        if (disable_abort) {
+            reply.data[0] = 0x80U;
+            reply.data[7] = 6U;
+        } else {
+            controlword = 0;
+            statusword = 0x0434;
+            if (!keep_pwm) pwm = 0;
+            if (move_after_disable) velocity_bits = 20;
+            reply.data[0] = 0x60U;
+        }
+        return CAN_BACKEND_OK;
+    }
     if (frame->data[0] == 0x2BU) {
         assert((index == 0x1800U || index == 0x1802U) && frame->data[3] == 5U);
         value = frame->data[4] | ((unsigned)frame->data[5] << 8);
@@ -122,6 +138,17 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     reply.data[0] = 0x4bU;
     switch (index) {
     case 0x100a: reply.data[0] = 0x41U; value = 9; break;
+    case 0x2615: value = 5; break;
+    case 0x6060: reply.data[0] = 0x4fU; value = 1; break;
+    case 0x6078: value = 8; break;
+    case 0x6079: value = 7986; break;
+    case 0x1017: value = 1000; break;
+    case 0x1016: reply.data[0] = 0x43U; value = 0x007f03e8; break;
+    case 0x261d: value = 3503; break;
+    case 0x607a: reply.data[0] = 0x43U; value = position_cache; break;
+    case 0x60ff: reply.data[0] = 0x43U; value = 0; break;
+    case 0x6081: reply.data[0] = 0x43U; value = 1500; break;
+    case 0x6083: reply.data[0] = 0x43U; value = 20000; break;
     case 0x6064: reply.data[0] = 0x43U; value = 12345; break;
     case 0x606c: reply.data[0] = (uint8_t)(0x43U | (4U-velocity_width)*4U);
                  value = velocity_bits; break;
@@ -289,6 +316,69 @@ static void test_preparation(const char *scenario)
     }
 }
 
+static void test_guarded_disable(const char *scenario)
+{
+    velocity_width = 2;
+    velocity_bits = 0;
+    controlword = 2;
+    pwm = 60;
+    motor_service_aq_set_preparation_observer(prep_observe);
+
+    if (!strcmp(scenario,"cold_disabled")) {
+        controlword = 0;
+        pwm = 0;
+        assert(!motor_service_aq_guarded_disable(true,true));
+        assert(disable_requests == 0 && after_steps == 18);
+        assert(!prepare_run() && motor_service_aq_active());
+        return;
+    }
+    if (!strcmp(scenario,"cold_success")) {
+        assert(!motor_service_aq_guarded_disable(true,true));
+        assert(disable_requests == 1 && controlword == 0 && pwm == 0);
+        assert(!strcmp(motor_service_aq_status().reason,"DISABLE_VERIFIED"));
+        assert(after_steps == 109 && before_steps == after_steps);
+        assert(!motor_service_aq_active());
+        assert(!prepare_run() && motor_service_aq_active());
+        return;
+    }
+    if (!strcmp(scenario,"cold_noauth")) {
+        assert(!strcmp(motor_service_aq_guarded_disable(true,false),"AQ_DISABLE_AUTH_REQUIRED"));
+        assert(!strcmp(motor_service_aq_guarded_disable(false,true),"AQ_INHIBITION_REQUIRED"));
+        assert(disable_requests == 0 && upload_requests == 0);
+        assert(!strcmp(prepare_run(),"AQ_DISABLE_READBACK"));
+        assert(disable_requests == 0 && controlword == 2 && !motor_service_aq_active());
+        return;
+    }
+
+    const char *reason;
+    bool attempted = true;
+    if (!strcmp(scenario,"cold_invalid")) {
+        position_cache = 3000;
+        reason = "INIT_UNQUALIFIED_ENTRY";
+        attempted = false;
+    } else if (!strcmp(scenario,"cold_heartbeat")) {
+        suppress_heartbeat = true;
+        clock_us = next_heartbeat + 1450000;
+        reason = "HEARTBEAT_STALE";
+        attempted = false;
+    } else if (!strcmp(scenario,"cold_abort")) {
+        disable_abort = true;
+        reason = "AQ_DISABLE_ABORT";
+    } else if (!strcmp(scenario,"cold_pwm")) {
+        keep_pwm = true;
+        reason = "AQ_POST_DISABLE_PWM";
+    } else {
+        assert(!strcmp(scenario,"cold_stationary"));
+        move_after_disable = true;
+        reason = "AQ_NOT_STATIONARY";
+    }
+    assert(!strcmp(motor_service_aq_guarded_disable(true,true),reason));
+    assert(!strcmp(motor_service_aq_status().reason,reason));
+    assert(!motor_service_aq_active() && disable_requests == (attempted ? 1U : 0U) && !writes);
+    assert(before_steps == after_steps);
+    if (attempted) assert(!strcmp(prepare_run(),"AQ_START_STATE"));
+}
+
 int main(int argc, char **argv)
 {
     CanBackend can = {.send=send,.receive=receive};
@@ -301,7 +391,8 @@ int main(int argc, char **argv)
     assert(motor_service_aq_enable(capture_storage,MOTOR_AQ_CAPACITY));
     assert(!motor_service_aq_open(5));
     if (argc > 1 && strcmp(argv[1],"transport")) {
-        if (!strncmp(argv[1],"prep_",5)) test_preparation(argv[1]);
+        if (!strncmp(argv[1],"cold_",5)) test_guarded_disable(argv[1]);
+        else if (!strncmp(argv[1],"prep_",5)) test_preparation(argv[1]);
         else if (!strcmp(argv[1],"optional_config") || !strcmp(argv[1],"strict_timer"))
             test_optional_configuration(!strcmp(argv[1],"strict_timer"));
         else test_discovery(argv[1]);

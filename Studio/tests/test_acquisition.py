@@ -339,3 +339,72 @@ def test_failed_preparation_keeps_error_and_available_diagnostics(monkeypatch, t
         assert record["controlword_readback"] == 2 and record["comparison"]["mask"] == 0xFFFF
         assert record["can_before"] == {"tec": "0", "tx_ok": "161"}
         assert record["can_after"] == {"tec": "0", "tx_ok": "162"}
+
+
+@pytest.mark.parametrize("authorized, failed", [(False, False), (True, False), (True, True)])
+def test_guarded_disable_is_a_separate_request(monkeypatch, tmp_path, authorized, failed):
+    sent = []
+
+    class Link:
+        pending = False
+        connected = True
+        capabilities = {"AQ1"}
+
+        def __init__(self, log):
+            self.log = log
+
+        def connect(self, port):
+            self.response = Completion(None)
+
+        def request(self, command, parser, timeout):
+            message = command(25)
+            sent.append(message)
+            self.log("> " + message)
+            verb = message.split(",")[0]
+            fields = "AQ_OK"
+            if verb == "AQ_DISABLE":
+                assert message == "AQ_DISABLE,25,1,1"
+                assert timeout > 5
+                self.log("AQ_PREP_CAN,3,25,before,tec=0,tx_ok=60")
+                self.log("AQ_PREP_CAN,3,25,after,tec=0,tx_ok=61")
+                result = "AQ_DISABLE_ABORT" if failed else "OK"
+                self.log(
+                    "AQ_DISABLE_STEP,3,25,AQ_PREP,0,24640,0,5,GUARDED_DISABLE_WRITE,2,0,0,0,"
+                    f"-1,100,500,0,-1,0,-1,1413,6040600000000000,{result}")
+                if failed:
+                    self.response = DeviceError(result)
+                    return
+            elif verb == "AQ_STATUS":
+                fields = "AQ_STATUS,10,410000,0,0,COMPLETE,0,0,0,65535,UNKNOWN"
+            self.response = Completion(parser(f"STUDIO,3,25,{fields}", 25))
+
+        def poll(self):
+            if isinstance(self.response, Exception):
+                raise self.response
+            return self.response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("robot_studio.acquisition.Connection", Link)
+    monkeypatch.setattr("robot_studio.acquisition.survey", lambda *args: None)
+    monkeypatch.setattr("robot_studio.acquisition.time.sleep", lambda _: None)
+    assert run("COM7", 5, tmp_path / "run", capture=True, prepare_disable=authorized,
+               torque_inhibited=True) == int(failed)
+    quality = json.loads((tmp_path / "run" / "acquisition_quality.json").read_text())
+    verbs = [item.split(",")[0] for item in sent]
+    assert ("AQ_DISABLE" in verbs) == authorized
+    assert ("AQ_START" in verbs) != failed
+    if authorized:
+        record, = quality["guarded_disable"]["transactions"]
+        assert record["requested_controlword"] == 0 and record["operation"] == "download"
+        assert record["can_before"]["tx_ok"] == "60" and record["can_after"]["tx_ok"] == "61"
+        assert quality["guarded_disable"]["result"] == ("AQ_DISABLE_ABORT" if failed else "VERIFIED")
+    if failed:
+        assert quality["terminal_reason"] == "AQ_DISABLE_ABORT"
+
+
+def test_guarded_disable_requires_independent_inhibition(tmp_path):
+    with pytest.raises(ValueError, match="independent torque inhibition"):
+        run("COM7", 5, tmp_path / "run", capture=True, prepare_disable=True)
+    assert not (tmp_path / "run").exists()

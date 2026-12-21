@@ -127,6 +127,8 @@ bool motor_service_aq_enable(MotorAqFrame *frames, unsigned capacity);
 const char *motor_service_aq_open(uint8_t node);
 void motor_service_aq_close(void);
 const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *result);
+/* Separate one-shot authorization. Ordinary AQ_START never disables a drive. */
+const char *motor_service_aq_guarded_disable(bool torque_inhibited, bool disable_authorized);
 const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps, unsigned timer_slot,
                                    unsigned timer_ms);
 bool motor_service_aq_active(void);

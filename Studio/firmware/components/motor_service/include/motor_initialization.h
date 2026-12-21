@@ -39,3 +39,8 @@ typedef struct {
 const char *motor_initialization_run(const MotorInitIo *io, uint8_t expected,
                                      const MotorInitSettings *settings,
                                      MotorInitReport *result);
+
+/* The caller must authorize the isolated disable. This step applies only
+ * the cold-entry part of initialization and never normalizes or enables. */
+const char *motor_initialization_guarded_disable(const MotorInitIo *io, uint8_t expected,
+                                                 MotorInitReport *observed);

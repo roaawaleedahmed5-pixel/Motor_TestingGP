@@ -120,6 +120,8 @@ static void mode7_tick(void);
 static const char *mode7_prepare(void);
 static const char *mode7_restore(void);
 static const char *mode7_quiesce(bool stopped);
+static const char *init_pause(void *);
+static uint8_t init_nmt(void *);
 static const char *init_read(void *,uint16_t,uint8_t,uint8_t,uint32_t *);
 static bool open_isolated_recovery(Observation *,int64_t);
 static void close_isolated_recovery(Observation *,const char *);
@@ -141,7 +143,7 @@ static struct {
     Observation obs;
     MotorAqStatus status;
     int64_t deadline;
-    bool active, open, restore_pending, preparing;
+    bool active, open, restore_pending, preparing, guarded_disable;
     MotorAqFrame *frames;
     AqUploadKey retired[24];
     unsigned retired_count;
@@ -478,7 +480,12 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
         (index == 0x1800U || index == 0x1802U) && index == aq.status.timer_index &&
         sub == 5U && width == 2U &&
         (*value == aq.status.timer_requested || *value == aq.status.timer_before);
-    if (write && !(address_write || init_write || mode_write || aq_write))
+    bool aq_disable_write = write && aq_read && o == &aq.obs && aq.open &&
+        aq.guarded_disable && !aq.active && !test.heartbeat && !test.armed &&
+        !configuration.phase && !aq.restore_pending && o->nmt == 5U &&
+        index == 0x6040U && sub == 0U && width == 2U && *value == 0U;
+    if (aq_disable_write && atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
+    if (write && !(address_write || init_write || mode_write || aq_write || aq_disable_write))
         return lock("WRITE_ALLOWLIST");
     /* UART task may signal a stop without taking CAN ownership. Finish any
      * in-flight transaction, but never start another motion download. */
@@ -772,7 +779,12 @@ static const char *aq_check_read(MotorAqPreparation step, const char *width_erro
                                 const char *value_error, uint32_t *value)
 {
     aq_note_preparation(&step,false);
-    const char *e = aq_read_object(step.index,step.sub,&step.response,false);
+    uint32_t unused = 0;
+    /* Only the shared lifecycle snapshot invokes this internal read path.
+     * Discovery retains its original object allowlist. */
+    const char *e = aq.guarded_disable ?
+        exchange_sub_full(&aq.obs,step.index,step.sub,0,false,&unused,false,false,&step.response,false) :
+        aq_read_object(step.index,step.sub,&step.response,false);
     const MotorAqRead *r = &step.response;
     if (r->size_known) {
         step.actual_valid = true;
@@ -802,17 +814,70 @@ static const char *aq_timer_read(uint16_t index, uint8_t sub, uint8_t width,
     return aq_check_read(step,"AQ_OBJECT_WIDTH",error,value);
 }
 
-static const char *aq_write_timer(uint16_t index, uint16_t value, const char *check)
+static const char *aq_write_preparation(uint16_t index, uint8_t sub, uint16_t value,
+                                        const char *check, const char *abort_error)
 {
     MotorAqPreparation step = {
-        .index=index,.sub=5U,.width=2U,.rule=AQ_CHECK_WRITE,.expected=value,.check=check,
+        .index=index,.sub=sub,.width=2U,.rule=AQ_CHECK_WRITE,.expected=value,.check=check,
     };
     aq_note_preparation(&step,false);
     uint32_t data = value;
-    const char *e = exchange_sub_full(&aq.obs,index,5U,2U,true,&data,false,false,&step.response,false);
-    step.error = e ? e : step.response.aborted ? "AQ_TIMER_ABORT" : NULL;
+    const char *e = exchange_sub_full(&aq.obs,index,sub,2U,true,&data,false,false,&step.response,false);
+    step.error = e ? e : step.response.aborted ? abort_error : NULL;
     aq_note_preparation(&step,true);
     return step.error;
+}
+
+static const char *aq_write_timer(uint16_t index, uint16_t value, const char *check)
+{
+    return aq_write_preparation(index,5U,value,check,"AQ_TIMER_ABORT");
+}
+
+static const char *aq_disable_read(void *context, uint16_t index, uint8_t sub,
+                                   uint8_t width, uint32_t *value)
+{
+    (void)context;
+    if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
+    MotorAqPreparation step = {
+        .index=index,.sub=sub,.width=width,.rule=AQ_CHECK_READ,.check="DISABLE_LIFECYCLE_READ",
+    };
+    return aq_check_read(step,"AQ_OBJECT_WIDTH",NULL,value);
+}
+
+static const char *aq_disable_command(void *context)
+{
+    (void)context;
+    if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
+    return aq_write_preparation(0x6040U,0U,0U,"GUARDED_DISABLE_WRITE","AQ_DISABLE_ABORT");
+}
+
+const char *motor_service_aq_guarded_disable(bool torque_inhibited, bool disable_authorized)
+{
+    if (!torque_inhibited) return "AQ_INHIBITION_REQUIRED";
+    if (!disable_authorized) return "AQ_DISABLE_AUTH_REQUIRED";
+    if (!aq.open || aq.active || aq.restore_pending || test.heartbeat || test.armed ||
+        configuration.phase || lock_reason || sdo_uncertain) return "AQ_DISABLE_STATE";
+    if (aq.obs.nmt != 5U) return "AQ_OPERATIONAL_REQUIRED";
+
+    MotorInitIo io = {
+        .context=&aq.obs,.read=aq_disable_read,.disable=aq_disable_command,
+        .pause=init_pause,.nmt=init_nmt,
+    };
+    MotorInitReport observed;
+    aq.status = (MotorAqStatus){.reason="PREPARING_DISABLE",.timer_readback=UINT16_MAX};
+    aq.guarded_disable = aq.preparing = true;
+    const char *e = motor_initialization_guarded_disable(&io,aq.obs.node,&observed);
+    aq.guarded_disable = aq.preparing = false;
+    if (!e && atomic_load(&stop_requested)) e = "AQ_STOP_REQUESTED";
+    if (e && !strcmp(e,"INIT_DISABLE_READBACK")) {
+        if (observed.cw) e = "AQ_POST_DISABLE_CONTROLWORD";
+        else if (!motor_lifecycle_disabled_status(observed.sw)) e = "AQ_POST_DISABLE_STATUSWORD";
+        else if (observed.pwm) e = "AQ_POST_DISABLE_PWM";
+        else if (observed.alarm) e = "AQ_POST_DISABLE_ALARM";
+        else if (!motor_lifecycle_idle_velocity(observed.velocity)) e = "AQ_NOT_STATIONARY";
+    }
+    aq.status.reason = e ? e : "DISABLE_VERIFIED";
+    return e && observed.disable_writes ? lock(e) : e;
 }
 
 static const char *aq_restore_timer(void)

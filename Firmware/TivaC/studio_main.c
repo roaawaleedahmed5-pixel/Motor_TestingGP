@@ -23,6 +23,15 @@ static char rx_line[64];
 static unsigned rx_len;
 static bool rx_overflow;
 
+/* A guarded disable runs before AQ_START. Its transcript can stream without
+ * allocating another preparation buffer or delaying a capture window. */
+typedef struct {
+    uint32_t id;
+    unsigned sequence;
+    TivaCanSnapshot before;
+} AqDisableTrace;
+static AqDisableTrace *aq_disable_trace;
+
 static void poll_uart_ingress(void)
 {
     int c = 0;
@@ -33,6 +42,7 @@ static void poll_uart_ingress(void)
                 if (!strncmp(rx_line, "MODE_STOP,", 10)) motor_service_signal_stop();
                 if (cmd_count >= COMMAND_QUEUE_DEPTH) {
                     queue_fault = true;
+                    if (aq_disable_trace) motor_service_signal_stop();
                 } else {
                     memcpy(cmd_queue[cmd_head].text, rx_line, rx_len + 1U);
                     cmd_head = (cmd_head + 1U) % COMMAND_QUEUE_DEPTH;
@@ -152,8 +162,38 @@ static struct {
 } aq_preparation[AQ_PREPARATION_CAPACITY];
 static unsigned aq_preparation_count, aq_preparation_dropped;
 
+static void print_preparation(const char *prefix, uint32_t id, unsigned seq,
+                              const MotorAqPreparation *s, const TivaCanSnapshot *before,
+                              const TivaCanSnapshot *after)
+{
+    const MotorAqRead *r = &s->response;
+    char hex[17];
+    aq_frame_hex(&r->frame,hex);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",before,",id);
+    tiva_print_can_fields(before);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",after,",id);
+    tiva_print_can_fields(after);
+    printf("%s,3,%" PRIu32 ",AQ_PREP,%u,%u,%u,%u,%s,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32
+           ",%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%d,%u,%s,%s\n",
+           prefix,id,seq,(unsigned)s->index,(unsigned)s->sub,(unsigned)s->rule,s->check,
+           (unsigned)s->width,s->mask,s->expected,s->alternate,
+           s->actual_valid?(long long)s->actual:-1LL,(long long)r->request_us,(long long)r->timestamp_us,
+           (unsigned)r->timed_out,(long long)aq_server_abort_code(r),r->client_abort_code,
+           r->size_known?(int)r->size:-1,(unsigned)r->frame.id,hex,s->error?s->error:"OK");
+    fflush(stdout);
+}
+
 static void note_preparation(const MotorAqPreparation *step, bool after)
 {
+    if (aq_disable_trace) {
+        if (!after) aq_disable_trace->before = tiva_can_snapshot();
+        else {
+            TivaCanSnapshot snapshot = tiva_can_snapshot();
+            print_preparation("AQ_DISABLE_STEP",aq_disable_trace->id,
+                aq_disable_trace->sequence++,step,&aq_disable_trace->before,&snapshot);
+        }
+        return;
+    }
     unsigned n = aq_preparation_count;
     if (n == AQ_PREPARATION_CAPACITY) {
         if (after) ++aq_preparation_dropped;
@@ -167,24 +207,13 @@ static void note_preparation(const MotorAqPreparation *step, bool after)
     }
 }
 
-static void aq_preparation_reply(uint32_t id, unsigned seq)
+static const char *aq_guarded_disable(uint32_t id, bool torque_inhibited, bool authorized)
 {
-    const MotorAqPreparation *s = &aq_preparation[seq].step;
-    const MotorAqRead *r = &s->response;
-    char hex[17];
-    aq_frame_hex(&r->frame,hex);
-    printf("AQ_PREP_CAN,3,%" PRIu32 ",before,",id);
-    tiva_print_can_fields(&aq_preparation[seq].before);
-    printf("AQ_PREP_CAN,3,%" PRIu32 ",after,",id);
-    tiva_print_can_fields(&aq_preparation[seq].after);
-    printf("STUDIO,3,%" PRIu32 ",AQ_PREP,%u,%u,%u,%u,%s,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32
-           ",%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%d,%u,%s,%s\n",
-           id,seq,(unsigned)s->index,(unsigned)s->sub,(unsigned)s->rule,s->check,(unsigned)s->width,
-           s->mask,s->expected,s->alternate,
-           s->actual_valid?(long long)s->actual:-1LL,(long long)r->request_us,(long long)r->timestamp_us,
-           (unsigned)r->timed_out,(long long)aq_server_abort_code(r),r->client_abort_code,
-           r->size_known?(int)r->size:-1,(unsigned)r->frame.id,hex,s->error?s->error:"OK");
-    fflush(stdout);
+    AqDisableTrace trace = {.id=id};
+    aq_disable_trace = &trace;
+    const char *error = motor_service_aq_guarded_disable(torque_inhibited,authorized);
+    aq_disable_trace = NULL;
+    return error;
 }
 
 static bool acquisition_command(const char *verb, unsigned length, uint32_t id, const char *p)
@@ -221,6 +250,8 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
     else if (AQ_VERB("AQ_OPEN") && aq_arg(&p,&a,126) && !*p) {
         aq_preparation_count = aq_preparation_dropped = 0;
         error = motor_service_aq_open((uint8_t)a);
+    } else if (AQ_VERB("AQ_DISABLE") && aq_arg(&p,&a,1) && aq_arg(&p,&b,1) && !*p) {
+        error = aq_guarded_disable(id,a == 1U,b == 1U);
     } else if (AQ_VERB("AQ_START") && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
              aq_arg(&p,&c,2200) && aq_arg(&p,&d,1) &&
              (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p) {
@@ -228,7 +259,8 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
         error = d == 1U ? motor_service_aq_start(a,b,c,slot,timer) : "AQ_INHIBITION_REQUIRED";
     } else if (AQ_VERB("AQ_PREP") && aq_arg(&p,&a,AQ_PREPARATION_CAPACITY-1U) && !*p) {
         if (a < aq_preparation_count) {
-            aq_preparation_reply(id,a);
+            print_preparation("STUDIO",id,a,&aq_preparation[a].step,
+                              &aq_preparation[a].before,&aq_preparation[a].after);
             return true;
         }
         error = "AQ_PREP_MISSING";

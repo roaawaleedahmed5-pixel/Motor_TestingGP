@@ -95,8 +95,20 @@ then stationarity. The full-width checks require zero controlword, PWM and
 alarm and a statusword of `0x0414` or `0x0434`. The AVATAR CANopen manual v1.6
 p. 15 describes the status bits. The full-word qualification comes from
 Studio's existing motor lifecycle. Initialization can issue an explicit
-disable for the qualified cold-entry state. AQ preparation only reads the
-controlword and reports its required and observed values separately.
+disable for the qualified cold-entry state. Ordinary AQ capture preparation
+only reads the controlword and reports the required and observed values.
+
+With independent torque inhibition in place, `--prepare-disable` explicitly
+authorizes a separate guarded disable before `AQ_START`. It uses the existing
+cold-entry classification, three stable entry snapshots, and three disabled
+readbacks. A retained target is outside this AQ authorization. The only
+permitted state write is `0x6040:00 = 0x0000`. A disabled drive needs no write.
+Capture runs its usual readback and stationary checks afterward.
+
+The guarded-disable SDO transcript streams into `guarded_disable.transactions`
+in `acquisition_quality.json` before capture, including the terminal result.
+The regular capture preparation buffer keeps its existing capacity.
+[CiA 402 drive state and statusword model](https://www.can-cia.org/can-knowledge/cia-402-series-canopen-device-profile-for-drives-and-motion-control)
 
 `acquisition_quality.json` reports the terminal preparation result and the
 internal SDOs that were reached, including timer checks and rollback when
