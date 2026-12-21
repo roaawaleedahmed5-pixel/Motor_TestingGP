@@ -1,0 +1,56 @@
+# CANopen acquisition qualification
+
+Use one Studio serial connection and one isolated CANopen drive. AQ requires
+Studio v3 firmware that advertises `AQ1`. Close Robot Studio before opening
+the CLI. An older firmware image remains usable with the desktop GUI.
+
+From the `Studio` directory in an installed Studio environment:
+
+```powershell
+python -m robot_studio.acquisition --help
+python -m robot_studio.acquisition --port COM7 --node 5 --output aq-j5-discovery
+python -m robot_studio.acquisition --port COM7 --node 5 --output aq-j5-10hz --capture --torque-inhibited
+python -m robot_studio.acquisition --port COM7 --node 5 --output aq-j5-tpdo3 --capture --torque-inhibited --test-timer 3 80
+```
+
+1. Follow the bench isolation procedure. Independently inhibit torque and secure
+   the fixture. Confirm J5 is the only powered CANopen node under test. Leave
+   motion sessions closed. Replace `COM7` with the controller port.
+2. Start with read-only discovery. Review identity, SDO sizes and aborts,
+   existing timers and full mapping readback. Verify the documented candidate
+   widths against those reads. Segmented identity responses are preserved as
+   initial frames and the upload is closed with a client abort.
+3. Attest to independent inhibition and capture the existing traffic at 10 Hz.
+   The MCU requires operational NMT, a supported disabled statusword and zero
+   controlword, PWM and alarm. If a guard fails, keep torque inhibited and
+   investigate the fault. AQ does not initialize the drive or produce controller
+   heartbeats for a detached motion session.
+4. Review DLCs, per-signal rates, missing slots, losses and CAN diagnostics. A
+   selected rate defines an assessment grid. It does not configure sampling.
+   Try another explicitly selected rate only after reviewing the prior result.
+   At high target rates shorten the window with `--duration-ms`. The CLI
+   checks CAN estimates and buffer capacity and limits post-capture UART pulls.
+5. If authorized, test one temporary event timer on TPDO1 or TPDO3. Inspect
+   original, requested, read-back and verified restoration fields. This test
+   uses correlation and a bounded restoration attempt on completion, Stop,
+   cancellation or a recoverable failure. Loss of the CAN transaction epoch
+   can prevent verification. Firmware then latches a fault and leaves motion
+   blocked. Keep independent inhibition in place and check configuration.
+6. Run `[data, quality] = import_acquisition("aq-j5-10hz")` from MATLAB.
+   Preserve the output directory, including files written after a failure.
+
+The AVATAR CANopen manual v1.6, pp. 13–14 and 23–25, and MOTOR_SN2 EDS
+are candidate specifications. Their TPDO3 definitions disagree. Decoding
+requires matching standard COB-ID, byte-aligned mapping and DLC from the
+actual drive. The manual describes fixed automatic TPDO variables. Custom
+mapping writes and periodic hybrid SDO scheduling are outside this revision.
+
+A timestamp marks the Tiva backend's observation of a received CAN frame.
+Age zero denotes a value decoded at that receive observation. Internal sensor
+age is unknown. Diagnostics bracket the capture and include setup and timer
+restoration traffic. TEC/REC peaks are controller lifetime peaks. The UART
+estimate assumes 8N1 and a 160-byte round trip allowance. The buffered
+measurement windows place zero acquisition-frame traffic on UART until
+retrieval. Buffer-full drop count is a lower bound because the window ends
+on the first missed frame. Missing assessment slots can reflect a slow drive
+publisher, missing mappings or transport loss. Logs report these separately.

@@ -119,9 +119,12 @@ class Connection:
                 self.log(line)
                 pending = self._pending
                 self._check_line(line, pending is not None and pending.connecting)
-                if pending and pending.connecting and line == (
-                        f"STUDIO_CAP,3,{pending.request_id},MODE_OBSERVE1"):
-                    self.capabilities.add("MODE_OBSERVE1")
+                if pending and pending.connecting:
+                    prefix = f"STUDIO_CAP,3,{pending.request_id},"
+                    if line.startswith(prefix):
+                        capability = line[len(prefix):]
+                        if capability in {"MODE_OBSERVE1", "AQ1"}:
+                            self.capabilities.add(capability)
                 if not line.startswith("STUDIO,"):
                     continue
                 if pending is None:

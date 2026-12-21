@@ -1,0 +1,489 @@
+"""Read-only CANopen capability survey and stationary acquisition qualification."""
+from __future__ import annotations
+
+import argparse
+from collections import Counter, defaultdict
+import csv
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from statistics import fmean, pstdev
+import sys
+import time
+
+from .communication.connection import Connection
+from .communication.protocol import DeviceError, ProtocolError, _response_parts
+
+RATES = (10, 50, 100, 200, 500)
+CAPACITY = 256
+UART_BAUD = 115200
+PULL_BYTES = 160  # conservative request/reply allowance, including delimiters
+PULL_INTERVAL = PULL_BYTES * 10 / (UART_BAUD * 0.5)
+
+# name, signed candidate, recognized wire widths, scale divisor, candidate unit
+SIGNALS = {
+    0x6064: ("position", True, (4,), 1, "counts"),
+    0x606C: ("velocity", True, (2, 4), 10, "rpm"),
+    0x6078: ("current", True, (2,), 2000, "A"),
+    0x6079: ("voltage", False, (2,), 327, "V"),
+    0x2612: ("temperature", True, (2,), 1, "degC"),
+    0x2613: ("pwm", True, (2,), None, None),
+    0x6041: ("statusword", False, (2,), None, None),
+    0x260E: ("alarm", False, (2,), None, None),
+}
+# AVATAR manual v1.6 and MOTOR_SN2 EDS candidate bit lengths.
+CANDIDATE_BITS = {
+    0x6064: {"manual": 32, "eds": 32},
+    0x606C: {"manual": 16, "eds": 32},
+    0x6078: {"manual": 16, "eds": 16},
+    0x6079: {"manual": 16},
+    0x2612: {"manual": 16},
+    0x2613: {"manual": 16},
+    0x6041: {"manual": 16, "eds": 16},
+    0x260E: {"manual": 16},
+}
+OBJECTS = (
+    *((i, 0) for i in (0x1000, 0x1008, 0x1009, 0x100A, *SIGNALS, 0x6040,
+                       0x260A, 0x260B, 0x6081, 0x6083, 0x1017)),
+    *((0x1018, s) for s in range(5)),
+    *((i, s) for i in (0x60F9, 0x60FB) for s in (1, 2)),
+    (0x1016, 0),
+    *((i, s) for i in range(0x1800, 0x1804) for s in (0, 1, 2, 3, 5, 6)),
+    *((i, 0) for i in range(0x1A00, 0x1A04)),
+)
+
+
+@dataclass(frozen=True)
+class Frame:
+    sequence: int
+    timestamp_us: int
+    can_id: int
+    data: bytes
+
+    def record(self):
+        return {"sequence": self.sequence, "timestamp_us": self.timestamp_us,
+                "can_id": self.can_id, "dlc": len(self.data), "data_hex": self.data.hex()}
+
+
+def parse_frame(parts, expected_kind, sequence=None):
+    if len(parts) != 8 or parts[0] != expected_kind:
+        raise ProtocolError("Invalid acquisition response")
+    seq, timestamp, can_id, dlc = map(int, parts[1:5])
+    try:
+        data = bytes.fromhex(parts[5])
+        size = int(parts[6])
+    except ValueError as exc:
+        raise ProtocolError("Invalid acquisition payload") from exc
+    if (not 0 <= seq < CAPACITY or (sequence is not None and seq != sequence)
+            or not 0 <= timestamp < 2**63 or not 0 <= can_id < 0x800
+            or len(data) != dlc or dlc > 8 or len(parts[5]) != 2 * dlc):
+        raise ProtocolError("Invalid acquisition frame")
+    return Frame(seq, timestamp, can_id, data), size, parts[7]
+
+
+def sdo_record(parts, node, index, sub):
+    frame, size, status = parse_frame(parts, "AQ_SDO", 0)
+    data = frame.data
+    if len(data) != 8 or frame.can_id != 0x580 + node or data[1:4] != (
+            index.to_bytes(2, "little") + bytes((sub,))):
+        raise ProtocolError("SDO response does not match the requested object")
+    expected_cs = {
+        "ABORT": 0x80, "UNKNOWN_SIZE": 0x42,
+        "EXPEDITED": (0x43 | ((4 - size) << 2)) if 1 <= size <= 4 else -1,
+    }
+    if status == "SEGMENTED":
+        valid = size == -1 and data[0] in (0x40, 0x41)
+    else:
+        valid = data[0] == expected_cs.get(status) and (status == "EXPEDITED" or size == -1)
+    if not valid:
+        raise ProtocolError("Invalid SDO command specifier or size")
+    return {
+        **frame.record(), "index": index, "subindex": sub, "source": "SDO", "status": status,
+        "returned_size": size if size >= 0 else None,
+        "value_unsigned": int.from_bytes(data[4:4 + size], "little") if size > 0 else None,
+        "abort_code": int.from_bytes(data[4:8], "little") if status == "ABORT" else None,
+        "availability": {
+            "ABORT": "object_absent" if data[4:8] in (b"\x00\x00\x02\x06", b"\x11\x00\x09\x06")
+            else "upload_rejected",
+            "EXPEDITED": "returned", "UNKNOWN_SIZE": "size_unreported",
+            "SEGMENTED": "initial_response_only",
+        }[status],
+        "candidate_bits": CANDIDATE_BITS.get(index) if sub == 0 else None,
+        "text": (data[4:4 + size].decode("ascii", errors="replace").rstrip("\0")
+                 if size > 0 and index in (0x1008, 0x1009, 0x100A) else None),
+    }
+
+
+def survey(request, node, records):
+    def read(index, sub):
+        record = sdo_record(request("AQ_READ", index, sub), node, index, sub)
+        records[index, sub] = record
+        return record
+
+    for index, sub in OBJECTS:
+        record = read(index, sub)
+        count = record["value_unsigned"] if record["returned_size"] == 1 else None
+        if sub == 0 and count is not None and (index == 0x1016 or 0x1A00 <= index <= 0x1A03):
+            limit = 8 if index == 0x1016 else 64
+            for entry in range(1, min(count, limit) + 1):
+                read(index, entry)
+
+
+def read_value(records, idx, sub, width):
+    record = records.get((idx, sub), {})
+    return record.get("value_unsigned") if record.get("returned_size") == width else None
+
+
+def pdo_maps(records):
+    """A COB-ID is usable only with explicit standard-ID and mapping readback."""
+    result, candidates = {}, Counter()
+    for slot in range(4):
+        cob = read_value(records, 0x1800 + slot, 1, 4)
+        if cob is None or cob & 0xBFFFF800 or not 0 < (cob & 0x7FF) < 0x800:
+            continue
+        can_id = cob & 0x7FF
+        candidates[can_id] += 1
+        count = read_value(records, 0x1A00 + slot, 0, 1)
+        entries = []
+        for sub in range(1, count + 1) if count and count <= 8 else ():
+            word = read_value(records, 0x1A00 + slot, sub, 4)
+            if word is None or word & 255 not in (8, 16, 24, 32, 40, 48, 56, 64):
+                entries.clear()
+                break
+            entries.append((word >> 16, (word >> 8) & 255, (word & 255) // 8))
+        if not entries or sum(width for _, _, width in entries) > 8:
+            continue
+        result[can_id] = entries
+    return {can_id: entries for can_id, entries in result.items() if candidates[can_id] == 1}
+
+
+def plan_capture(rate, duration_ms, records, timer=None):
+    # Keep two nominal slots and fit all anticipated frames plus margin in MCU RAM.
+    # Unknown active timers are assessed conservatively at the requested rate.
+    if rate not in RATES or not 2000 // rate <= duration_ms <= 2000:
+        raise ValueError("Capture duration must cover two nominal slots and be at most 2000 ms")
+    planned_fps = 10  # margin for heartbeat and other traffic
+    for slot in range(4):
+        cob = read_value(records, 0x1800 + slot, 1, 4)
+        if cob is not None and cob & 0x80000000:
+            continue
+        interval_ms = (timer[1] if timer and slot == timer[0] - 1
+                       else read_value(records, 0x1800 + slot, 5, 2))
+        planned_fps += max(rate, (1000 + interval_ms - 1) // interval_ms) if interval_ms else rate
+    if planned_fps > 2200 or (planned_fps * duration_ms + 999) // 1000 + 8 > CAPACITY:
+        raise ValueError("Requested window exceeds the bounded CAN capture budget")
+    return {
+        "rate_hz": rate, "duration_ms": duration_ms, "planned_can_frames_per_second": planned_fps,
+        "planned_can_bit_fraction_upper": planned_fps * 135 / 1_000_000,
+        "uart_baud": UART_BAUD, "uart_bytes_per_pull_budget": PULL_BYTES,
+        "uart_max_pull_hz": 1 / PULL_INTERVAL,
+        "uart_wire_fraction_budget": 0.5,
+        "uart_max_full_buffer_drain_s": CAPACITY * PULL_INTERVAL,
+    }
+
+
+def add_signal(row, index, data):
+    name, signed, widths, divisor, _ = SIGNALS[index]
+    row[name + "_raw_bits"] = int.from_bytes(data, "little")
+    row[name + "_width_bytes"] = len(data)
+    if len(data) not in widths:
+        return
+    raw = int.from_bytes(data, "little", signed=signed)
+    row.update({name + "_raw": raw, name + "_valid": 1,
+                name + "_time_us": row["mcu_timestamp_us"], name + "_age_us": 0})
+    if divisor:
+        row[name + "_candidate"] = raw / divisor if divisor != 1 else raw
+        row[name + "_conversion_status"] = "DOCUMENTED_CANDIDATE"
+
+
+def frame_row(frame, node, start_us, entries):
+    row = {"sample_index": frame.sequence, "mcu_timestamp_us": frame.timestamp_us,
+           "elapsed_s": (frame.timestamp_us - start_us) / 1_000_000,
+           "node_id": node, "can_id": frame.can_id, "dlc": len(frame.data),
+           "source": "PDO" if entries else "CAN"}
+    if entries:
+        row["mapping_valid"] = int(sum(width for _, _, width in entries) == len(frame.data))
+        if row["mapping_valid"]:
+            counts = Counter((index, sub) for index, sub, _ in entries)
+            offset = 0
+            for index, sub, width in entries:
+                if sub == 0 and index in SIGNALS and counts[index, sub] == 1:
+                    add_signal(row, index, frame.data[offset:offset + width])
+                offset += width
+    return row
+
+
+def quality_for(rows, start_us, end_us, rate):
+    duration = end_us - start_us
+    if duration <= 0:
+        return {}
+    slots = (duration * rate + 999_999) // 1_000_000
+    result = {}
+    for name, *_ in SIGNALS.values():
+        times = [r[name + "_time_us"] for r in rows if r.get(name + "_valid")]
+        intervals = [b - a for a, b in zip(times, times[1:])]
+        filled = {(t - start_us) * rate // 1_000_000 for t in times}
+        result[name] = {
+            "requested_hz": rate, "sample_count": sum(name + "_raw_bits" in r for r in rows),
+            "valid_count": len(times), "achieved_hz": len(times) * 1_000_000 / duration,
+            "missing_requested_slots": slots - len(filled),
+            "interarrival_us": intervals, "jitter_stddev_us": pstdev(intervals) if intervals else None,
+            "mean_interval_us": fmean(intervals) if intervals else None,
+            "max_receiver_age_at_arrival_us": 0 if times else None,
+            "internal_sensor_age_us": None,
+        }
+    by_slot = defaultdict(dict)
+    for row in rows:
+        for name, *_ in SIGNALS.values():
+            if row.get(name + "_valid"):
+                t = row[name + "_time_us"]
+                by_slot[(t - start_us) * rate // 1_000_000][name] = t
+    skews = [max(slot.values()) - min(slot.values()) for slot in by_slot.values() if len(slot) > 1]
+    return {"signals": result, "observed_slots_with_cross_signal_skew": len(skews),
+            "max_last_arrival_skew_per_slot_us": max(skews, default=None)}
+
+
+def decode_status(parts):
+    if len(parts) != 11 or parts[0] != "AQ_STATUS":
+        raise ProtocolError("Invalid capture status")
+    started, ended, count, dropped = map(int, parts[1:5])
+    if not (0 <= started <= ended < 2**63 and 0 <= count <= CAPACITY and 0 <= dropped <= 1):
+        raise ProtocolError("Invalid capture bounds")
+    index, before, requested, readback = map(int, parts[6:10])
+    if index not in (0, 0x1800, 0x1802) or not 0 <= readback <= 65535:
+        raise ProtocolError("Invalid event timer status")
+    if (started and not ended) or (count and not started):
+        raise ProtocolError("Incomplete terminal timestamps")
+    return {"started_us": started or None, "ended_us": ended or None, "mcu_frame_count": count,
+            "mcu_capture_dropped_minimum": dropped, "terminal_reason": parts[5],
+            "timer_test": {"index": index, "subindex": 5, "before_ms": before,
+                           "requested_ms": requested,
+                           "readback_ms": readback if readback != 65535 else None,
+                           "restoration": parts[10]} if index else None}
+
+
+def pull_frames(request, status, frames, events):
+    deadline = 0.0
+    for seq in range(status["mcu_frame_count"]):
+        delay = deadline - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+        deadline = time.monotonic() + PULL_INTERVAL
+        frame, size, kind = parse_frame(request("AQ_FRAME", seq), "AQ_FRAME", seq)
+        if (kind != "RX" or size != -1 or not status["started_us"] <= frame.timestamp_us
+                < status["ended_us"] or (frames and frame.timestamp_us < frames[-1].timestamp_us)):
+            events.append(("invalid_frame", str(seq)))
+            raise ProtocolError("Invalid capture timestamp or frame type")
+        frames.append(frame)
+
+
+def write_csv(path, fields, rows):
+    with path.open("w", newline="", encoding="utf-8") as out:
+        writer = csv.DictWriter(out, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(rows)
+
+
+def export(output, node, objects, frames, commands, events, diagnostics, quality):
+    start_us, end_us = quality.get("started_us"), quality.get("ended_us")
+    rows = []
+    if start_us is not None and end_us is not None:
+        maps = pdo_maps(objects)
+        rows = [frame_row(frame, node, start_us, maps.get(frame.can_id)) for frame in frames]
+        duration = end_us - start_us
+        if duration > 0:
+            quality.update(quality_for(rows, start_us, end_us, quality["rate_hz"]))
+            shapes = Counter((frame.can_id, len(frame.data)) for frame in frames)
+            quality["received_frame_shapes"] = [
+                {"can_id": can_id, "dlc": dlc, "count": count}
+                for (can_id, dlc), count in sorted(shapes.items())]
+            # Standard CAN data frame with intermission and pessimistic stuffing.
+            quality["observed_can_occupancy_upper_estimate"] = sum(
+                47 + 8 * len(f.data) + (33 + 8 * len(f.data)) // 4 for f in frames) / duration
+    else:
+        ordered = sorted(objects.values(), key=lambda record: record["timestamp_us"])
+        if ordered:
+            origin = ordered[0]["timestamp_us"]
+            for seq, record in enumerate(ordered):
+                index, sub = record["index"], record["subindex"]
+                frame = Frame(seq, record["timestamp_us"], record["can_id"],
+                              bytes.fromhex(record["data_hex"]))
+                row = frame_row(frame, node, origin, None)
+                row["source"] = "SDO"
+                size = record["returned_size"]
+                if index in SIGNALS and sub == 0 and size:
+                    add_signal(row, index, frame.data[4:4 + size])
+                rows.append(row)
+
+    expected = quality.get("mcu_frame_count")
+    terminal = diagnostics.get("after", {})
+    before = diagnostics.get("before", {})
+    counter_names = ("ack", "bit1", "bit0", "stuff", "form", "crc", "tx_ok", "tx_att")
+    diagnostics["delta"] = {
+        key: int(terminal[key]) - int(before[key])
+        if key in terminal and key in before and int(terminal[key]) >= int(before[key]) else None
+        for key in counter_names
+    }
+    gap = expected - len(frames) if expected is not None else None
+    quality.update({"received_frames": len(frames), "transport_missing_expected_frames": gap,
+                    "motor_heartbeat_stale": quality.get("terminal_reason") == "HEARTBEAT_STALE"
+                    if quality.get("terminal_reason") is not None else None,
+                    "controller_heartbeat_deadline_misses": None, "host_buffer_overflows": None,
+                    "backend_rx_overrun": int(terminal["rx_overrun"]) if "rx_overrun" in terminal else None,
+                    "controller_diagnostics": diagnostics,
+                    "timestamps": "MCU backend CAN receive observation, not drive sensor acquisition"})
+    for row in rows:
+        row.update({"transport_missing_expected_frames": gap,
+                    "mcu_capture_dropped_minimum": quality.get("mcu_capture_dropped_minimum"),
+                    "terminal_tec": terminal.get("tec"), "terminal_rec": terminal.get("rec"),
+                    "controller_ack_delta": diagnostics["delta"]["ack"]})
+        for name, *_ in SIGNALS.values():
+            row.setdefault(name + "_valid", 0)
+    signal_fields = [name + "_" + key for name, *_ in SIGNALS.values()
+                     for key in ("raw", "raw_bits", "width_bytes", "candidate",
+                                 "conversion_status", "time_us", "age_us", "valid")]
+    write_csv(output / "dataset.csv", [
+        "sample_index", "node_id", "mcu_timestamp_us", "elapsed_s", "can_id", "dlc", "source",
+        "mapping_valid", *signal_fields, "terminal_tec", "terminal_rec", "controller_ack_delta",
+        "mcu_capture_dropped_minimum", "transport_missing_expected_frames"], rows)
+    write_csv(output / "commands.csv", ["host_monotonic_s", "command"], commands)
+    write_csv(output / "events.csv", ["event", "detail"],
+              (dict(event=event, detail=detail) for event, detail in events))
+    metadata = {
+        "node_id": node, "objects": list(objects.values()), "decoded_mappings": pdo_maps(objects),
+        "candidate_specifications": ["AVATAR M series CANopen manual v1.6", "MOTOR_SN2 EDS"],
+        "signals": {name: {"candidate_unit": unit, "candidate_divisor": divisor,
+                           "conversion_verified": False}
+                    for name, signed, widths, divisor, unit in SIGNALS.values()},
+        "encoder_reference_frame": None, "mechanical_gearing_verified": False,
+        "current_semantics": None, "pwm_scale_verified": False,
+    }
+    for name, value in (("motor_metadata", metadata), ("acquisition_quality", quality)):
+        (output / (name + ".json")).write_text(json.dumps(value, indent=2) + "\n", encoding="utf-8")
+    with (output / "raw_traffic.jsonl").open("w", encoding="utf-8", newline="\n") as out:
+        for record in objects.values():
+            print(json.dumps(record), file=out)
+        for frame in frames:
+            print(json.dumps({"source": "CAN_RX", **frame.record()}), file=out)
+
+
+def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=None):
+    output.mkdir(parents=True, exist_ok=False)
+    objects, frames, commands, events, diagnostics, quality = {}, [], [], [], {}, {}
+    active_diagnostic = None
+    capture_started = False
+
+    def log(line):
+        if line.startswith("> "):
+            commands.append(dict(host_monotonic_s=time.monotonic(), command=line[2:]))
+        if active_diagnostic and line.startswith("TIVA_CAN_STATUS,"):
+            diagnostics[active_diagnostic] = dict(
+                field.split("=", 1) for field in line.split(",")[1:] if "=" in field)
+        if line.startswith(("STUDIO_LINK_FAULT,", "STUDIO_BOOT,")):
+            events.append(("link", line))
+
+    connection = Connection(log)
+
+    def wait_response():
+        while (result := connection.poll()) is None:
+            time.sleep(0.001)
+        return result.value
+
+    def request(verb, *args):
+        connection.request(
+            lambda ident: ",".join(map(str, (verb, ident, *args))),
+            lambda line, ident: _response_parts(line, ident)[3:], 5)
+        return wait_response()
+
+    def expect_ok(verb, *args):
+        if request(verb, *args) != ["AQ_OK"]:
+            raise ProtocolError("Unexpected qualification response")
+
+    try:
+        connection.connect(port)
+        wait_response()
+        if "AQ1" not in connection.capabilities:
+            raise ProtocolError("Connected firmware did not advertise AQ1")
+        expect_ok("AQ_OPEN", node)
+        survey(request, node, objects)
+        if capture:
+            quality.update(plan_capture(rate, duration_ms, objects, timer))
+            quality["requested_timer_test"] = list(timer) if timer else None
+            active_diagnostic = "before"
+            expect_ok("AQ_DIAG")
+            try:
+                expect_ok("AQ_START", rate, duration_ms, quality["planned_can_frames_per_second"],
+                          1, *(timer or ()))
+            except DeviceError:
+                quality.update(decode_status(request("AQ_STATUS")))
+                raise
+            capture_started = True
+            time.sleep(duration_ms / 1000 + 0.02)
+            deadline = time.monotonic() + 2
+            while True:
+                parts = request("AQ_STATUS")
+                if len(parts) != 11 or parts[0] != "AQ_STATUS" or parts[5] != "CAPTURING":
+                    quality.update(decode_status(parts))
+                    break
+                if time.monotonic() > deadline:
+                    raise ProtocolError("Capture did not reach a terminal state")
+                time.sleep(0.02)
+            events.append(("capture_terminal", quality["terminal_reason"]))
+            active_diagnostic = "after"
+            expect_ok("AQ_DIAG")
+            pull_frames(request, quality, frames, events)
+            if quality["terminal_reason"] != "COMPLETE":
+                raise ProtocolError(quality["terminal_reason"])
+        expect_ok("AQ_CLOSE")
+        return 0
+    except KeyboardInterrupt:
+        events.append(("partial", "operator interrupted qualification"))
+        if capture_started and connection.connected and not connection.pending:
+            try:
+                expect_ok("AQ_CLOSE")
+                quality.update(decode_status(request("AQ_STATUS")))
+                if quality["started_us"] is not None and not frames:
+                    active_diagnostic = "after"
+                    expect_ok("AQ_DIAG")
+                    pull_frames(request, quality, frames, events)
+            except (OSError, ValueError, KeyboardInterrupt) as exc:
+                events.append(("stop_or_retrieval_interrupted", str(exc) or type(exc).__name__))
+        return 1
+    except (OSError, ValueError) as exc:
+        events.append(("partial", str(exc) or type(exc).__name__))
+        print(f"Qualification ended early: {exc or type(exc).__name__}", file=sys.stderr)
+        return 1
+    finally:
+        try:
+            connection.close()
+        finally:
+            export(output, node, objects, frames, commands, events, diagnostics, quality)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--port", required=True)
+    parser.add_argument("--node", type=int, default=5, choices=range(1, 127), metavar="1..126")
+    parser.add_argument("--output", type=Path, required=True, help="New output directory")
+    parser.add_argument("--capture", action="store_true", help="Record a stationary PDO window")
+    parser.add_argument("--torque-inhibited", action="store_true",
+                        help="Confirm independent physical torque inhibition")
+    parser.add_argument("--rate", type=int, choices=RATES, default=10)
+    parser.add_argument("--duration-ms", type=int, default=400)
+    parser.add_argument("--test-timer", nargs=2, type=int, metavar=("TPDO", "MS"),
+                        help="Explicitly authorize one temporary timer change on TPDO 1 or 3")
+    args = parser.parse_args(argv)
+    if args.capture and not args.torque_inhibited:
+        parser.error("--capture requires independent inhibition confirmed with --torque-inhibited")
+    if args.test_timer and (not args.capture or args.test_timer[0] not in (1, 3)
+                            or not 1 <= args.test_timer[1] <= 1000):
+        parser.error("--test-timer requires --capture and TPDO 1 or 3 with 1..1000 ms")
+    try:
+        return run(args.port, args.node, args.output, capture=args.capture,
+                   rate=args.rate, duration_ms=args.duration_ms, timer=args.test_timer)
+    except OSError as exc:
+        parser.exit(1, f"{exc}\n")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
