@@ -52,6 +52,16 @@ const char *motor_service_apply_node(uint8_t old,uint8_t next,MotorDetection *ou
 { (void)old; (void)next; (void)out; return NULL; }
 const char *motor_service_save_node(uint8_t node,MotorDetection *out) { (void)node; (void)out; return NULL; }
 
+static unsigned aq_commands;
+
+static bool qualification(const char *verb, unsigned length, uint32_t id, const char *fields)
+{
+    assert(length == 7 && !memcmp(verb,"AQ_OPEN",length));
+    assert(id == 12 && !strcmp(fields,",5"));
+    ++aq_commands;
+    return true;
+}
+
 static void service_optional(void)
 {
     for (unsigned i=0; i<12; ++i) studio_observation_poll();
@@ -120,6 +130,15 @@ int main(void)
     service_optional();
     assert(offered==5);
     studio_dispatch("HELLO,11");
+    studio_set_acquisition_handler(qualification);
+    realtime=true;
+    required_ready=true;
+    unsigned before = replies;
+    studio_dispatch("AQ_OPEN,12,5");
+    assert(!aq_commands && replies==before+1);
+    realtime=false;
+    studio_dispatch("AQ_OPEN,12,5");
+    assert(aq_commands==1 && replies==before+1);
     puts("Studio observation framing, deferral, backpressure, Stop and terminal accounting passed");
     return 0;
 }

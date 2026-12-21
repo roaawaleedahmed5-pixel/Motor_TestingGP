@@ -6,6 +6,13 @@
 #include <inttypes.h>
 #include <string.h>
 
+static bool (*acquisition_handler)(const char *, unsigned, uint32_t, const char *);
+
+void studio_set_acquisition_handler(bool (*handler)(const char *, unsigned, uint32_t, const char *))
+{
+    acquisition_handler = handler;
+}
+
 static bool (*realtime_output)(const char *);
 void studio_set_realtime_output(bool (*enqueue)(const char *))
 {
@@ -195,6 +202,7 @@ void studio_dispatch(const char *line)
         else if(!e && status) send_observation(token,false);
         return;
     }
+    if (acquisition_handler && acquisition_handler(line, (unsigned)len, id, p)) return;
     if (apply || save || init || prepare || fault_disable) {
         if (*p++ != ',' || !decimal(&p, &a) || a < 1 || a > 126) return;
         if (apply && (*p++ != ',' || !decimal(&p, &b) || b < 1 || b > 126)) return;
@@ -258,6 +266,8 @@ void studio_dispatch(const char *line)
         if (e) { printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e); fflush(stdout); return; }
     }
     if (hello) {
+        if (acquisition_handler)
+            printf("STUDIO_CAP,3,%" PRIu32 ",AQ1\n",id);
         if(observation_output)
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE1\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);

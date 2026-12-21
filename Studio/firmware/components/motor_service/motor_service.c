@@ -132,6 +132,17 @@ static struct {
     bool continuity_lost, interruption_seen;
 } configuration;
 
+static struct {
+    Observation obs;
+    MotorAqStatus status;
+    int64_t deadline;
+    bool active, open, restore_pending;
+    MotorAqFrame *frames;
+} aq;
+
+static void aq_poll(void);
+static const char *aq_restore_timer(void);
+
 static int64_t now(void) { return platform.now_us(); }
 
 static MotorObservation mode_observation;
@@ -218,6 +229,7 @@ void motor_service_idle(void)
 {
     if (!initialized) return;
     if (test.heartbeat) { mode_tick(); return; }
+    if (aq.open) { aq_poll(); return; }
     // No SDO request is outstanding here. Stale/foreign SDO traffic is a fault.
     for (unsigned i = 0; i < 64; ++i) {
         CanFrame f = {0};
@@ -280,6 +292,15 @@ const char *motor_service_recover_transport(void)
     return NULL;
 }
 
+/* AQ must retain unexpected PDO identifiers and lengths as evidence. Use
+ * the existing heartbeat parser and fault rules without assuming PDO layout. */
+static const char *aq_observe(Observation *o, const CanFrame *frame)
+{
+    if (frame->id >= 0x701U && frame->id <= 0x77eU) return observe(o, frame);
+    if (frame->id >= 0x81U && frame->id <= 0xfeU) return "AQ_EMCY";
+    return NULL;
+}
+
 static const char *drain(Observation *o, bool exchange_started)
 {
     const char *hb = mode_heartbeat();
@@ -295,7 +316,7 @@ static const char *drain(Observation *o, bool exchange_started)
             sdo_uncertain=true;
             return lock("UNSOLICITED_SDO");
         }
-        const char *e = observe(o, &f);
+        const char *e = o == &aq.obs ? aq_observe(o, &f) : observe(o, &f);
         if (e) return exchange_started ? lock(e) : e;
     }
     return exchange_started ? lock("RX_BACKLOG") : "RX_BACKLOG";
@@ -308,9 +329,10 @@ static bool fresh(const Observation *o)
 
 /* Exact node/index/subindex/type correlation; only the route-learning read
  * may accept a reply from either of the two explicitly known addresses. */
-static const char *exchange_sub(Observation *o, uint16_t index, uint8_t sub,
+static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub,
                             uint8_t width, bool write, uint32_t *value,
-                            bool route_probe, bool initialization_write)
+                            bool route_probe, bool initialization_write,
+                            MotorAqRead *aq_read)
 {
     const char *e = drain(o, true);
     if (e) return e;
@@ -345,7 +367,13 @@ static const char *exchange_sub(Observation *o, uint16_t index, uint8_t sub,
          (index == 0x261c && width == 2 && *value == 0 && test.status.mode == 7 &&
              o->nmt == 127 && !test.armed && !test.m7.pending) ||
          (width == 4 && (index == 0x607a || index == 0x60ff)))));
-    if (write && !(address_write || init_write || mode_write)) return lock("WRITE_ALLOWLIST");
+    bool aq_write = write && aq_read && o == &aq.obs && aq.open && !aq.active &&
+        aq.restore_pending && !test.heartbeat && !test.armed && !configuration.phase &&
+        (index == 0x1800U || index == 0x1802U) && index == aq.status.timer_index &&
+        sub == 5U && width == 2U &&
+        (*value == aq.status.timer_requested || *value == aq.status.timer_before);
+    if (write && !(address_write || init_write || mode_write || aq_write))
+        return lock("WRITE_ALLOWLIST");
     /* UART task may signal a stop without taking CAN ownership. Finish any
      * in-flight transaction, but never start another motion download. */
     if (mode_write && test.status.state == MODE_RUNNING &&
@@ -368,13 +396,47 @@ static const char *exchange_sub(Observation *o, uint16_t index, uint8_t sub,
         e = mode_heartbeat();
         if (e) return e;
         CanFrame f = {0};
-        CanBackendResult rc = can_backend_receive(&platform.can, &f);
+        int64_t received_us = 0;
+        CanBackendResult rc = aq_read ? platform.receive_timed(&f, &received_us) :
+            can_backend_receive(&platform.can, &f);
         if (rc == CAN_BACKEND_WOULD_BLOCK) { platform.wait(); continue; }
         if (rc != CAN_BACKEND_OK) return lock("SDO_RX");
         uint8_t reply_node = (uint8_t)(f.id & 0x7FU);
         if ((f.id & 0x780U) == 0x580U &&
             (reply_node == o->response_node ||
              (route_probe && reply_node == o->alternate_response))) {
+            if (aq_read) {
+                aq_read->frame = f;
+                aq_read->timestamp_us = received_us;
+                if (f.dlc != 8 || f.data[1] != (uint8_t)index ||
+                    f.data[2] != (uint8_t)(index >> 8) || f.data[3] != sub)
+                    return lock("SDO_CORRELATION");
+                uint8_t cs = f.data[0];
+                if (cs == 0x80U) aq_read->aborted = true;
+                else if (write) {
+                    if (cs != 0x60U) return lock("SDO_WIDTH_OR_TYPE");
+                } else if ((cs & 0xf0U) == 0x40U && (cs & 2U)) {
+                    aq_read->size_known = (cs & 1U) != 0U;
+                    if (aq_read->size_known) aq_read->size = 4U - ((cs >> 2) & 3U);
+                    else if (cs != 0x42U) return lock("SDO_WIDTH_OR_TYPE");
+                } else if (cs == 0x40U || cs == 0x41U) {
+                    /* Close the unconsumed segmented upload using a client
+                     * abort. This frame does not download an object value. */
+                    CanFrame cancel = request;
+                    cancel.data[0] = 0x80U;
+                    cancel.data[4] = 1U;
+                    cancel.data[6] = 4U;
+                    cancel.data[7] = 5U;
+                    if (can_backend_send(&platform.can, &cancel) != CAN_BACKEND_OK)
+                        return lock("AQ_SDO_CANCEL_TX");
+                    aq_read->segmented = true;
+                } else return lock("SDO_WIDTH_OR_TYPE");
+                e = drain(o, true);
+                if (e) return e;
+                if (!fresh(o)) return lock("HEARTBEAT_STALE");
+                sdo_uncertain = false;
+                return NULL;
+            }
             CanopenSdoResponse reply = {0};
             if (!canopen_sdo_parse_response(reply_node, &f, &reply) ||
                 reply.index != index || reply.subindex != sub)
@@ -392,7 +454,7 @@ static const char *exchange_sub(Observation *o, uint16_t index, uint8_t sub,
             sdo_uncertain=false;
             return NULL;
         }
-        e = observe(o, &f);
+        e = aq_read ? aq_observe(o, &f) : observe(o, &f);
         if (e) return lock(e);
     }
     // A clean, read-only route probe may time out. No download is retried.
@@ -402,6 +464,14 @@ static const char *exchange_sub(Observation *o, uint16_t index, uint8_t sub,
         return "ROUTE_NO_REPLY";
     }
     return lock("SDO_TIMEOUT");
+}
+
+static const char *exchange_sub(Observation *o, uint16_t index, uint8_t sub,
+                                uint8_t width, bool write, uint32_t *value,
+                                bool route_probe, bool initialization_write)
+{
+    return exchange_sub_full(o, index, sub, width, write, value,
+                             route_probe, initialization_write, NULL);
 }
 
 static const char *exchange(Observation *o, uint16_t index, uint8_t width,
@@ -441,6 +511,244 @@ static const char *discover_route(Observation *o,bool diagnostic)
 static const char *discover(Observation *o)
 {
     return discover_route(o,false);
+}
+
+static void aq_finish(const char *reason)
+{
+    aq.active = false;
+    aq.status.ended_us = now();
+    aq.status.reason = reason;
+    if (aq.restore_pending && aq_restore_timer()) aq.status.reason = "AQ_RESTORE_FAILED";
+}
+
+static void aq_poll(void)
+{
+    if (aq.active && atomic_load(&stop_requested)) aq_finish("STOPPED");
+    for (unsigned i = 0; i < 16U; ++i) {
+        CanFrame f = {0};
+        int64_t received_us;
+        CanBackendResult rc = platform.receive_timed(&f, &received_us);
+        if (rc == CAN_BACKEND_WOULD_BLOCK) {
+            if (aq.active && fresh(&aq.obs) && platform.transport_clean() &&
+                now() >= aq.deadline) {
+                aq_finish("COMPLETE");
+                aq.status.ended_us = aq.deadline;
+            }
+            break;
+        }
+        const char *e = rc == CAN_BACKEND_OK ? aq_observe(&aq.obs, &f) : "AQ_RX_BACKEND";
+        if (rc == CAN_BACKEND_OK && f.id >= 0x580U && f.id <= 0x67fU) {
+            sdo_uncertain = true;
+            e = "UNSOLICITED_SDO";
+        }
+        if (e) {
+            lock(e);
+            if (aq.active) aq_finish(e);
+            aq.open = false;
+            return;
+        }
+        if (aq.active && received_us >= aq.deadline && fresh(&aq.obs) &&
+            platform.transport_clean()) {
+            aq_finish("COMPLETE");
+            aq.status.ended_us = aq.deadline;
+        }
+        if (!aq.active || received_us < aq.status.started_us ||
+            received_us >= aq.deadline) continue;
+        if (aq.status.count == MOTOR_AQ_CAPACITY) {
+            ++aq.status.dropped;
+            aq_finish("BUFFER_FULL");
+            return;
+        }
+        unsigned seq = aq.status.count++;
+        aq.frames[seq].timestamp_us = received_us;
+        aq.frames[seq].frame = f;
+    }
+    if (aq.active && (!fresh(&aq.obs) || !platform.transport_clean())) {
+        const char *e = fresh(&aq.obs) ? "AQ_TRANSPORT" : "HEARTBEAT_STALE";
+        lock(e);
+        aq_finish(e);
+        aq.open = false;
+    }
+}
+
+bool motor_service_aq_enable(MotorAqFrame *frames, unsigned capacity)
+{
+    if (!initialized || !platform.receive_timed || aq.frames || !frames ||
+        capacity != MOTOR_AQ_CAPACITY) return false;
+    aq.frames = frames;
+    return true;
+}
+
+const char *motor_service_aq_open(uint8_t node)
+{
+    if (!aq.frames) return "AQ_UNSUPPORTED";
+    if (lock_reason) return locked_response;
+    if (!node || node > 126) return "AQ_NODE";
+    if (test.heartbeat || test.armed || configuration.phase || test.m7_configured ||
+        test.m7.pending || test.status.state != MODE_OFF || m7_passive.active || aq.active)
+        return "AQ_IDLE_REQUIRED";
+    aq.open = false;
+    aq.obs = (Observation){0};
+    aq.status = (MotorAqStatus){.reason="IDLE"};
+    const char *e = discover_route(&aq.obs, false);
+    if (e) return e;
+    if (aq.obs.node != node) return "AQ_NODE_MISMATCH";
+    aq.open = true;
+    atomic_store(&stop_requested, false);
+    return NULL;
+}
+
+void motor_service_aq_close(void)
+{
+    if (aq.active) aq_finish("STOPPED");
+    aq.open = false;
+}
+
+const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *result)
+{
+    if (!aq.open || aq.active) return "AQ_READ_STATE";
+    if (lock_reason) return locked_response;
+    /* Inputs are read-only and bounded to the qualification object list. */
+    bool allowed = (sub == 0 && (index == 0x1000U || index == 0x1008U ||
+        index == 0x1009U || index == 0x100aU || index == 0x1017U ||
+        index == 0x260aU || index == 0x260bU || index == 0x260eU ||
+        index == 0x2612U || index == 0x2613U || index == 0x6040U ||
+        index == 0x6041U || index == 0x6064U || index == 0x606cU ||
+        index == 0x6078U || index == 0x6079U || index == 0x6081U || index == 0x6083U)) ||
+        (index == 0x1018U && sub <= 4U) || (index == 0x1016U && sub <= 8U) ||
+        ((index == 0x60f9U || index == 0x60fbU) && (sub == 1U || sub == 2U)) ||
+        (index >= 0x1800U && index <= 0x1803U && sub <= 6U) ||
+        (index >= 0x1a00U && index <= 0x1a03U && sub <= 64U);
+    if (!allowed || !result) return "AQ_OBJECT";
+    *result = (MotorAqRead){0};
+    uint32_t value = 0;
+    return exchange_sub_full(&aq.obs,index,sub,0,false,&value,false,false,result);
+}
+
+static const char *aq_limited_read(uint16_t index, uint8_t sub, uint8_t width, uint32_t *value)
+{
+    MotorAqRead r;
+    const char *e = motor_service_aq_read(index,sub,&r);
+    if (e) return e;
+    if (!r.size_known || r.size != width) return "AQ_OBJECT_WIDTH";
+    *value = 0U;
+    for (unsigned i=0; i < width; ++i) *value |= (uint32_t)r.frame.data[i+4U] << (8U*i);
+    return NULL;
+}
+
+static const char *aq_write_timer(uint16_t index, uint16_t value)
+{
+    MotorAqRead reply = {0};
+    uint32_t data = value;
+    const char *e = exchange_sub_full(&aq.obs,index,5U,2U,true,&data,false,false,&reply);
+    return e ? e : reply.aborted ? "AQ_TIMER_ABORT" : NULL;
+}
+
+static const char *aq_restore_timer(void)
+{
+    uint32_t actual = 0;
+    const char *e = NULL;
+    if (!aq.open || lock_reason || sdo_uncertain || !fresh(&aq.obs) ||
+        !platform.transport_clean()) e = "AQ_RESTORE_TRANSPORT";
+    /* Read first so a rejected configuration requires no redundant write. */
+    if (!e) e = aq_limited_read(aq.status.timer_index,5U,2U,&actual);
+    if (!e && actual != aq.status.timer_before) {
+        e = aq_write_timer(aq.status.timer_index,aq.status.timer_before);
+        if (!e) e = aq_limited_read(aq.status.timer_index,5U,2U,&actual);
+        if (!e && actual != aq.status.timer_before) e = "AQ_RESTORE_READBACK";
+    }
+    aq.restore_pending = false;
+    aq.status.timer_restore = e ? e : "VERIFIED";
+    if (e) {
+        aq.open = false;
+        return lock("AQ_RESTORE_FAILED");
+    }
+    return NULL;
+}
+
+const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                   unsigned timer_slot, unsigned timer_ms)
+{
+    if (!aq.open || aq.active || lock_reason) return "AQ_START_STATE";
+    if (rate != 10U && rate != 50U && rate != 100U && rate != 200U && rate != 500U)
+        return "AQ_RATE";
+    if (duration_ms < 2000U / rate || duration_ms > 2000U) return "AQ_DURATION";
+    if (planned_fps < rate || planned_fps > 2200U ||
+        (planned_fps * duration_ms + 999U) / 1000U + 8U > MOTOR_AQ_CAPACITY)
+        return "AQ_CAPACITY";
+    if (aq.obs.nmt != 5U) return "AQ_OPERATIONAL_REQUIRED";
+    if ((timer_slot && timer_slot != 1U && timer_slot != 3U) ||
+        (timer_slot ? (timer_ms < 1U || timer_ms > 1000U) : timer_ms != 0U))
+        return "AQ_TIMER_PROFILE";
+    if (timer_slot && (1000U + timer_ms - 1U) / timer_ms > planned_fps)
+        return "AQ_CAPACITY";
+    aq.status = (MotorAqStatus){.reason="PREPARING",.timer_readback=UINT16_MAX};
+    /* Verify the same supported disabled statuswords used by the motor
+     * lifecycle, plus zero controlword, output and alarm. No state changes. */
+    const uint16_t guards[] = {0x6040, 0x6041, 0x2613, 0x260e};
+    for (unsigned i = 0; i < sizeof guards / sizeof guards[0]; ++i) {
+        if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
+        MotorAqRead r;
+        const char *e = motor_service_aq_read(guards[i],0,&r);
+        if (e) return e;
+        if (!r.size_known || r.size != 2U) return "AQ_DISABLE_WIDTH";
+        unsigned value = r.frame.data[4] | ((unsigned)r.frame.data[5] << 8);
+        if (i == 1U ? !motor_lifecycle_disabled_status(value) : value != 0U)
+            return "AQ_DISABLE_READBACK";
+    }
+    if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
+    if (timer_slot) {
+        uint16_t index = (uint16_t)(0x1800U + timer_slot - 1U);
+        uint32_t cob, type, original, actual;
+        const char *e;
+        if ((e=aq_limited_read(index,1U,4U,&cob)) ||
+            (e=aq_limited_read(index,2U,1U,&type)) ||
+            (e=aq_limited_read(index,5U,2U,&original))) return e;
+        if ((cob & ~0x40000000U) != 0x180U + 0x100U*(timer_slot-1U) + aq.obs.node ||
+            type != 255U || original > 1000U) return "AQ_TIMER_UNVERIFIED";
+        if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
+        aq.status.timer_index = index;
+        aq.status.timer_before = (uint16_t)original;
+        aq.status.timer_requested = (uint16_t)timer_ms;
+        aq.restore_pending = true;
+        e = aq_write_timer(index,(uint16_t)timer_ms);
+        if (!e) e = aq_limited_read(index,5U,2U,&actual);
+        if (!e) {
+            aq.status.timer_readback = (uint16_t)actual;
+            if (actual != timer_ms) e = "AQ_TIMER_READBACK";
+        }
+        if (!e && atomic_load(&stop_requested)) e = "AQ_STOP_REQUESTED";
+        if (e) {
+            aq.status.reason = e;
+            if (aq_restore_timer()) aq.status.reason = "AQ_RESTORE_FAILED";
+            return aq.status.reason;
+        }
+    }
+    aq.status.started_us = now();
+    aq.status.reason = "CAPTURING";
+    aq.deadline = aq.status.started_us + 1000LL * duration_ms;
+    aq.active = true;
+    return NULL;
+}
+
+bool motor_service_aq_active(void)
+{
+    return aq.active;
+}
+
+MotorAqStatus motor_service_aq_status(void)
+{
+    MotorAqStatus result = aq.status;
+    if (!result.reason) result.reason = "IDLE";
+    return result;
+}
+
+bool motor_service_aq_frame(unsigned seq, int64_t *timestamp_us, CanFrame *frame)
+{
+    if (aq.active || seq >= aq.status.count || !timestamp_us || !frame) return false;
+    *timestamp_us = aq.frames[seq].timestamp_us;
+    *frame = aq.frames[seq].frame;
+    return true;
 }
 
 static const char *snapshot(Observation *o, MotorDetection *result)

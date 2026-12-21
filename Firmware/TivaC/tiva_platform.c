@@ -512,12 +512,12 @@ static bool tiva_transport_clean(void)
 static void tiva_report_transport(void)
 {
     printf("TIVA_CAN_STATUS,ready=%u,fault=%u,reason=%s,sts=%02X,err=%04X,tec=%u,rec=%u,"
-           "peak_tec=%u,peak_rec=%u,tx_ok=%u,tx_att=%u,rx_hw=%u,ack=%u,bit1=%u,bit0=%u,stuff=%u,form=%u,crc=%u\n",
+           "peak_tec=%u,peak_rec=%u,tx_ok=%u,tx_att=%u,rx_hw=%u,ack=%u,bit1=%u,bit0=%u,stuff=%u,form=%u,crc=%u,rx_overrun=%u\n",
         (unsigned)can_ready, (unsigned)transport_fault, fault_reason,
         (unsigned)last_sts, (unsigned)last_err,
         (unsigned)(last_err & 0xFFU), (unsigned)((last_err >> 8) & 0x7FU),
         peak_tec, peak_rec, tx_successes, tx_attempts, rx_high_water,
-        lec_cnt[3], lec_cnt[4], lec_cnt[5], lec_cnt[1], lec_cnt[2], lec_cnt[6]);
+        lec_cnt[3], lec_cnt[4], lec_cnt[5], lec_cnt[1], lec_cnt[2], lec_cnt[6], (unsigned)rx_overrun);
     fflush(stdout);
 }
 

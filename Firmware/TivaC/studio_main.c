@@ -1,5 +1,6 @@
 /* Tiva C entry point for GP Robot Studio using shared Studio protocol & motor_service. */
 #include <stdbool.h>
+#include <inttypes.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -16,6 +17,7 @@ typedef struct {
 static StudioCommand cmd_queue[COMMAND_QUEUE_DEPTH];
 static unsigned cmd_head, cmd_tail, cmd_count;
 static bool queue_fault;
+static MotorAqFrame aq_frames[MOTOR_AQ_CAPACITY];
 
 static char rx_line[64];
 static unsigned rx_len;
@@ -68,6 +70,109 @@ static bool observation_output(const char *line)
     return !queue_fault && !cmd_count && tiva_uart_tx_enqueue_optional(line);
 }
 
+static bool aq_arg(const char **p, unsigned *value, unsigned max)
+{
+    if (**p != ',') return false;
+    ++*p;
+    if (**p < '0' || **p > '9') return false;
+    unsigned result = 0;
+    do {
+        unsigned digit = (unsigned)(**p - '0');
+        if (result > max / 10U || (result == max / 10U && digit > max % 10U))
+            return false;
+        result = result * 10U + digit;
+        ++*p;
+    } while (**p >= '0' && **p <= '9');
+    *value = result;
+    return true;
+}
+
+static void aq_reply(uint32_t id, const char *kind, const char *payload)
+{
+    char line[180];
+    snprintf(line,sizeof line,"STUDIO,3,%" PRIu32 ",%s%s%s",
+        id,kind,payload?",":"",payload?payload:"");
+    if (motor_service_aq_active()) (void)realtime_output(line);
+    else { puts(line); fflush(stdout); }
+}
+
+static void aq_frame_reply(uint32_t id, const char *kind, unsigned seq,
+                           int64_t timestamp_us, const CanFrame *f, int size,
+                           const char *status)
+{
+    char line[120], hex[17];
+    static const char digits[] = "0123456789abcdef";
+    for (unsigned i=0; i < f->dlc; ++i) {
+        hex[i*2U] = digits[f->data[i] >> 4];
+        hex[i*2U+1U] = digits[f->data[i] & 15U];
+    }
+    hex[f->dlc*2U] = 0;
+    snprintf(line,sizeof line,"%u,%lld,%u,%u,%s,%d,%s",seq,(long long)timestamp_us,
+        (unsigned)f->id,(unsigned)f->dlc,hex,size,status);
+    aq_reply(id,kind,line);
+}
+
+static bool acquisition_command(const char *verb, unsigned length, uint32_t id, const char *p)
+{
+    if (length < 3 || memcmp(verb,"AQ_",3)) {
+        /* Ordinary Studio requests retain the existing dispatch and safety
+         * checks. A takeover ends qualification before they touch the bus. */
+        motor_service_aq_close();
+        return false;
+    }
+#define AQ_VERB(literal) (length == sizeof(literal)-1U && !memcmp(verb,literal,length))
+    const char *error = "AQ_ARGUMENTS";
+    unsigned a, b, c, d, slot = 0, timer = 0;
+    if (AQ_VERB("AQ_STATUS") && !*p) {
+        MotorAqStatus status = motor_service_aq_status();
+        char payload[145];
+        snprintf(payload,sizeof payload,"%lld,%lld,%u,%u,%s,%u,%u,%u,%u,%s",
+            (long long)status.started_us,(long long)status.ended_us,
+            status.count,status.dropped,status.reason,(unsigned)status.timer_index,
+            (unsigned)status.timer_before,(unsigned)status.timer_requested,
+            (unsigned)status.timer_readback,status.timer_restore?status.timer_restore:"UNKNOWN");
+        aq_reply(id,"AQ_STATUS",payload);
+        return true;
+    }
+    if (AQ_VERB("AQ_CLOSE") && !*p) {
+        motor_service_aq_close();
+        aq_reply(id,"AQ_OK",NULL);
+        return true;
+    }
+    if (motor_service_aq_active()) error = "AQ_CAPTURING";
+    else if (AQ_VERB("AQ_OPEN") && aq_arg(&p,&a,126) && !*p)
+        error = motor_service_aq_open((uint8_t)a);
+    else if (AQ_VERB("AQ_START") && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
+             aq_arg(&p,&c,2200) && aq_arg(&p,&d,1) &&
+             (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p)
+        error = d == 1U ? motor_service_aq_start(a,b,c,slot,timer) : "AQ_INHIBITION_REQUIRED";
+    else if (AQ_VERB("AQ_READ") && aq_arg(&p,&a,65535) && aq_arg(&p,&b,255) && !*p) {
+        MotorAqRead reply;
+        error = motor_service_aq_read((uint16_t)a,(uint8_t)b,&reply);
+        if (!error) {
+            aq_frame_reply(id,"AQ_SDO",0U,reply.timestamp_us,&reply.frame,
+                reply.size_known ? (int)reply.size : -1,
+                reply.aborted ? "ABORT" : reply.segmented ? "SEGMENTED" :
+                reply.size_known ? "EXPEDITED" : "UNKNOWN_SIZE");
+            return true;
+        }
+    } else if (AQ_VERB("AQ_FRAME") && aq_arg(&p,&a,MOTOR_AQ_CAPACITY-1U) && !*p) {
+        CanFrame frame;
+        int64_t received_us;
+        if (motor_service_aq_frame(a,&received_us,&frame)) {
+            aq_frame_reply(id,"AQ_FRAME",a,received_us,&frame,-1,"RX");
+            return true;
+        }
+        error = "AQ_FRAME_MISSING";
+    } else if (AQ_VERB("AQ_DIAG") && !*p) {
+        motor_service_report_transport();
+        error = NULL;
+    }
+    aq_reply(id,error?"ERR":"AQ_OK",error);
+    return true;
+#undef AQ_VERB
+}
+
 int main(void)
 {
     MotorServicePlatform platform = tiva_platform_init();
@@ -80,12 +185,15 @@ int main(void)
     }
     studio_set_realtime_output(realtime_output);
     studio_set_observation_output(observation_output);
+    if (motor_service_aq_enable(aq_frames,MOTOR_AQ_CAPACITY))
+        studio_set_acquisition_handler(acquisition_command);
     puts("STUDIO_BOOT,3");
     fflush(stdout);
 
     for (;;) {
         poll_uart();
         if (queue_fault) {
+            motor_service_aq_close();
             if (motor_service_realtime()) motor_service_signal_stop();
             (void)motor_service_mode_end();
             motor_service_idle();
@@ -108,6 +216,6 @@ int main(void)
         }
         if (!cmd_count && !queue_fault) studio_observation_poll();
         motor_service_idle();
-        if (!motor_service_realtime()) platform.wait();
+        if (!motor_service_realtime() && !motor_service_aq_active()) platform.wait();
     }
 }

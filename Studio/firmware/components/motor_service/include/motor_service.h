@@ -79,3 +79,37 @@ bool motor_service_realtime(void);
 /* Single-owner diagnostic; called after dispatch, never from UART tasks. */
 void motor_service_note_dispatch(int64_t elapsed_us);
 
+
+/* Qualification is read-only, isolated from initialized motion sessions.
+ * Buffer frames at CAN receipt and retrieve them only after capture ends. */
+#define MOTOR_AQ_CAPACITY 256U
+typedef struct {
+    int64_t timestamp_us;
+    CanFrame frame;
+    uint8_t size;
+    bool aborted, size_known, segmented;
+} MotorAqRead;
+
+typedef struct {
+    int64_t started_us, ended_us;
+    unsigned count, dropped;
+    const char *reason;
+    uint16_t timer_index, timer_before, timer_requested, timer_readback;
+    const char *timer_restore;
+} MotorAqStatus;
+
+typedef struct {
+    int64_t timestamp_us;
+    CanFrame frame;
+} MotorAqFrame;
+
+/* Installed once by a target with timestamped CAN RX and dedicated storage. */
+bool motor_service_aq_enable(MotorAqFrame *frames, unsigned capacity);
+const char *motor_service_aq_open(uint8_t node);
+void motor_service_aq_close(void);
+const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *result);
+const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps, unsigned timer_slot,
+                                   unsigned timer_ms);
+bool motor_service_aq_active(void);
+MotorAqStatus motor_service_aq_status(void);
+bool motor_service_aq_frame(unsigned seq, int64_t *timestamp_us, CanFrame *frame);
