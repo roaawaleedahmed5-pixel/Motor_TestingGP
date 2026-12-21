@@ -288,13 +288,14 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
         if (!error) aq_stream_token=0;
     } else if (AQ_VERB("AQ_DISABLE") && aq_arg(&p,&a,1) && aq_arg(&p,&b,1) && !*p) {
         error = aq_guarded_disable(id,a == 1U,b == 1U);
-    } else if ((AQ_VERB("AQ_HYBRID_INFO") || AQ_VERB("AQ_STREAM_INFO")) && !*p) {
+    } else if ((AQ_VERB("AQ_HYBRID_INFO") || AQ_VERB("AQ_STREAM_INFO") || AQ_VERB("AQ_ALIGN_INFO")) && !*p) {
         error = NULL;
-    } else if (AQ_VERB("AQ_STREAM") && aq_arg(&p,&a,100) && aq_arg(&p,&b,MOTOR_AQ_STREAM_MAX_MS) &&
+    } else if ((AQ_VERB("AQ_STREAM") || AQ_VERB("AQ_ALIGN")) && aq_arg(&p,&a,100) && aq_arg(&p,&b,MOTOR_AQ_STREAM_MAX_MS) &&
              aq_arg(&p,&c,MOTOR_AQ_STREAM_MAX_FPS) && aq_arg(&p,&d,1) &&
              aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000) && !*p) {
         aq_preparation_count=aq_preparation_dropped=0;
-        error=d==1U ? motor_service_aq_start_stream(a,b,c,slot,timer) : "AQ_INHIBITION_REQUIRED";
+        error=d!=1U ? "AQ_INHIBITION_REQUIRED" : AQ_VERB("AQ_ALIGN") ?
+            motor_service_aq_start_aligned(a,b,c,slot,timer) : motor_service_aq_start_stream(a,b,c,slot,timer);
         if (!error) {
             aq_stream_token=id;
             char payload[32];

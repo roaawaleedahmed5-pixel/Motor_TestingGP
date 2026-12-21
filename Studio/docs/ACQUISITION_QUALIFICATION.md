@@ -326,3 +326,72 @@ ring wrap including 32-bit timestamp crossing, saturation, lease expiry,
 clean stop, pending stop and transport failure; cross-language wire vector,
 CRC/sequence rejection and mock CLI journaling. These do not establish
 on-target UART timing, long-run stability, calibration or motion safety.
+
+## Phase 7 — experimental PDO-anchored stationary streaming
+
+Phase 6 J5 bench evidence: at 100 Hz for 60 s, 24,663 received frames,
+6,000/6,000 complete five-signal slots, zero capture drops, peak ring 7/256,
+verified timer restoration. The raw TPDO3 period averaged 9,994.086 us
+(jitter standard deviation 24.692 us); three nominal bins contained two
+TPDO3 frames. The selected signal receive skew reached 9,687 us.
+The controller reported 471 additional ACK events and 18,013/18,013
+successful application submissions. This is stationary evidence, not a
+qualification of physical bus integrity, actual sensor sampling, or motion.
+
+`--aligned` is an opt-in extension to `--capture --hybrid --stream`.
+The default Phase 6 fixed-phase behavior remains unchanged. The host checks
+the discovered TPDO3 mapping, and firmware re-reads the exact two-entry
+mapping (position 32-bit then velocity 32-bit) before changing any timer.
+There is no PDO remapping or new motor enable command.
+
+Each accepted TPDO3 receive timestamp anchors one triplet of current,
+voltage and PWM reads at offsets 0, 2,500 and 5,000 us. A single outstanding
+SDO, existing 1,000 us reply reserve and bounded confirmed TX remain in
+force. All three replies must arrive before their 2,500 us phase deadline;
+the maximum complete group receive span is strictly below 7,500 us.
+Typical span should be around 5–6 ms, subject to hardware confirmation.
+A first PDO must arrive within two periods, subsequent PDO intervals must
+be within nominal ±2 ms, overlapping/duplicate PDOs or wrong widths
+terminate acquisition. There is no catch-up or retry of an uncertain SDO.
+The run ends after the requested number of complete PDO-anchored groups
+or at a hard deadline of requested duration plus two periods. This keeps
+the original 60 s wire limit; for 100 Hz, the maximum requested duration
+is 59,980 ms. Existing torque inhibition, guarded disable, lease, CAN
+fault, Stop, buffer, and verified timer restoration rules still apply.
+Partial data are retained. No automatic rearm or fault clearing is added.
+
+### Bench check (J5)
+
+Use the existing build/flash procedure and close the GUI. Secure the
+fixture and independently inhibit torque before setting the confirmation
+flag. Start with a short capture (replace COM4 only if needed):
+
+```powershell
+uv run python -m robot_studio.acquisition --port COM4 --node 5 --output aq-j5-aligned-100hz-2s-v1 --capture --hybrid --stream --aligned --torque-inhibited --prepare-disable --rate 100 --duration-ms 2000 --test-timer 3 10
+```
+
+Require COMPLETE, 200 complete groups, zero dropped/sequence errors,
+verified stream and timer restoration, and skew below 7,500 us. Review
+CAN diagnostics and raw timestamps before longer runs. If a fault,
+uncertain transaction or restoration failure occurs, stop and inspect
+the partial evidence rather than bypassing the lock or increasing timeouts.
+
+`hybrid_samples.csv` in aligned mode adds `anchor_time_us` and
+`group_sequence_valid`; `elapsed_s` is actual time from capture start,
+not a uniform grid. Every signal retains its distinct timestamp and raw
+value. `dataset.csv` and `stream_frames.jsonl` still preserve raw events;
+no filling, interpolation or data overwriting is used for group formation.
+The quality JSON reports sequence errors and median/p95/max skew of
+complete groups. MATLAB:
+
+```matlab
+[samples, signals, quality] = import_aligned_acquisition("aq-j5-aligned-100hz-2s-v1");
+plot(signals.velocity.Time, signals.velocity.raw)
+```
+
+Use independent timetables for timestamp-aware analysis (units remain raw
+until experimentally verified). The helper refuses incomplete recordings;
+inspect raw data separately if a run fails. Any common-grid resampling
+must be explicitly chosen for the intended dynamic model and preserve
+original data. This does not establish simultaneous internal sensor
+sampling, validate conversion factors, or resolve the ACK issue.

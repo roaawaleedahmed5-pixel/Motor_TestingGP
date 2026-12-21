@@ -49,6 +49,16 @@ def sample_rows():
     return rows
 
 
+def aligned_sample_rows():
+    rows=[]
+    for i in range(2):
+        anchor=8500+i*99994
+        rows.append((anchor,0x385,struct.pack("<ii",206699,0)))
+        for n,index in enumerate(aq.HYBRID_OBJECTS):
+            rows.append((anchor+n*2500+300,0x585,b"\x4b"+index.to_bytes(2,"little")+b"\0"*5))
+    return rows
+
+
 class StreamTests(unittest.TestCase):
     def test_plan_60_seconds(self):
         for rate in (10,50,100):
@@ -94,8 +104,8 @@ class StreamTests(unittest.TestCase):
             aq.decode_status(status)
 
     def test_cli_stream_complete_and_gap(self):
-        for gap in (False,True):
-            with self.subTest(gap=gap), tempfile.TemporaryDirectory() as tmp:
+        for gap, aligned in ((False,False),(True,False),(False,True),(True,True)):
+            with self.subTest(gap=gap, aligned=aligned), tempfile.TemporaryDirectory() as tmp:
                 output=Path(tmp)/"capture"
                 origin=2**32-20
                 class Fake:
@@ -117,7 +127,7 @@ class StreamTests(unittest.TestCase):
                         self.log("> "+line)
                         self.verb=line.split(",")[0]
                         self.pending=True
-                        if self.verb=="AQ_STREAM":
+                        if self.verb==("AQ_ALIGN" if aligned else "AQ_STREAM"):
                             self.token=self.id
                             self.result=Completion(["AQ_STREAM_READY",str(origin)])
                         elif self.verb=="AQ_STREAM_PING":
@@ -129,7 +139,7 @@ class StreamTests(unittest.TestCase):
                             self.result=Completion(["AQ_OK"])
                     def poll(self):
                         if self.pending and self.verb=="AQ_STREAM_PING":
-                            rows=sample_rows()
+                            rows=aligned_sample_rows() if aligned else sample_rows()
                             self.log(packet(self.token,0,rows[:7]))
                             self.log(packet(self.token,8 if gap else 7,rows[7:]))
                         value,self.result=self.result,None
@@ -139,7 +149,7 @@ class StreamTests(unittest.TestCase):
                     objects.update(records())
                 with patch.object(aq,"Connection",Fake),patch.object(aq,"survey",survey):
                     code=aq.run("FAKE",5,output,capture=True,hybrid=True,stream=True,rate=10,
-                                duration_ms=200,timer=(3,100),torque_inhibited=True)
+                                duration_ms=200,timer=(3,100),torque_inhibited=True,aligned=aligned)
                 quality=json.loads((output/"acquisition_quality.json").read_text())
                 self.assertEqual(code,int(gap))
                 self.assertEqual(quality["hybrid_complete_data"],not gap)

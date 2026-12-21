@@ -143,6 +143,9 @@ const char *motor_service_aq_start_hybrid(unsigned rate, unsigned duration_ms, u
 #define MOTOR_AQ_STREAM_BATCH 7U
 const char *motor_service_aq_start_stream(unsigned rate, unsigned duration_ms, unsigned planned_fps,
                                          unsigned timer_slot, unsigned timer_ms);
+/* Opt-in PDO-anchored stationary stream; same safety guards and wire format. */
+const char *motor_service_aq_start_aligned(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                          unsigned timer_slot, unsigned timer_ms);
 bool motor_service_aq_stream_keepalive(void);
 unsigned motor_service_aq_stream_cursor(void);
 unsigned motor_service_aq_stream_peak(void);

@@ -18,7 +18,7 @@ static uint16_t missing_index;
 static uint8_t missing_sub;
 static int64_t late_at_us, transport_loss_at_us;
 static unsigned upload_requests, disable_requests, position_cache;
-static bool disable_abort, keep_pwm, move_after_disable;
+static bool disable_abort, keep_pwm, move_after_disable, bad_align_mapping;
 static uint16_t controlword, statusword = 0x0414, pwm, alarm, delayed_index, abort_index;
 static int64_t reply_at_us, reply_delay_us;
 static MotorAqPreparation last_step, status_step;
@@ -159,6 +159,11 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     case 0x6041: value = statusword; break;
     case 0x2613: value = pwm; break;
     case 0x260e: value = alarm; break;
+    case 0x1a02:
+        reply.data[0] = frame->data[3] == 0 ? 0x4f : 0x43;
+        value = frame->data[3] == 0 ? 2 : frame->data[3] == 1 ? 0x60640020U :
+            bad_align_mapping ? 0x606c0010U : 0x606c0020U;
+        break;
     case 0x1800: case 0x1802:
         if (frame->data[3] == 1) {
             reply.data[0] = 0x43;
@@ -540,6 +545,82 @@ static void test_stream(const char *scenario)
     assert(!motor_service_aq_stream_consume(MOTOR_AQ_STREAM_BATCH+1));
 }
 
+static void test_aligned(const char *scenario)
+{
+    unsigned rate=!strcmp(scenario,"align_10")?10:!strcmp(scenario,"align_50")?50:100;
+    unsigned duration=10000;
+    unsigned target=duration*rate/1000;
+    velocity_width=2; velocity_bits=0;
+    if (!strcmp(scenario,"align_mapping")) {
+        bad_align_mapping=true;
+        assert(!strcmp(motor_service_aq_start_aligned(rate,duration,440,3,1000/rate),"AQ_ALIGN_MAPPING"));
+        assert(!writes && timer_value==100);
+        return;
+    }
+    assert(!strcmp(motor_service_aq_start_aligned(rate,60000,440,3,1000/rate),"AQ_ALIGN_DURATION"));
+    assert(!motor_service_aq_start_aligned(rate,duration,440,3,1000/rate));
+    int64_t start=clock_us, next=start+8500, anchor=0;
+    unsigned pdos=0, replies=0, received=0;
+    unsigned injected=0;
+    bool missing=!strcmp(scenario,"align_missing"), early=!strcmp(scenario,"align_early");
+    bool stopped=!strcmp(scenario,"align_stop"), pending_stop=!strcmp(scenario,"align_pending");
+    bool timeout=!strcmp(scenario,"align_timeout");
+    if (timeout) missing_index=0x6078;
+    if (pending_stop) { delayed_index=0x6078; reply_delay_us=500; }
+    for (;clock_us<=start+duration*1000LL+2000000/rate && motor_service_aq_active();clock_us+=100) {
+        if ((clock_us-start)%100000==0) assert(motor_service_aq_stream_keepalive());
+        if (clock_us>=next && (!missing || injected<1)) {
+            ++frames_pending; ++injected;
+            next+=early?1000:1000000/rate-6; /* model measured drive clock drift */
+        }
+        if (stopped && injected==1 && clock_us>=start+14000) motor_service_signal_stop();
+        if (pending_stop && timed_sends==1) motor_service_signal_stop();
+        motor_service_idle();
+        MotorAqFrame batch[MOTOR_AQ_STREAM_BATCH];
+        unsigned n=motor_service_aq_stream_peek(batch,MOTOR_AQ_STREAM_BATCH);
+        if (n) {
+            for (unsigned j=0;j<n;++j) {
+                if (batch[j].frame.id==0x385) { anchor=batch[j].timestamp_us; ++pdos; }
+                if (batch[j].frame.id==0x585) {
+                    assert(pdos && batch[j].timestamp_us>=anchor);
+                    assert(batch[j].timestamp_us-anchor>=2500LL*(replies%3));
+                    assert(batch[j].timestamp_us-anchor<2500LL*(replies%3+1));
+                    ++replies;
+                }
+            }
+            assert(motor_service_aq_stream_consume(n));
+            received+=n;
+        }
+    }
+    /* Drain the terminal partial batch, if needed. */
+    MotorAqFrame batch[MOTOR_AQ_STREAM_BATCH];
+    unsigned n;
+    while ((n=motor_service_aq_stream_peek(batch,MOTOR_AQ_STREAM_BATCH))) {
+        for (unsigned j=0;j<n;++j) {
+            if (batch[j].frame.id==0x385) { anchor=batch[j].timestamp_us; ++pdos; }
+            if (batch[j].frame.id==0x585) {
+                assert(pdos && batch[j].timestamp_us-anchor>=2500LL*(replies%3));
+                assert(batch[j].timestamp_us-anchor<2500LL*(replies%3+1));
+                ++replies;
+            }
+        }
+        assert(motor_service_aq_stream_consume(n)); received+=n;
+    }
+    MotorAqStatus status=motor_service_aq_status();
+    assert(!motor_service_aq_active() && received==status.count && !status.dropped);
+    if (missing) assert(!strcmp(status.reason,"AQ_ALIGN_PDO_TIMEOUT"));
+    else if (early) assert(!strcmp(status.reason,"AQ_ALIGN_PDO_SEQUENCE"));
+    else if (timeout) assert(!strcmp(status.reason,"AQ_HYBRID_SDO_TIMEOUT"));
+    else if (pending_stop) assert(!strcmp(status.reason,"AQ_HYBRID_STOP_PENDING"));
+    else if (stopped) assert(!strcmp(status.reason,"STOPPED"));
+    else {
+        assert(!strcmp(status.reason,"COMPLETE"));
+        assert(pdos==target && replies==3*target);
+    }
+    if (timeout || pending_stop) assert(strcmp(status.timer_restore,"VERIFIED"));
+    else assert(timer_value==100 && !strcmp(status.timer_restore,"VERIFIED"));
+}
+
 static void test_wire(void)
 {
     MotorAqFrame batch[2]={
@@ -565,6 +646,7 @@ int main(int argc, char **argv)
     assert(!motor_service_aq_open(5));
     if (argc > 1 && strcmp(argv[1],"transport")) {
         if (!strcmp(argv[1],"wire")) test_wire();
+        else if (!strncmp(argv[1],"align_",6)) test_aligned(argv[1]);
         else if (!strncmp(argv[1],"stream_",7)) test_stream(argv[1]);
         else if (!strncmp(argv[1],"hybrid_",7)) test_hybrid(argv[1]);
         else if (!strncmp(argv[1],"cold_",5)) test_guarded_disable(argv[1]);

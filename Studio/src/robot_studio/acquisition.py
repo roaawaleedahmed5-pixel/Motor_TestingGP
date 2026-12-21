@@ -24,6 +24,9 @@ HYBRID_OBJECTS = (0x6078, 0x6079, 0x2613)
 HYBRID_NAMES = ("position", "velocity", "current", "voltage", "pwm")
 CAPACITY = 256
 STREAM_MAX_MS = 60_000
+ALIGN_SPACING_US = 2500
+ALIGN_PERIOD_MARGIN_US = 2000
+ALIGN_MAX_SKEW_US = 3 * ALIGN_SPACING_US
 STREAM_MAX_FPS = 440
 STREAM_BATCH = 7
 STREAM_MAX_WIRE_BYTES = 154
@@ -279,7 +282,10 @@ def pdo_maps(records):
     return {can_id: entries for can_id, entries in result.items() if candidates[can_id] == 1}
 
 
-def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False, stream=False):
+def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False, stream=False, aligned=False):
+    if aligned and (not stream or rate not in HYBRID_RATES or
+                    duration_ms + 2000 // rate > STREAM_MAX_MS):
+        raise ValueError("Aligned capture requires streaming and room for two extra periods")
     # Keep two nominal slots and fit all anticipated frames plus margin in MCU RAM.
     # Unknown active timers are assessed conservatively at the requested rate.
     if stream and (not hybrid or rate not in HYBRID_RATES or tuple(timer or ()) != (3, 1000 // rate)):
@@ -301,6 +307,8 @@ def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False, stream
                            for i, sub, width in entries)
                        for target in (0x6064, 0x606C)):
                 raise ValueError("Streaming requires position and velocity in TPDO3")
+        if aligned and list(entries) != [(0x6064, 0, 4), (0x606C, 0, 4)]:
+            raise ValueError("Aligned capture requires the verified 8-byte TPDO3 position/velocity mapping")
         if any(read_value(records, index, 0, 2) is None for index in HYBRID_OBJECTS):
             raise ValueError("Hybrid requires verified two-byte current, voltage and PWM reads")
     planned_fps = 10  # margin for heartbeat and other traffic
@@ -339,6 +347,10 @@ def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False, stream
             "stream_uart_wire_fraction_estimate": stream_wire_bytes * 10 / UART_BAUD,
             "stream_event_traffic_not_in_periodic_budget": True,
             "stream_ring_capacity": CAPACITY} if stream else {}),
+        **({"aligned": True, "alignment_method": "TPDO3 receive anchored",
+            "aligned_sdo_spacing_us": ALIGN_SPACING_US,
+            "aligned_max_receive_skew_us": ALIGN_MAX_SKEW_US,
+            "capture_window_limit_ms": duration_ms + 2000 // rate} if aligned else {}),
         "uart_baud": UART_BAUD, "uart_bytes_per_pull_budget": PULL_BYTES,
         "uart_max_pull_hz": 1 / PULL_INTERVAL,
         "uart_wire_fraction_budget": 0.5,
@@ -427,6 +439,79 @@ def hybrid_slots(rows, start_us, rate, duration_ms, node):
         slot["all_signals_valid"] = int(len(times) == len(HYBRID_NAMES))
         slot["receive_skew_us"] = max(times) - min(times) if len(times) > 1 else None
     return slots
+
+
+def aligned_slots(rows, start_us, rate, duration_ms, node):
+    """Associate each ordered SDO triplet with its actual TPDO3 receive event.
+    Keep partial groups, never reuse an observation or interpolate a missing value.
+    Reject extra anchors, duplicates, out-of-order responses and phase violations.
+    """
+    period = 1_000_000 // rate
+    count = duration_ms * rate // 1000
+    slots = [{"slot_index": i, "node_id": node,
+              "nominal_time_us": start_us + i * period, "elapsed_s": None,
+              "anchor_time_us": None, "group_sequence_valid": 0}
+             for i in range(count)]
+    errors = []
+    index = -1
+    next_signal = 0
+    anchor = None
+
+    def copy_signal(target, row, name):
+        for suffix in ("raw", "raw_bits", "width_bytes", "candidate",
+                       "conversion_status", "time_us", "valid"):
+            key = name + "_" + suffix
+            if key in row:
+                target[key] = row[key]
+        target[name + "_source"] = row["source"]
+
+    for row in rows:
+        t = row["mcu_timestamp_us"]
+        if row["can_id"] == 0x380 + node:
+            index += 1
+            if index >= count:
+                errors.append("EXTRA_PDO")
+                break
+            slot = slots[index]
+            if anchor is not None and next_signal != 3:
+                errors.append("INCOMPLETE_GROUP")
+            cadence_ok = ((0 <= t-start_us < 2*period) if anchor is None else
+                          period-ALIGN_PERIOD_MARGIN_US <= t-anchor <= period+ALIGN_PERIOD_MARGIN_US)
+            anchor, next_signal = t, 0
+            slot.update(anchor_time_us=t, elapsed_s=(t-start_us)/1_000_000)
+            if (cadence_ok and row.get("position_valid") and row.get("velocity_valid")
+                    and row.get("dlc") == 8 and row["source"] == "PDO"):
+                slot["group_sequence_valid"] = 1
+                for name in ("position", "velocity"):
+                    copy_signal(slot, row, name)
+            else:
+                errors.append("PDO_SEQUENCE_OR_MAPPING")
+        elif row["source"] == "SDO":
+            if not 0 <= index < count:
+                errors.append("SDO_WITHOUT_ANCHOR")
+                continue
+            slot = slots[index]
+            if (next_signal >= 3 or row.get("sdo_index") != HYBRID_OBJECTS[next_signal]
+                    or not row.get(HYBRID_NAMES[2+next_signal] + "_valid")
+                    or not next_signal*ALIGN_SPACING_US <= t-anchor < (next_signal+1)*ALIGN_SPACING_US):
+                slot["group_sequence_valid"] = 0
+                errors.append("SDO_SEQUENCE_OR_PHASE")
+                continue
+            copy_signal(slot, row, HYBRID_NAMES[2+next_signal])
+            next_signal += 1
+    for slot in slots:
+        for name in HYBRID_NAMES:
+            slot.setdefault(name + "_valid", 0)
+        times = [slot[name + "_time_us"] for name in HYBRID_NAMES if slot[name + "_valid"]]
+        slot["all_signals_valid"] = int(len(times) == 5 and slot["group_sequence_valid"])
+        slot["receive_skew_us"] = max(times)-min(times) if len(times)>1 else None
+    return slots, errors
+
+
+def capture_slots(rows, start_us, quality, node):
+    if quality.get("aligned"):
+        return aligned_slots(rows, start_us, quality["rate_hz"], quality["duration_ms"], node)
+    return hybrid_slots(rows, start_us, quality["rate_hz"], quality["duration_ms"], node), []
 
 
 def quality_for(rows, start_us, end_us, rate):
@@ -623,7 +708,14 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
                      for key in ("raw", "raw_bits", "width_bytes", "candidate",
                                  "conversion_status", "time_us", "age_us", "valid")]
     if quality.get("hybrid"):
-        slots = hybrid_slots(rows, start_us, quality["rate_hz"], quality["duration_ms"], node) if start_us is not None else []
+        slots, alignment_errors = capture_slots(rows, start_us, quality, node) if start_us is not None else ([], [])
+        if quality.get("aligned"):
+            quality["aligned_sequence_errors"] = alignment_errors
+            skews = sorted(row["receive_skew_us"] for row in slots if row["all_signals_valid"])
+            quality["aligned_complete_group_skew_us"] = {
+                "median": (skews[(len(skews)-1)//2]+skews[len(skews)//2])/2 if skews else None,
+                "p95": skews[(95*len(skews)+99)//100-1] if skews else None,
+                "max": skews[-1] if skews else None}
         # Full requested window includes slots never reached after a fault.
         # Raw row counts and actual observed duration still live in quality.signals.
         quality["hybrid_requested_slots"] = quality["duration_ms"] * quality["rate_hz"] // 1000
@@ -633,7 +725,7 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
             name: quality["hybrid_requested_slots"] - valid
             for name, valid in quality["hybrid_valid_slots"].items()}
         quality["hybrid_complete_slots"] = sum(row["all_signals_valid"] for row in slots)
-        quality["hybrid_complete_data"] = bool(slots and all(row["all_signals_valid"] for row in slots)
+        quality["hybrid_complete_data"] = bool(slots and not alignment_errors and all(row["all_signals_valid"] for row in slots)
                                                 and quality.get("terminal_reason") == "COMPLETE"
                                                 and gap == 0 and quality.get("mcu_capture_dropped_minimum") == 0
                                                 and (not quality.get("stream") or
@@ -645,11 +737,20 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
         ).get("signals", {}) if slots else {}
         quality["hybrid_max_slot_skew_us"] = max((row["receive_skew_us"] for row in slots
                                                   if row["receive_skew_us"] is not None), default=None)
+        if quality.get("aligned"):
+            # Report missing groups by anchor association, not by nominal bins.
+            for name in HYBRID_NAMES:
+                stats = quality["hybrid_signal_quality"].get(name, {})
+                if stats:
+                    stats["missing_requested_slots"] = quality["hybrid_missing_slots"][name]
+                    intervals = stats["interarrival_us"]
+                    stats["achieved_hz"] = 1_000_000/fmean(intervals) if intervals and fmean(intervals)>0 else None
         slot_fields = [name + "_" + key for name in HYBRID_NAMES
                        for key in ("raw", "raw_bits", "width_bytes", "candidate",
                                    "conversion_status", "time_us", "source", "valid")]
         write_csv(output / "hybrid_samples.csv",
                   ["slot_index", "node_id", "nominal_time_us", "elapsed_s",
+                   *(["anchor_time_us", "group_sequence_valid"] if quality.get("aligned") else []),
                    *slot_fields, "all_signals_valid", "receive_skew_us"], slots)
     write_csv(output / "dataset.csv", [
         "sample_index", "node_id", "mcu_timestamp_us", "elapsed_s", "can_id", "dlc", "source",
@@ -678,7 +779,9 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
 
 
 def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=None,
-        prepare_disable=False, torque_inhibited=False, hybrid=False, stream=False):
+        prepare_disable=False, torque_inhibited=False, hybrid=False, stream=False, aligned=False):
+    if aligned and (not stream or rate not in HYBRID_RATES):
+        raise ValueError("Aligned acquisition requires streaming at 10, 50 or 100 Hz")
     if stream and not hybrid:
         raise ValueError("Streaming requires hybrid mode")
     if hybrid and (not capture or not torque_inhibited):
@@ -709,7 +812,8 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             if stream_origin is None or stream_journal is None:
                 raise ProtocolError("Unexpected stream data before start")
             batch = decode_stream_batch(line, stream_token, len(frames), stream_origin,
-                                        duration_ms, frames[-1].timestamp_us if frames else None)
+                                        duration_ms + (2000 // rate if aligned else 0),
+                                        frames[-1].timestamp_us if frames else None)
             for frame in batch:
                 stream_journal.write(json.dumps(frame.record())+"\n")
             frames.extend(batch)
@@ -719,7 +823,7 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             return
         if line.startswith("> "):
             sent = time.monotonic()
-            if line.startswith("> AQ_STREAM,"):
+            if line.startswith(("> AQ_STREAM,", "> AQ_ALIGN,")):
                 stream_token = int(line.split(",")[1])
             commands.append(dict(host_monotonic_s=sent, command=line[2:]))
             if active_sdo is not None and line.startswith("> AQ_READ,"):
@@ -844,10 +948,12 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             expect_ok("AQ_HYBRID_INFO")
         if stream:
             expect_ok("AQ_STREAM_INFO")
+        if aligned:
+            expect_ok("AQ_ALIGN_INFO")
         expect_ok("AQ_OPEN", node)
         survey(read_request, node, objects)
         if capture:
-            quality.update(plan_capture(rate, duration_ms, objects, timer, hybrid=hybrid, stream=stream))
+            quality.update(plan_capture(rate, duration_ms, objects, timer, hybrid=hybrid, stream=stream, aligned=aligned))
             quality["requested_timer_test"] = list(timer) if timer else None
             if prepare_disable:
                 disable_trace = {"transactions": []}
@@ -869,7 +975,7 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             try:
                 if stream:
                     stream_journal = (output / "stream_frames.jsonl").open("x", encoding="utf-8", newline="\n")
-                    parts = request("AQ_STREAM", rate, duration_ms, quality["planned_can_frames_per_second"],
+                    parts = request("AQ_ALIGN" if aligned else "AQ_STREAM", rate, duration_ms, quality["planned_can_frames_per_second"],
                                     1, *timer)
                     if len(parts) != 2 or parts[0] != "AQ_STREAM_READY":
                         raise ProtocolError("Invalid stream start")
@@ -930,8 +1036,8 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             maps = pdo_maps(objects)
             rows = [frame_row(f, node, quality["started_us"], maps.get(f.can_id), hybrid=True)
                     for f in frames]
-            slots = hybrid_slots(rows, quality["started_us"], rate, duration_ms, node)
-            if (not slots or not all(r["all_signals_valid"] for r in slots)
+            slots, alignment_errors = capture_slots(rows, quality["started_us"], quality, node)
+            if (alignment_errors or not slots or not all(r["all_signals_valid"] for r in slots)
                     or quality["mcu_frame_count"] != len(frames)
                     or quality["mcu_capture_dropped_minimum"]):
                 raise ProtocolError("HYBRID_INCOMPLETE_DATA")
@@ -982,6 +1088,7 @@ def main(argv=None):
     parser.add_argument("--hybrid", action="store_true",
                         help="Add MCU-paced current, voltage and PWM reads to stationary PDO capture")
     parser.add_argument("--stream", action="store_true", help="Finite stationary hybrid streaming (up to 60 s)")
+    parser.add_argument("--aligned", action="store_true", help="PDO-anchored stationary streaming (experimental)")
     parser.add_argument("--torque-inhibited", action="store_true",
                         help="Confirm independent physical torque inhibition")
     parser.add_argument("--prepare-disable", action="store_true",
@@ -991,6 +1098,8 @@ def main(argv=None):
     parser.add_argument("--test-timer", nargs=2, type=int, metavar=("TPDO", "MS"),
                         help="Explicitly authorize one temporary timer change on TPDO 1 or 3")
     args = parser.parse_args(argv)
+    if args.aligned and not args.stream:
+        parser.error("--aligned requires --stream")
     if args.stream and (not args.hybrid or tuple(args.test_timer or ()) != (3, 1000 // args.rate)):
         parser.error("--stream requires --hybrid and --test-timer 3 with matching period")
     if args.hybrid and (not args.capture or args.rate not in HYBRID_RATES):
@@ -1006,7 +1115,7 @@ def main(argv=None):
         return run(args.port, args.node, args.output, capture=args.capture,
                    rate=args.rate, duration_ms=args.duration_ms, timer=args.test_timer,
                    prepare_disable=args.prepare_disable, torque_inhibited=args.torque_inhibited,
-                   hybrid=args.hybrid, stream=args.stream)
+                   hybrid=args.hybrid, stream=args.stream, aligned=args.aligned)
     except OSError as exc:
         parser.exit(1, f"{exc}\n")
 

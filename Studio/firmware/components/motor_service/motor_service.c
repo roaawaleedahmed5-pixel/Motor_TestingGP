@@ -150,7 +150,9 @@ static struct {
     /* Stationary hybrid acquisition: one outstanding read, fixed phase per
      * signal, no extra storage and no retries after an uncertain exchange. */
     unsigned hybrid_rate, hybrid_next;
-    bool hybrid_pending, stream;
+    bool hybrid_pending, stream, aligned;
+    unsigned aligned_target, aligned_anchors;
+    int64_t aligned_anchor_us;
     unsigned stream_read, stream_peak;
     int64_t stream_lease;
     int64_t hybrid_sent_us, hybrid_reply_deadline;
@@ -158,6 +160,8 @@ static struct {
 static const uint16_t hybrid_objects[] = {0x6078U, 0x6079U, 0x2613U};
 #define AQ_HYBRID_SIGNALS 3U
 #define AQ_HYBRID_MIN_REPLY_US 1000LL
+#define AQ_ALIGNED_SPACING_US 2500LL
+#define AQ_ALIGNED_PERIOD_MARGIN_US 2000LL
 
 static void (*aq_preparation_observer)(const MotorAqPreparation *, bool after);
 
@@ -672,6 +676,8 @@ static void aq_finish(const char *reason)
  * across each sample period (e.g. 0, 3.333, 6.666 ms at 100 Hz). */
 static int64_t aq_hybrid_release(unsigned slot)
 {
+    if (aq.aligned)
+        return aq.aligned_anchor_us + (slot % AQ_HYBRID_SIGNALS) * AQ_ALIGNED_SPACING_US;
     return aq.status.started_us +
         (int64_t)slot * 1000000LL / (AQ_HYBRID_SIGNALS * aq.hybrid_rate);
 }
@@ -703,9 +709,18 @@ static void aq_hybrid_tick(bool drained)
         }
         return;
     }
+    if (aq.aligned && aq.hybrid_next == aq.aligned_anchors * AQ_HYBRID_SIGNALS) {
+        /* Wait for the next actual PDO; never synthesize a missing anchor. */
+        int64_t period = 1000000LL / aq.hybrid_rate;
+        int64_t limit = aq.aligned_anchors ? aq.aligned_anchor_us + period + AQ_ALIGNED_PERIOD_MARGIN_US :
+                                            aq.status.started_us + 2 * period;
+        if (t >= limit) aq_finish("AQ_ALIGN_PDO_TIMEOUT");
+        return;
+    }
     int64_t release = aq_hybrid_release(aq.hybrid_next);
     if (release >= aq.deadline || t < release) return;
-    int64_t end = aq_hybrid_release(aq.hybrid_next + 1U);
+    int64_t end = aq.aligned ? release + AQ_ALIGNED_SPACING_US :
+                              aq_hybrid_release(aq.hybrid_next + 1U);
     if (end > aq.deadline) end = aq.deadline;
     /* No catch-up burst, no new request while unprocessed RX is queued. */
     if (t >= end - AQ_HYBRID_MIN_REPLY_US) {
@@ -741,6 +756,11 @@ static void aq_hybrid_tick(bool drained)
 
 static void aq_window_complete(void)
 {
+    if (aq.aligned) {
+        /* Normally the last correlated PWM reply finishes the run earlier. */
+        aq_finish("AQ_ALIGN_WINDOW_TIMEOUT");
+        return;
+    }
     if (aq.hybrid_rate && (aq.hybrid_pending ||
         aq_hybrid_release(aq.hybrid_next) < aq.deadline)) {
         if (aq.hybrid_pending) lock("AQ_HYBRID_SDO_TIMEOUT");
@@ -820,6 +840,29 @@ static void aq_poll(void)
         if (hybrid_pwm_nonzero) {
             lock("AQ_HYBRID_PWM_NONZERO");
             aq_finish("AQ_HYBRID_PWM_NONZERO");
+            return;
+        }
+        if (aq.aligned && f.id == 0x380U + aq.obs.node) {
+            int64_t period = 1000000LL / aq.hybrid_rate;
+            int64_t delta = received_us - aq.aligned_anchor_us;
+            /* No overlap, duplicates, unexpected widths or silent skipped PDOs. */
+            if (f.dlc != 8U || aq.hybrid_pending ||
+                aq.hybrid_next != aq.aligned_anchors * AQ_HYBRID_SIGNALS ||
+                aq.aligned_anchors >= aq.aligned_target ||
+                (!aq.aligned_anchors && received_us - aq.status.started_us >= 2*period) ||
+                (aq.aligned_anchors && (delta < period-AQ_ALIGNED_PERIOD_MARGIN_US ||
+                                       delta > period+AQ_ALIGNED_PERIOD_MARGIN_US))) {
+                aq_finish("AQ_ALIGN_PDO_SEQUENCE");
+                return;
+            }
+            aq.aligned_anchor_us = received_us;
+            ++aq.aligned_anchors;
+        }
+        if (aq.aligned && !aq.hybrid_pending &&
+            aq.aligned_anchors == aq.aligned_target &&
+            aq.hybrid_next == aq.aligned_target * AQ_HYBRID_SIGNALS &&
+            fresh(&aq.obs) && platform.transport_clean()) {
+            aq_finish("COMPLETE");
             return;
         }
     }
@@ -1114,11 +1157,14 @@ static const char *aq_prepare_capture(unsigned rate, unsigned duration_ms, unsig
 }
 
 static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
-                            unsigned timer_slot, unsigned timer_ms, bool hybrid, bool stream)
+                            unsigned timer_slot, unsigned timer_ms, bool hybrid, bool stream, bool aligned)
 {
     if (aq.active) return "AQ_START_STATE";
     if (aq.stream && aq.stream_read != aq.status.count) return "AQ_STREAM_UNDRAINED";
     aq.stream = stream;
+    aq.aligned = aligned;
+    aq.aligned_anchors = aq.aligned_target = 0U;
+    aq.aligned_anchor_us = 0;
     aq.stream_read = aq.stream_peak = 0U;
     aq.hybrid_rate = aq.hybrid_next = 0U;
     aq.hybrid_pending = false;
@@ -1129,6 +1175,8 @@ static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planne
         else if (rate != 10U && rate != 50U && rate != 100U) error = "AQ_HYBRID_RATE";
         else if (duration_ms > (stream ? MOTOR_AQ_STREAM_MAX_MS : 2000U) || duration_ms % (1000U / rate))
             error = "AQ_HYBRID_DURATION";
+        else if (aligned && (!stream || duration_ms > MOTOR_AQ_STREAM_MAX_MS - 2000U/rate))
+            error = "AQ_ALIGN_DURATION";
         else if (planned_fps < 4U * rate) error = "AQ_CAPACITY";
         else if (stream && (timer_slot != 3U || timer_ms != 1000U/rate))
             error = "AQ_STREAM_TIMER";
@@ -1139,7 +1187,21 @@ static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planne
         if (error) { aq.status.reason = error; return error; }
     }
     aq.preparing = true;
-    const char *e = aq_prepare_capture(rate,duration_ms,planned_fps,timer_slot,timer_ms);
+    const char *e = NULL;
+    /* Re-read exact TPDO3 mapping before any timer mutation. No remapping. */
+    if (aligned) {
+        if (duration_ms < 2000U/rate) e = "AQ_DURATION";
+        if (!e && atomic_load(&stop_requested)) e = "AQ_STOP_REQUESTED";
+        if (!e) e = aq_timer_read(0x1a02U,0U,1U,AQ_CHECK_EQUAL,UINT8_MAX,2U,
+                                  "ALIGN_MAP_COUNT","AQ_ALIGN_MAPPING",NULL);
+        if (!e && atomic_load(&stop_requested)) e = "AQ_STOP_REQUESTED";
+        if (!e) e = aq_timer_read(0x1a02U,1U,4U,AQ_CHECK_EQUAL,UINT32_MAX,0x60640020U,
+                                  "ALIGN_MAP_POSITION","AQ_ALIGN_MAPPING",NULL);
+        if (!e && atomic_load(&stop_requested)) e = "AQ_STOP_REQUESTED";
+        if (!e) e = aq_timer_read(0x1a02U,2U,4U,AQ_CHECK_EQUAL,UINT32_MAX,0x606c0020U,
+                                  "ALIGN_MAP_VELOCITY","AQ_ALIGN_MAPPING",NULL);
+    }
+    if (!e) e = aq_prepare_capture(rate,duration_ms,planned_fps,timer_slot,timer_ms);
     aq.preparing = false;
     if (e) {
         aq.status.reason = e;
@@ -1148,6 +1210,11 @@ static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planne
     aq.status.started_us = now();
     aq.status.reason = "CAPTURING";
     aq.deadline = aq.status.started_us + 1000LL * duration_ms;
+    if (aligned) {
+        aq.aligned_target = duration_ms * rate / 1000U;
+        /* Bound startup and the final group by two additional periods; wire cap unchanged. */
+        aq.deadline += 2000000LL / rate;
+    }
     aq.hybrid_rate = hybrid ? rate : 0U;
     aq.stream_lease = aq.status.started_us + 1000000LL;
     aq.active = true;
@@ -1157,19 +1224,25 @@ static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planne
 const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
                                    unsigned timer_slot, unsigned timer_ms)
 {
-    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,false,false);
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,false,false,false);
 }
 
 const char *motor_service_aq_start_hybrid(unsigned rate, unsigned duration_ms, unsigned planned_fps,
                                          unsigned timer_slot, unsigned timer_ms)
 {
-    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true,false);
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true,false,false);
 }
 
 const char *motor_service_aq_start_stream(unsigned rate, unsigned duration_ms, unsigned planned_fps,
                                          unsigned timer_slot, unsigned timer_ms)
 {
-    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true,true);
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true,true,false);
+}
+
+const char *motor_service_aq_start_aligned(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                          unsigned timer_slot, unsigned timer_ms)
+{
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true,true,true);
 }
 
 bool motor_service_aq_stream_keepalive(void)
