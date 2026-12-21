@@ -221,3 +221,108 @@ independent verification. Do not use candidate engineering units for
 parameter estimation until verified. This implementation is stationary and
 finite-window only; dynamic acquisition and multiple simultaneous motors
 remain separate future work.
+
+## Phase 6 — finite continuous stationary hybrid streaming
+
+Phase 5 bench baseline (J5 node 5, commit `96748ac`):
+
+| Rate | Window | Complete slots | Max reception skew | New ACK events |
+|---:|---:|---:|---:|---:|
+| 10 Hz | 2000 ms | 20/20 | 66816 us | 0 |
+| 50 Hz | 200 ms | 10/10 | 18278 us | 1 |
+| 50 Hz | 400 ms | 20/20 | 17926 us | 0 |
+| 100 Hz | 200 ms | 20/20 | 9376 us | 6 |
+| 100 Hz | 200 ms | 20/20 | 8432 us | 0 |
+
+All five required signals and timer restoration were verified for these
+short-window runs. ACK counts are changes between diagnostic snapshots, not
+per-frame attribution. These are not motion or long-duration qualification.
+
+### Design and constraints
+
+- Opt in with `--capture --hybrid --stream --torque-inhibited`. Existing
+  discovery, short-window capture, GUI and motion commands retain their
+  behavior. No new motion authorization or watchdog configuration writes.
+- One isolated drive; explicit `--test-timer 3 PERIOD_MS` matching 10, 50 or
+  100 Hz. Phase 5 guarded disable and timer verification/restoration still
+  apply. Position and velocity must be in the verified TPDO3 mapping.
+- Duration 2 sampling periods to 60,000 ms, integral periods only.
+  The existing 256-frame array becomes a ring. The service never overwrites
+  unread frames, never retries uncertain SDOs, and stops if full. Host
+  keepalive every 250 ms; MCU lease expires in 1 s if the host stalls.
+  A pending SDO at termination can prevent verified timer restoration, in
+  which case the existing fault lock applies. Do not bypass it.
+- One UART batch after CAN servicing, only with capacity and no command
+  waiting. The queue reserves two full ordinary replies. No baud change,
+  new blocking write path or change to the CAN backend.
+- Device sends all retained raw frames. Firmware timestamp is the backend
+  receive observation, not an internal sensor timestamp. Stream records do
+  not align signals or imply physical unit calibration.
+- Frames are journaled during capture to `stream_frames.jsonl` (flush every
+  250 ms when data arrives; not power-loss durable). Final CSV/JSON exports
+  use existing analysis. `stream_diagnostics.csv` contains host-timed
+  periodic cached CAN counters and MCU ring high-water observations. CLI
+  reports frame counts once per second. GUI integration is a later phase.
+  Host RAM is bounded by the 60-second/60,000-frame limits.
+- CRC, token, contiguous counter, DLC, padding and timestamp validation
+  reject corrupted/foreign/missing batches. No fabricated samples or
+  automatic retry. On host error the journal is retained; until terminal
+  status is read, timer restoration is unknown. `hybrid_complete_data`
+  requires terminal COMPLETE, verified restoration, all slots and all
+  frames. Retain partial evidence if interrupted.
+
+### Wire protocol (Tiva Studio v3)
+
+Probe `AQ_STREAM_INFO,id` before the guarded disable. Start
+`AQ_STREAM,id,rate,duration_ms,planned_rx_fps,1,3,period_ms` returns
+`STUDIO,3,id,AQ_STREAM_READY,started_us`. The start request ID binds packets.
+Unsolicited `AQB,<base64>` lines carry little-endian u32 token, u32 first
+frame sequence, 1..7 records, then CRC32/ISO-HDLC over preceding binary
+bytes. Each 14-byte record is relative u32 us offset, u16 standard CAN
+identifier OR (DLC << 11), and eight payload bytes padded with zero.
+Seven frames occupy 154 wire bytes including CRLF. Whole batches while
+active, final partial batch after stop. No additional hardware clocks.
+
+`AQ_STREAM_PING,id,token` renews the lease and returns
+`AQ_STREAM_STATE,active,enqueued,captured,peak_ring_frames,ack,tec,rec,tx_ok,fault,rx_overrun`.
+The counters are cached backend snapshots. Poll until inactive,
+enqueued=captured and the host has received every frame. Then use existing
+AQ_STATUS (total frames, not ring occupancy), AQ_DIAG, AQ_PREP and AQ_CLOSE.
+AQ_FRAME remains for short-window mode only.
+
+Budget: at J5's 100 Hz TPDO3 and 10 Hz TPDO1, three SDO replies per sample
+give nominal 410 RX frames/s plus heartbeat; plan 420 RX frames/s including
+margin. With seven-frame batches the model is 60 x 154 + 320 = 9560 bytes/s
+(83.0% of 115200 baud 8N1). Plan cap 440 RX frames/s and 90% wire estimate.
+Event-driven zero-timer PDOs are not rate-bounded by this estimate. Any
+unexpected traffic can terminate the capture; actual UART performance
+must be measured. The existing short-window conservative FPS model is
+unchanged. CAN TX requests are included in the planned bus estimate.
+
+### Bench qualification — after local builds and regression tests
+
+Use the same isolated J5 fixture, independent physical torque inhibition
+throughout, GUI closed. Flash only the Studio image after backup and verify.
+Do not start motion; no physical safety guarantee is made by the CLI flag.
+Start at 10 Hz for 2 seconds, 50 Hz for 2 seconds, then 100 Hz for 2 seconds.
+Only if all pass, progress to 10 and 60 seconds at 100 Hz. Example from Studio:
+
+```powershell
+uv run python -m robot_studio.acquisition --port COM4 --node 5 --output aq-j5-stream-10hz-2s-v1 --capture --hybrid --stream --torque-inhibited --prepare-disable --rate 10 --duration-ms 2000 --test-timer 3 100
+```
+
+Use a fresh output directory each run. Verify `terminal_reason=COMPLETE`,
+`stream_integrity_verified=true`, `hybrid_complete_data=true`,
+`transport_missing_expected_frames=0`, no MCU drops, low ring high-water
+and verified timer restoration. Inspect ACK and TEC changes and all signal
+timestamps; no pass claim for missing diagnostics. The drive may enter a
+watchdog state during longer trials; this implementation does not change
+or feed its configured consumer watchdog. If heartbeat state changes,
+transport locks, stop or restoration fails, preserve the result and
+investigate under physical inhibition. Do not reset or automatically retry.
+
+Offline validation: three simulated 60-second streams (10/50/100 Hz),
+ring wrap including 32-bit timestamp crossing, saturation, lease expiry,
+clean stop, pending stop and transport failure; cross-language wire vector,
+CRC/sequence rejection and mock CLI journaling. These do not establish
+on-target UART timing, long-run stability, calibration or motion safety.

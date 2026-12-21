@@ -135,6 +135,19 @@ const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned
  * Uses the existing RX buffer, guards and deadline-confirmed CAN owner. */
 const char *motor_service_aq_start_hybrid(unsigned rate, unsigned duration_ms, unsigned planned_fps,
                                          unsigned timer_slot, unsigned timer_ms);
+/* Finite stationary streaming, same CAN owner and storage. Count is total
+ * captured; read cursor advances only after a complete UART enqueue. */
+#define MOTOR_AQ_STREAM_MAX_MS 60000U
+#define MOTOR_AQ_STREAM_MAX_FPS 440U
+#define MOTOR_AQ_STREAM_MAX_FRAMES 60000U
+#define MOTOR_AQ_STREAM_BATCH 7U
+const char *motor_service_aq_start_stream(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                         unsigned timer_slot, unsigned timer_ms);
+bool motor_service_aq_stream_keepalive(void);
+unsigned motor_service_aq_stream_cursor(void);
+unsigned motor_service_aq_stream_peak(void);
+unsigned motor_service_aq_stream_peek(MotorAqFrame *out, unsigned limit);
+bool motor_service_aq_stream_consume(unsigned count);
 bool motor_service_aq_active(void);
 MotorAqStatus motor_service_aq_status(void);
 bool motor_service_aq_frame(unsigned seq, int64_t *timestamp_us, CanFrame *frame);

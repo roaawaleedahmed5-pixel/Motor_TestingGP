@@ -13,6 +13,7 @@ void tiva_uart_putc(char c);
 /* Cooperative UART TX: enqueue a whole CRLF-terminated line or reject it. */
 bool tiva_uart_tx_enqueue_line(const char *line);
 bool tiva_uart_tx_enqueue_optional(const char *line);
+bool tiva_uart_tx_stream_ready(void);
 void tiva_uart_tx_poll(void);
 MotorServicePlatform tiva_platform_init(void);
 

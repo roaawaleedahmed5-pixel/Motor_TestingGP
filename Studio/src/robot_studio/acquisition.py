@@ -2,6 +2,10 @@
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
+import struct
+import zlib
 from collections import Counter, defaultdict
 import csv
 from dataclasses import dataclass
@@ -19,6 +23,11 @@ HYBRID_RATES = (10, 50, 100)
 HYBRID_OBJECTS = (0x6078, 0x6079, 0x2613)
 HYBRID_NAMES = ("position", "velocity", "current", "voltage", "pwm")
 CAPACITY = 256
+STREAM_MAX_MS = 60_000
+STREAM_MAX_FPS = 440
+STREAM_BATCH = 7
+STREAM_MAX_WIRE_BYTES = 154
+STREAM_MAX_FRAMES = 60_000
 UART_BAUD = 115200
 PULL_BYTES = 160  # conservative request/reply allowance, including delimiters
 PULL_INTERVAL = PULL_BYTES * 10 / (UART_BAUD * 0.5)
@@ -80,6 +89,37 @@ class Frame:
     def record(self):
         return {"sequence": self.sequence, "timestamp_us": self.timestamp_us,
                 "can_id": self.can_id, "dlc": len(self.data), "data_hex": self.data.hex()}
+
+
+def decode_stream_batch(line, token, first, origin, duration_ms, previous_us=None):
+    """Decode exactly one bounded frame batch. Never accept stale or gapped data."""
+    if not line.startswith("AQB,") or not 4 < len(line) <= STREAM_MAX_WIRE_BYTES - 2:
+        raise ProtocolError("Invalid stream line")
+    try:
+        packet = base64.b64decode(line[4:], validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ProtocolError("Invalid stream encoding") from exc
+    if len(packet) < 26 or (len(packet) - 12) % 14 or len(packet) > 12 + 14 * STREAM_BATCH:
+        raise ProtocolError("Invalid stream batch size")
+    identity, sequence = struct.unpack_from("<II", packet)
+    if identity != token or sequence != first:
+        raise ProtocolError("Stream token or sequence mismatch")
+    if zlib.crc32(packet[:-4]) != struct.unpack_from("<I", packet, len(packet)-4)[0]:
+        raise ProtocolError("Stream CRC mismatch")
+    count = (len(packet)-12)//14
+    if first + count > STREAM_MAX_FRAMES:
+        raise ProtocolError("Stream frame limit exceeded")
+    result = []
+    for i in range(count):
+        offset, tag, data = struct.unpack_from("<IH8s", packet, 8+14*i)
+        dlc, can_id = tag >> 11, tag & 0x7ff
+        timestamp = origin + offset
+        if (dlc > 8 or any(data[dlc:]) or offset >= duration_ms * 1000
+                or (previous_us is not None and timestamp < previous_us)):
+            raise ProtocolError("Invalid stream timestamp or frame")
+        result.append(Frame(first+i, timestamp, can_id, data[:dlc]))
+        previous_us = timestamp
+    return result
 
 
 def parse_frame(parts, expected_kind, sequence=None):
@@ -239,11 +279,13 @@ def pdo_maps(records):
     return {can_id: entries for can_id, entries in result.items() if candidates[can_id] == 1}
 
 
-def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False):
+def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False, stream=False):
     # Keep two nominal slots and fit all anticipated frames plus margin in MCU RAM.
     # Unknown active timers are assessed conservatively at the requested rate.
-    if rate not in RATES or not 2000 // rate <= duration_ms <= 2000:
-        raise ValueError("Capture duration must cover two nominal slots and be at most 2000 ms")
+    if stream and (not hybrid or rate not in HYBRID_RATES or tuple(timer or ()) != (3, 1000 // rate)):
+        raise ValueError("Streaming requires hybrid and explicit TPDO3 period matching the rate")
+    if rate not in RATES or not 2000 // rate <= duration_ms <= (STREAM_MAX_MS if stream else 2000):
+        raise ValueError("Capture duration must cover two slots and stay within the selected mode limit")
     if hybrid and (rate not in HYBRID_RATES or duration_ms % (1000 // rate)):
         raise ValueError("Hybrid requires 10, 50 or 100 Hz and whole sampling periods")
     if hybrid:
@@ -252,6 +294,13 @@ def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False):
                        for target in (0x6064, 0x606C))
                    for entries in pdo_maps(records).values()):
             raise ValueError("Hybrid requires a verified PDO mapping for position and velocity")
+        if stream:
+            cob = read_value(records, 0x1802, 1, 4)
+            entries = pdo_maps(records).get((cob or 0) & 0x7ff, ())
+            if not all(any(i == target and sub == 0 and width in SIGNALS[target][2]
+                           for i, sub, width in entries)
+                       for target in (0x6064, 0x606C)):
+                raise ValueError("Streaming requires position and velocity in TPDO3")
         if any(read_value(records, index, 0, 2) is None for index in HYBRID_OBJECTS):
             raise ValueError("Hybrid requires verified two-byte current, voltage and PWM reads")
     planned_fps = 10  # margin for heartbeat and other traffic
@@ -261,17 +310,35 @@ def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False):
             continue
         interval_ms = (timer[1] if timer and slot == timer[0] - 1
                        else read_value(records, 0x1800 + slot, 5, 2))
-        planned_fps += max(rate, (1000 + interval_ms - 1) // interval_ms) if interval_ms else rate
+        if stream:
+            # Strict reported periodic profile; zero timers are event-driven
+            # and can produce unexpected traffic. Runtime overflow is fail-closed.
+            if (cob is None or read_value(records, 0x1800 + slot, 2, 1) != 255
+                    or interval_ms is None):
+                raise ValueError("Streaming requires known asynchronous PDO timers")
+            if interval_ms:
+                planned_fps += (1000 + interval_ms - 1) // interval_ms
+        else:
+            planned_fps += max(rate, (1000 + interval_ms - 1) // interval_ms) if interval_ms else rate
     # Only RX occupies acquisition RAM. Bus accounting includes all SDO requests.
     sdo_fps = len(HYBRID_OBJECTS) * rate if hybrid else 0
     planned_fps += sdo_fps
-    if planned_fps > 2200 or (planned_fps * duration_ms + 999) // 1000 + 8 > CAPACITY:
+    if (planned_fps > STREAM_MAX_FPS if stream else
+            planned_fps > 2200 or (planned_fps * duration_ms + 999) // 1000 + 8 > CAPACITY):
         raise ValueError("Requested window exceeds the bounded CAN capture budget")
+    stream_wire_bytes = ((planned_fps + STREAM_BATCH - 1) // STREAM_BATCH * STREAM_MAX_WIRE_BYTES + 320)
+    if stream and stream_wire_bytes * 10 > 0.9 * UART_BAUD:
+        raise ValueError("Streaming exceeds the UART wire budget")
     return {
         "rate_hz": rate, "duration_ms": duration_ms, "planned_can_frames_per_second": planned_fps,
         "planned_can_bit_fraction_upper": (planned_fps + sdo_fps) * 135 / 1_000_000,
         **({"hybrid": True, "planned_sdo_requests_per_second": sdo_fps,
             "planned_total_can_frames_per_second": planned_fps + sdo_fps} if hybrid else {}),
+        **({"stream": True, "stream_batch_frames": STREAM_BATCH,
+            "stream_planned_wire_bytes_per_second": stream_wire_bytes,
+            "stream_uart_wire_fraction_estimate": stream_wire_bytes * 10 / UART_BAUD,
+            "stream_event_traffic_not_in_periodic_budget": True,
+            "stream_ring_capacity": CAPACITY} if stream else {}),
         "uart_baud": UART_BAUD, "uart_bytes_per_pull_budget": PULL_BYTES,
         "uart_max_pull_hz": 1 / PULL_INTERVAL,
         "uart_wire_fraction_budget": 0.5,
@@ -392,11 +459,11 @@ def quality_for(rows, start_us, end_us, rate):
             "max_last_arrival_skew_per_slot_us": max(skews, default=None)}
 
 
-def decode_status(parts):
+def decode_status(parts, *, stream=False):
     if len(parts) != 11 or parts[0] != "AQ_STATUS":
         raise ProtocolError("Invalid capture status")
     started, ended, count, dropped = map(int, parts[1:5])
-    if not (0 <= started <= ended < 2**63 and 0 <= count <= CAPACITY and 0 <= dropped <= 1):
+    if not (0 <= started <= ended < 2**63 and 0 <= count <= (STREAM_MAX_FRAMES if stream else CAPACITY) and 0 <= dropped <= 1):
         raise ProtocolError("Invalid capture bounds")
     index, before, requested, readback = map(int, parts[6:10])
     if index not in (0, 0x1800, 0x1802) or not 0 <= readback <= 65535:
@@ -497,11 +564,11 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
     start_us, end_us = quality.get("started_us"), quality.get("ended_us")
     rows = []
     discovery_responses = [record for record in objects.values() if "data_hex" in record]
-    if start_us is not None and end_us is not None:
+    if start_us is not None:
         maps = pdo_maps(objects)
         rows = [frame_row(frame, node, start_us, maps.get(frame.can_id),
                           hybrid=quality.get("hybrid", False)) for frame in frames]
-        duration = end_us - start_us
+        duration = end_us - start_us if end_us is not None else 0
         if duration > 0:
             quality.update(quality_for(rows, start_us, end_us, quality["rate_hz"]))
             shapes = Counter((frame.can_id, len(frame.data)) for frame in frames)
@@ -568,7 +635,10 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
         quality["hybrid_complete_slots"] = sum(row["all_signals_valid"] for row in slots)
         quality["hybrid_complete_data"] = bool(slots and all(row["all_signals_valid"] for row in slots)
                                                 and quality.get("terminal_reason") == "COMPLETE"
-                                                and gap == 0 and quality.get("mcu_capture_dropped_minimum") == 0)
+                                                and gap == 0 and quality.get("mcu_capture_dropped_minimum") == 0
+                                                and (not quality.get("stream") or
+                                                     (quality.get("stream_integrity_verified") is True and
+                                                      (quality.get("timer_test") or {}).get("restoration") == "VERIFIED")))
         quality["hybrid_signal_quality"] = quality_for(
             [{**row, "mcu_timestamp_us": row["nominal_time_us"]} for row in slots],
             start_us, start_us + quality["duration_ms"] * 1000, quality["rate_hz"]
@@ -608,7 +678,9 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
 
 
 def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=None,
-        prepare_disable=False, torque_inhibited=False, hybrid=False):
+        prepare_disable=False, torque_inhibited=False, hybrid=False, stream=False):
+    if stream and not hybrid:
+        raise ValueError("Streaming requires hybrid mode")
     if hybrid and (not capture or not torque_inhibited):
         raise ValueError("Hybrid requires capture and independent torque inhibition")
     if prepare_disable and (not capture or not torque_inhibited):
@@ -624,11 +696,31 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
     status_request_id = None
     preparation_offer = None
     capture_started = False
+    stream_token = None
+    stream_origin = None
+    stream_journal = None
+    stream_flush = 0.0
+    stream_diagnostics = []
 
     def log(line):
         nonlocal status_request_id, preparation_offer, disable_request_id, pending_disable_step
+        nonlocal stream_token, stream_flush
+        if stream and line.startswith("AQB,"):
+            if stream_origin is None or stream_journal is None:
+                raise ProtocolError("Unexpected stream data before start")
+            batch = decode_stream_batch(line, stream_token, len(frames), stream_origin,
+                                        duration_ms, frames[-1].timestamp_us if frames else None)
+            for frame in batch:
+                stream_journal.write(json.dumps(frame.record())+"\n")
+            frames.extend(batch)
+            if time.monotonic() >= stream_flush:
+                stream_journal.flush()
+                stream_flush = time.monotonic()+0.25
+            return
         if line.startswith("> "):
             sent = time.monotonic()
+            if line.startswith("> AQ_STREAM,"):
+                stream_token = int(line.split(",")[1])
             commands.append(dict(host_monotonic_s=sent, command=line[2:]))
             if active_sdo is not None and line.startswith("> AQ_READ,"):
                 active_sdo.update(request_id=line.split(",")[1], host_request_monotonic_s=sent)
@@ -713,6 +805,35 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         if request(verb, *args, timeout=timeout) != ["AQ_OK"]:
             raise ProtocolError("Unexpected qualification response")
 
+    def drain_stream(timeout):
+        deadline = time.monotonic()+timeout
+        next_ping = 0.0
+        next_report = time.monotonic()+1
+        while time.monotonic() < deadline:
+            connection.poll()
+            tick = time.monotonic()
+            if tick >= next_ping:
+                parts = request("AQ_STREAM_PING", stream_token, timeout=2)
+                if len(parts) != 11 or parts[0] != "AQ_STREAM_STATE":
+                    raise ProtocolError("Invalid stream state")
+                running, sent, count, peak, ack, tec, rec, tx_ok, fault, overrun = map(int, parts[1:])
+                if (running not in (0,1) or not 0 <= len(frames) <= sent <= count <= STREAM_MAX_FRAMES
+                        or not count-sent <= peak <= CAPACITY or min(ack, tx_ok) < 0
+                        or not 0 <= tec <= 255 or not 0 <= rec <= 127
+                        or fault not in (0,1) or overrun not in (0,1)):
+                    raise ProtocolError("Invalid stream counters")
+                stream_diagnostics.append(dict(host_monotonic_s=tick, active=running, enqueued=sent,
+                    captured=count, peak_ring_frames=peak, ack=ack, tec=tec, rec=rec,
+                    tx_ok=tx_ok, fault=fault, rx_overrun=overrun))
+                if not running and sent == count and len(frames) == count:
+                    return
+                next_ping = tick+0.25
+            if tick >= next_report:
+                print(f"Streaming: {len(frames)} CAN frames received", flush=True)
+                next_report = tick+1
+            time.sleep(0.001)
+        raise ProtocolError("Stream did not drain before deadline")
+
     try:
         connection.connect(port)
         wait_response()
@@ -721,10 +842,12 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         if hybrid:
             # Fail before any guarded disable or timer writes on old firmware.
             expect_ok("AQ_HYBRID_INFO")
+        if stream:
+            expect_ok("AQ_STREAM_INFO")
         expect_ok("AQ_OPEN", node)
         survey(read_request, node, objects)
         if capture:
-            quality.update(plan_capture(rate, duration_ms, objects, timer, hybrid=hybrid))
+            quality.update(plan_capture(rate, duration_ms, objects, timer, hybrid=hybrid, stream=stream))
             quality["requested_timer_test"] = list(timer) if timer else None
             if prepare_disable:
                 disable_trace = {"transactions": []}
@@ -744,13 +867,25 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             active_diagnostic = "before"
             expect_ok("AQ_DIAG")
             try:
-                expect_ok("AQ_HYBRID" if hybrid else "AQ_START", rate, duration_ms, quality["planned_can_frames_per_second"],
-                          1, *(timer or ()))
+                if stream:
+                    stream_journal = (output / "stream_frames.jsonl").open("x", encoding="utf-8", newline="\n")
+                    parts = request("AQ_STREAM", rate, duration_ms, quality["planned_can_frames_per_second"],
+                                    1, *timer)
+                    if len(parts) != 2 or parts[0] != "AQ_STREAM_READY":
+                        raise ProtocolError("Invalid stream start")
+                    stream_origin = int(parts[1])
+                    if not 0 < stream_origin < 2**63 - STREAM_MAX_MS*1000:
+                        raise ProtocolError("Invalid stream origin")
+                    quality["started_us"] = stream_origin
+                    quality["terminal_reason"] = "STREAM_TERMINAL_UNVERIFIED"
+                else:
+                    expect_ok("AQ_HYBRID" if hybrid else "AQ_START", rate, duration_ms, quality["planned_can_frames_per_second"],
+                              1, *(timer or ()))
             except DeviceError as exc:
                 reason = str(exc)
                 quality["terminal_reason"] = reason
                 try:
-                    status = decode_status(request("AQ_STATUS"))
+                    status = decode_status(request("AQ_STATUS"), stream=stream)
                     quality.update(status)
                     if status["terminal_reason"] != reason:
                         quality["reported_status_reason"] = status["terminal_reason"]
@@ -760,12 +895,15 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
                     events.append(("preparation_diagnostics_partial", str(diagnostic_error)))
                 raise
             capture_started = True
-            time.sleep(duration_ms / 1000 + 0.02)
+            if stream:
+                drain_stream(duration_ms/1000+5)
+            else:
+                time.sleep(duration_ms / 1000 + 0.02)
             deadline = time.monotonic() + 2
             while True:
                 parts = request("AQ_STATUS")
                 if len(parts) != 11 or parts[0] != "AQ_STATUS" or parts[5] != "CAPTURING":
-                    quality.update(decode_status(parts))
+                    quality.update(decode_status(parts, stream=stream))
                     break
                 if time.monotonic() > deadline:
                     raise ProtocolError("Capture did not reach a terminal state")
@@ -773,7 +911,17 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             events.append(("capture_terminal", quality["terminal_reason"]))
             active_diagnostic = "after"
             expect_ok("AQ_DIAG")
-            pull_frames(request, quality, frames, events)
+            if stream:
+                if quality["started_us"] != stream_origin or any(
+                        not stream_origin <= f.timestamp_us < quality["ended_us"] for f in frames):
+                    raise ProtocolError("Stream timestamps do not match terminal status")
+                if quality["timer_test"] is None or quality["timer_test"]["restoration"] != "VERIFIED":
+                    raise ProtocolError("Stream timer restoration unverified")
+                quality["stream_integrity_verified"] = (
+                    quality["mcu_frame_count"] == len(frames) and
+                    quality["mcu_capture_dropped_minimum"] == 0)
+            else:
+                pull_frames(request, quality, frames, events)
             retrieve_preparation()
             if quality["terminal_reason"] != "COMPLETE":
                 raise ProtocolError(quality["terminal_reason"])
@@ -793,10 +941,12 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         if capture_started and connection.connected and not connection.pending:
             try:
                 expect_ok("AQ_CLOSE")
-                quality.update(decode_status(request("AQ_STATUS")))
+                if stream:
+                    drain_stream(5)
+                quality.update(decode_status(request("AQ_STATUS"), stream=stream))
                 if "preparation" not in quality:
                     retrieve_preparation()
-                if quality["started_us"] is not None and not frames:
+                if not stream and quality["started_us"] is not None and not frames:
                     active_diagnostic = "after"
                     expect_ok("AQ_DIAG")
                     pull_frames(request, quality, frames, events)
@@ -811,6 +961,15 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         try:
             connection.close()
         finally:
+            if stream_journal is not None:
+                stream_journal.close()
+            if stream:
+                write_csv(output / "stream_diagnostics.csv", [
+                    "host_monotonic_s", "active", "enqueued", "captured", "peak_ring_frames",
+                    "ack", "tec", "rec", "tx_ok", "fault", "rx_overrun"], stream_diagnostics)
+                quality["stream_peak_ring_frames"] = max(
+                    (r["peak_ring_frames"] for r in stream_diagnostics), default=None)
+                quality.setdefault("stream_integrity_verified", False)
             export(output, node, objects, frames, commands, events, diagnostics, quality)
 
 
@@ -822,6 +981,7 @@ def main(argv=None):
     parser.add_argument("--capture", action="store_true", help="Record a stationary PDO window")
     parser.add_argument("--hybrid", action="store_true",
                         help="Add MCU-paced current, voltage and PWM reads to stationary PDO capture")
+    parser.add_argument("--stream", action="store_true", help="Finite stationary hybrid streaming (up to 60 s)")
     parser.add_argument("--torque-inhibited", action="store_true",
                         help="Confirm independent physical torque inhibition")
     parser.add_argument("--prepare-disable", action="store_true",
@@ -831,6 +991,8 @@ def main(argv=None):
     parser.add_argument("--test-timer", nargs=2, type=int, metavar=("TPDO", "MS"),
                         help="Explicitly authorize one temporary timer change on TPDO 1 or 3")
     args = parser.parse_args(argv)
+    if args.stream and (not args.hybrid or tuple(args.test_timer or ()) != (3, 1000 // args.rate)):
+        parser.error("--stream requires --hybrid and --test-timer 3 with matching period")
     if args.hybrid and (not args.capture or args.rate not in HYBRID_RATES):
         parser.error("--hybrid requires --capture and rate 10, 50 or 100")
     if args.capture and not args.torque_inhibited:
@@ -844,7 +1006,7 @@ def main(argv=None):
         return run(args.port, args.node, args.output, capture=args.capture,
                    rate=args.rate, duration_ms=args.duration_ms, timer=args.test_timer,
                    prepare_disable=args.prepare_disable, torque_inhibited=args.torque_inhibited,
-                   hybrid=args.hybrid)
+                   hybrid=args.hybrid, stream=args.stream)
     except OSError as exc:
         parser.exit(1, f"{exc}\n")
 

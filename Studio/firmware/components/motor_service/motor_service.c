@@ -150,7 +150,9 @@ static struct {
     /* Stationary hybrid acquisition: one outstanding read, fixed phase per
      * signal, no extra storage and no retries after an uncertain exchange. */
     unsigned hybrid_rate, hybrid_next;
-    bool hybrid_pending;
+    bool hybrid_pending, stream;
+    unsigned stream_read, stream_peak;
+    int64_t stream_lease;
     int64_t hybrid_sent_us, hybrid_reply_deadline;
 } aq;
 static const uint16_t hybrid_objects[] = {0x6078U, 0x6079U, 0x2613U};
@@ -654,8 +656,8 @@ static void aq_finish(const char *reason)
     /* Half-open capture window: retain the last fault-triggering frame even
      * when a clock read has the same microsecond timestamp. */
     if (aq.hybrid_rate && aq.status.count &&
-        aq.status.ended_us <= aq.frames[aq.status.count-1U].timestamp_us)
-        aq.status.ended_us = aq.frames[aq.status.count-1U].timestamp_us + 1;
+        aq.status.ended_us <= aq.frames[(aq.status.count-1U)%MOTOR_AQ_CAPACITY].timestamp_us)
+        aq.status.ended_us = aq.frames[(aq.status.count-1U)%MOTOR_AQ_CAPACITY].timestamp_us + 1;
     aq.status.reason = reason;
     if (aq.restore_pending && aq_restore_timer()) {
         /* Hybrid preserves the triggering error; timer_restore separately
@@ -749,9 +751,26 @@ static void aq_window_complete(void)
     }
 }
 
+static bool aq_store_frame(const CanFrame *f, int64_t timestamp)
+{
+    if (aq.status.count - aq.stream_read >= MOTOR_AQ_CAPACITY ||
+        (aq.stream && aq.status.count >= MOTOR_AQ_STREAM_MAX_FRAMES)) {
+        ++aq.status.dropped;
+        return false;
+    }
+    unsigned i = aq.status.count++ % MOTOR_AQ_CAPACITY;
+    if (aq.stream && aq.status.count-aq.stream_read > aq.stream_peak)
+        aq.stream_peak=aq.status.count-aq.stream_read;
+    aq.frames[i].timestamp_us = timestamp;
+    aq.frames[i].frame = *f;
+    return true;
+}
+
 static void aq_poll(void)
 {
     if (aq.active && atomic_load(&stop_requested)) aq_finish("STOPPED");
+    if (aq.active && aq.stream && now() >= aq.stream_lease)
+        aq_finish("AQ_STREAM_HOST_TIMEOUT");
     if (!aq.open) return;
     bool drained = false;
     for (unsigned i = 0; i < 16U; ++i) {
@@ -780,11 +799,9 @@ static void aq_poll(void)
         if (e) {
             if (aq.active && aq.hybrid_rate &&
                 (!strcmp(e,"AQ_HYBRID_SDO_ABORT") || !strcmp(e,"AQ_HYBRID_SDO_WIDTH")) &&
-                aq.status.count < MOTOR_AQ_CAPACITY) {
-                unsigned seq = aq.status.count++;
-                aq.frames[seq].timestamp_us = received_us;
-                aq.frames[seq].frame = f;
-            }
+                (aq.stream ? received_us >= aq.status.started_us && received_us < aq.deadline :
+                             aq.status.count < MOTOR_AQ_CAPACITY))
+                (void)aq_store_frame(&f,received_us);
             lock(e);
             if (aq.active) aq_finish(e);
             aq.open = false;
@@ -796,14 +813,10 @@ static void aq_poll(void)
         }
         if (!aq.active || received_us < aq.status.started_us ||
             received_us >= aq.deadline) continue;
-        if (aq.status.count == MOTOR_AQ_CAPACITY) {
-            ++aq.status.dropped;
+        if (!aq_store_frame(&f,received_us)) {
             aq_finish("BUFFER_FULL");
             return;
         }
-        unsigned seq = aq.status.count++;
-        aq.frames[seq].timestamp_us = received_us;
-        aq.frames[seq].frame = f;
         if (hybrid_pwm_nonzero) {
             lock("AQ_HYBRID_PWM_NONZERO");
             aq_finish("AQ_HYBRID_PWM_NONZERO");
@@ -837,6 +850,8 @@ const char *motor_service_aq_open(uint8_t node)
         return "AQ_IDLE_REQUIRED";
     aq.open = false;
     aq.obs = (Observation){0};
+    aq.stream = false;
+    aq.stream_read = aq.stream_peak = 0U;
     aq.status = (MotorAqStatus){.reason="IDLE"};
     const char *e = discover_route(&aq.obs, false);
     if (e) return e;
@@ -1038,9 +1053,10 @@ static const char *aq_prepare_capture(unsigned rate, unsigned duration_ms, unsig
     if (!aq.open || lock_reason) return "AQ_START_STATE";
     if (rate != 10U && rate != 50U && rate != 100U && rate != 200U && rate != 500U)
         return "AQ_RATE";
-    if (duration_ms < 2000U / rate || duration_ms > 2000U) return "AQ_DURATION";
+    if (duration_ms < 2000U / rate || duration_ms > (aq.stream ? MOTOR_AQ_STREAM_MAX_MS : 2000U)) return "AQ_DURATION";
     if (planned_fps < rate || planned_fps > 2200U ||
-        (planned_fps * duration_ms + 999U) / 1000U + 8U > MOTOR_AQ_CAPACITY)
+        (aq.stream ? planned_fps > MOTOR_AQ_STREAM_MAX_FPS :
+          (planned_fps * duration_ms + 999U) / 1000U + 8U > MOTOR_AQ_CAPACITY))
         return "AQ_CAPACITY";
     if (aq.obs.nmt != 5U) return "AQ_OPERATIONAL_REQUIRED";
     if ((timer_slot && timer_slot != 1U && timer_slot != 3U) ||
@@ -1098,9 +1114,12 @@ static const char *aq_prepare_capture(unsigned rate, unsigned duration_ms, unsig
 }
 
 static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
-                            unsigned timer_slot, unsigned timer_ms, bool hybrid)
+                            unsigned timer_slot, unsigned timer_ms, bool hybrid, bool stream)
 {
     if (aq.active) return "AQ_START_STATE";
+    if (aq.stream && aq.stream_read != aq.status.count) return "AQ_STREAM_UNDRAINED";
+    aq.stream = stream;
+    aq.stream_read = aq.stream_peak = 0U;
     aq.hybrid_rate = aq.hybrid_next = 0U;
     aq.hybrid_pending = false;
     aq.status = (MotorAqStatus){.reason="PREPARING",.timer_readback=UINT16_MAX};
@@ -1108,9 +1127,11 @@ static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planne
         const char *error = NULL;
         if (!platform.send_deadline) error = "AQ_HYBRID_UNSUPPORTED";
         else if (rate != 10U && rate != 50U && rate != 100U) error = "AQ_HYBRID_RATE";
-        else if (duration_ms > 2000U || duration_ms % (1000U / rate))
+        else if (duration_ms > (stream ? MOTOR_AQ_STREAM_MAX_MS : 2000U) || duration_ms % (1000U / rate))
             error = "AQ_HYBRID_DURATION";
         else if (planned_fps < 4U * rate) error = "AQ_CAPACITY";
+        else if (stream && (timer_slot != 3U || timer_ms != 1000U/rate))
+            error = "AQ_STREAM_TIMER";
         else if (sdo_uncertain || !aq.open || lock_reason) error = "AQ_START_STATE";
         for (unsigned i=0; !error && i<AQ_HYBRID_SIGNALS; ++i)
             if (aq_retired(aq.obs.response_node,hybrid_objects[i],0))
@@ -1128,6 +1149,7 @@ static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planne
     aq.status.reason = "CAPTURING";
     aq.deadline = aq.status.started_us + 1000LL * duration_ms;
     aq.hybrid_rate = hybrid ? rate : 0U;
+    aq.stream_lease = aq.status.started_us + 1000000LL;
     aq.active = true;
     return NULL;
 }
@@ -1135,13 +1157,48 @@ static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planne
 const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
                                    unsigned timer_slot, unsigned timer_ms)
 {
-    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,false);
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,false,false);
 }
 
 const char *motor_service_aq_start_hybrid(unsigned rate, unsigned duration_ms, unsigned planned_fps,
                                          unsigned timer_slot, unsigned timer_ms)
 {
-    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true);
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true,false);
+}
+
+const char *motor_service_aq_start_stream(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                         unsigned timer_slot, unsigned timer_ms)
+{
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true,true);
+}
+
+bool motor_service_aq_stream_keepalive(void)
+{
+    if (!aq.stream) return false;
+    if (aq.active && now() < aq.stream_lease) aq.stream_lease = now()+1000000LL;
+    return true;
+}
+
+unsigned motor_service_aq_stream_cursor(void) { return aq.stream_read; }
+unsigned motor_service_aq_stream_peak(void) { return aq.stream_peak; }
+
+unsigned motor_service_aq_stream_peek(MotorAqFrame *out, unsigned limit)
+{
+    if (!aq.stream || !out || limit > MOTOR_AQ_STREAM_BATCH) return 0U;
+    unsigned available = aq.status.count-aq.stream_read;
+    if (aq.active && available < limit) return 0U; /* full batches on wire */
+    if (available > limit) available = limit;
+    for (unsigned i=0; i<available; ++i)
+        out[i] = aq.frames[(aq.stream_read+i)%MOTOR_AQ_CAPACITY];
+    return available;
+}
+
+bool motor_service_aq_stream_consume(unsigned count)
+{
+    if (!aq.stream || !count || count > MOTOR_AQ_STREAM_BATCH ||
+        count > aq.status.count-aq.stream_read) return false;
+    aq.stream_read += count;
+    return true;
 }
 
 bool motor_service_aq_active(void)
@@ -1158,7 +1215,7 @@ MotorAqStatus motor_service_aq_status(void)
 
 bool motor_service_aq_frame(unsigned seq, int64_t *timestamp_us, CanFrame *frame)
 {
-    if (aq.active || seq >= aq.status.count || !timestamp_us || !frame) return false;
+    if (aq.stream || aq.active || seq >= aq.status.count || !timestamp_us || !frame) return false;
     *timestamp_us = aq.frames[seq].timestamp_us;
     *frame = aq.frames[seq].frame;
     return true;

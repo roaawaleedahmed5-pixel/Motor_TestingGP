@@ -115,6 +115,13 @@ bool tiva_uart_tx_enqueue_optional(const char *line)
     return tiva_uart_tx_enqueue_line(line);
 }
 
+/* Two complete command replies remain reserved. Check before encoding. */
+bool tiva_uart_tx_stream_ready(void)
+{
+    return uart_tx_count <= UART_TX_LINE_MAX+2U &&
+        3U*(UART_TX_LINE_MAX+2U) <= UART_TX_QUEUE_CAP-uart_tx_count;
+}
+
 void tiva_uart_tx_poll(void)
 {
     for (unsigned i = 0U; i < UART_TX_POLL_BUDGET && uart_tx_count; ++i) {

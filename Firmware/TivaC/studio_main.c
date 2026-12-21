@@ -6,6 +6,7 @@
 #include <string.h>
 #include "tiva_platform.h"
 #include "motor_service.h"
+#include "aq_stream_wire.h"
 #include "studio_protocol.h"
 
 #define COMMAND_QUEUE_DEPTH 4U
@@ -18,6 +19,7 @@ static StudioCommand cmd_queue[COMMAND_QUEUE_DEPTH];
 static unsigned cmd_head, cmd_tail, cmd_count;
 static bool queue_fault;
 static MotorAqFrame aq_frames[MOTOR_AQ_CAPACITY];
+static uint32_t aq_stream_token;
 
 static char rx_line[64];
 static unsigned rx_len;
@@ -216,6 +218,25 @@ static const char *aq_guarded_disable(uint32_t id, bool torque_inhibited, bool a
     return error;
 }
 
+/* At most one bounded batch per main-loop iteration, after CAN servicing.
+ * Cursor advances only after a complete line is accepted. */
+static void aq_stream_poll(void)
+{
+    if (!aq_stream_token || queue_fault || cmd_count || !tiva_uart_tx_stream_ready()) return;
+    MotorAqFrame batch[MOTOR_AQ_STREAM_BATCH];
+    unsigned n=motor_service_aq_stream_peek(batch,MOTOR_AQ_STREAM_BATCH);
+    if (!n) return;
+    char line[AQ_STREAM_LINE_CAP];
+    if (!aq_stream_wire_encode(line,aq_stream_token,motor_service_aq_stream_cursor(),
+                               motor_service_aq_status().started_us,batch,n)) {
+        queue_fault=true;
+        aq_stream_token=0;
+        return;
+    }
+    if (tiva_uart_tx_enqueue_line(line))
+        (void)motor_service_aq_stream_consume(n);
+}
+
 static bool acquisition_command(const char *verb, unsigned length, uint32_t id, const char *p)
 {
     if (length < 3 || memcmp(verb,"AQ_",3)) {
@@ -227,6 +248,20 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
 #define AQ_VERB(literal) (length == sizeof(literal)-1U && !memcmp(verb,literal,length))
     const char *error = "AQ_ARGUMENTS";
     unsigned a, b, c, d, slot = 0, timer = 0;
+    if (AQ_VERB("AQ_STREAM_PING") && aq_arg(&p,&a,UINT32_MAX) && !*p) {
+        if (!aq_stream_token || a!=aq_stream_token || !motor_service_aq_stream_keepalive()) {
+            aq_reply(id,"ERR","AQ_STREAM_TOKEN");
+        } else {
+            char payload[120];
+            TivaCanSnapshot snapshot=tiva_can_snapshot();
+            snprintf(payload,sizeof payload,"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                (unsigned)motor_service_aq_active(),motor_service_aq_stream_cursor(),motor_service_aq_status().count,
+                motor_service_aq_stream_peak(),snapshot.ack,snapshot.err&255U,
+                (snapshot.err>>8)&127U,snapshot.tx_ok,(unsigned)snapshot.fault,(unsigned)snapshot.rx_overrun);
+            aq_reply(id,"AQ_STREAM_STATE",payload);
+        }
+        return true;
+    }
     if (AQ_VERB("AQ_STATUS") && !*p) {
         MotorAqStatus status = motor_service_aq_status();
         if (!motor_service_aq_active())
@@ -250,10 +285,23 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
     else if (AQ_VERB("AQ_OPEN") && aq_arg(&p,&a,126) && !*p) {
         aq_preparation_count = aq_preparation_dropped = 0;
         error = motor_service_aq_open((uint8_t)a);
+        if (!error) aq_stream_token=0;
     } else if (AQ_VERB("AQ_DISABLE") && aq_arg(&p,&a,1) && aq_arg(&p,&b,1) && !*p) {
         error = aq_guarded_disable(id,a == 1U,b == 1U);
-    } else if (AQ_VERB("AQ_HYBRID_INFO") && !*p) {
+    } else if ((AQ_VERB("AQ_HYBRID_INFO") || AQ_VERB("AQ_STREAM_INFO")) && !*p) {
         error = NULL;
+    } else if (AQ_VERB("AQ_STREAM") && aq_arg(&p,&a,100) && aq_arg(&p,&b,MOTOR_AQ_STREAM_MAX_MS) &&
+             aq_arg(&p,&c,MOTOR_AQ_STREAM_MAX_FPS) && aq_arg(&p,&d,1) &&
+             aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000) && !*p) {
+        aq_preparation_count=aq_preparation_dropped=0;
+        error=d==1U ? motor_service_aq_start_stream(a,b,c,slot,timer) : "AQ_INHIBITION_REQUIRED";
+        if (!error) {
+            aq_stream_token=id;
+            char payload[32];
+            snprintf(payload,sizeof payload,"%lld",(long long)motor_service_aq_status().started_us);
+            aq_reply(id,"AQ_STREAM_READY",payload);
+            return true;
+        }
     } else if ((AQ_VERB("AQ_START") || AQ_VERB("AQ_HYBRID")) && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
              aq_arg(&p,&c,2200) && aq_arg(&p,&d,1) &&
              (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p) {
@@ -333,6 +381,7 @@ int main(void)
         }
         if (!cmd_count && !queue_fault) studio_observation_poll();
         motor_service_idle();
+        aq_stream_poll();
         if (!motor_service_realtime() && !motor_service_aq_active()) platform.wait();
     }
 }

@@ -1,4 +1,6 @@
 #include "motor_service.h"
+#include "aq_stream_wire.h"
+#include <stdio.h>
 #include <assert.h>
 #include <string.h>
 
@@ -466,6 +468,89 @@ static void test_hybrid(const char *scenario)
     assert(motor_service_aq_open(5)); /* fail closed: no new transaction */
 }
 
+static void test_stream(const char *scenario)
+{
+    unsigned rate=!strcmp(scenario,"stream_10")?10:!strcmp(scenario,"stream_50")?50:100;
+    velocity_width=2;
+    velocity_bits=0;
+    assert(!strcmp(motor_service_aq_start_stream(rate,60001,440,3,1000/rate),"AQ_HYBRID_DURATION"));
+    assert(!strcmp(motor_service_aq_start_stream(rate,60000,441,3,1000/rate),"AQ_CAPACITY"));
+    assert(!strcmp(motor_service_aq_start_stream(rate,60000,440,0,0),"AQ_STREAM_TIMER"));
+    assert(!motor_service_aq_start_stream(rate,60000,440,3,1000/rate));
+    int64_t start=now_us(), previous=start;
+    unsigned received=0, sdos=0, pdos=0;
+    bool overflow=!strcmp(scenario,"stream_overflow"), lease=!strcmp(scenario,"stream_lease");
+    bool stop=!strcmp(scenario,"stream_stop"), pending=!strcmp(scenario,"stream_pending");
+    bool transport=!strcmp(scenario,"stream_transport");
+    if (pending) {
+        motor_service_idle();
+        motor_service_signal_stop();
+    }
+    for (;clock_us<=start+60000000LL && motor_service_aq_active();clock_us+=100) {
+        if ((clock_us-start)%100000==0 && !lease) assert(motor_service_aq_stream_keepalive());
+        if ((clock_us-start)%(1000000/rate)==0) ++frames_pending;
+        if (stop && clock_us==start+200000) motor_service_signal_stop();
+        if (transport && clock_us==start+200000) drop_transport=true;
+        motor_service_idle();
+        MotorAqFrame batch[MOTOR_AQ_STREAM_BATCH];
+        unsigned n=overflow?0:motor_service_aq_stream_peek(batch,MOTOR_AQ_STREAM_BATCH);
+        if (n) {
+            assert(motor_service_aq_stream_cursor()==received);
+            assert(n<=MOTOR_AQ_STREAM_BATCH);
+            /* A rejected UART enqueue must not consume. */
+            MotorAqFrame again[MOTOR_AQ_STREAM_BATCH];
+            assert(motor_service_aq_stream_peek(again,MOTOR_AQ_STREAM_BATCH)==n);
+            for(unsigned j=0;j<n;++j) {
+                assert(again[j].timestamp_us==batch[j].timestamp_us && again[j].frame.id==batch[j].frame.id);
+                assert(batch[j].timestamp_us>=previous && batch[j].timestamp_us<start+60000000LL);
+                previous=batch[j].timestamp_us;
+                if(batch[j].frame.id==0x585) ++sdos;
+                if(batch[j].frame.id==0x385) ++pdos;
+            }
+            char line[AQ_STREAM_LINE_CAP];
+            assert(aq_stream_wire_encode(line,42,received,start,batch,n));
+            assert(strlen(line)<=152U);
+            assert(motor_service_aq_stream_consume(n));
+            received+=n;
+        }
+    }
+    assert(!motor_service_aq_active());
+    MotorAqStatus status=motor_service_aq_status();
+    if(overflow) {
+        assert(!strcmp(status.reason,"BUFFER_FULL") && status.dropped==1);
+        assert(status.count==MOTOR_AQ_CAPACITY && motor_service_aq_stream_peak()==MOTOR_AQ_CAPACITY);
+    } else if(lease) {
+        assert(!strcmp(status.reason,"AQ_STREAM_HOST_TIMEOUT"));
+        assert(status.ended_us<start+1100000);
+    } else if(pending) {
+        assert(!strcmp(status.reason,"AQ_HYBRID_STOP_PENDING"));
+        assert(strcmp(status.timer_restore,"VERIFIED"));
+    } else if(transport) {
+        assert(!strcmp(status.reason,"AQ_RX_BACKEND"));
+        assert(strcmp(status.timer_restore,"VERIFIED"));
+    } else if(stop) {
+        assert(!strcmp(status.reason,"STOPPED"));
+    } else {
+        assert(!strcmp(status.reason,"COMPLETE"));
+        assert(status.ended_us==start+60000000LL);
+        assert(sdos==180*rate && pdos==60*rate);
+        assert(received==status.count && received>MOTOR_AQ_CAPACITY);
+        assert(!status.dropped && timer_value==100 && !strcmp(status.timer_restore,"VERIFIED"));
+    }
+    assert(!motor_service_aq_stream_consume(MOTOR_AQ_STREAM_BATCH+1));
+}
+
+static void test_wire(void)
+{
+    MotorAqFrame batch[2]={
+        {.timestamp_us=4294967298LL,.frame={.id=0x385,.dlc=8,.data={1,2,3,4,5,6,7,8}}},
+        {.timestamp_us=4294967300LL,.frame={.id=0x705,.dlc=1,.data={5}}}
+    };
+    char line[AQ_STREAM_LINE_CAP];
+    assert(aq_stream_wire_encode(line,42,7,4294967290LL,batch,2));
+    puts(line);
+}
+
 int main(int argc, char **argv)
 {
     CanBackend can = {.send=send,.receive=receive};
@@ -479,7 +564,9 @@ int main(int argc, char **argv)
     assert(motor_service_aq_enable(capture_storage,MOTOR_AQ_CAPACITY));
     assert(!motor_service_aq_open(5));
     if (argc > 1 && strcmp(argv[1],"transport")) {
-        if (!strncmp(argv[1],"hybrid_",7)) test_hybrid(argv[1]);
+        if (!strcmp(argv[1],"wire")) test_wire();
+        else if (!strncmp(argv[1],"stream_",7)) test_stream(argv[1]);
+        else if (!strncmp(argv[1],"hybrid_",7)) test_hybrid(argv[1]);
         else if (!strncmp(argv[1],"cold_",5)) test_guarded_disable(argv[1]);
         else if (!strncmp(argv[1],"prep_",5)) test_preparation(argv[1]);
         else if (!strcmp(argv[1],"optional_config") || !strcmp(argv[1],"strict_timer"))
