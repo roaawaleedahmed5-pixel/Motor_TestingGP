@@ -388,7 +388,11 @@ def preparation_record(parts, sequence):
             # AVATAR M-series manual v1.6 p. 15. These are reported flags;
             # only the firmware's full-word comparison qualifies disable.
             record["statusword_state"] = {
-                "qualified_disabled_word": actual in comparison["values"],
+                "qualified_disabled_word": (
+                actual in comparison["values"]
+                if isinstance(comparison.get("values"), (list, tuple, set))
+                else None
+            ),
                 "ready_to_start": bool(actual & 0x01), "started": bool(actual & 0x02),
                 "operation_allowed": bool(actual & 0x04), "servo_alarm": bool(actual & 0x08),
                 "voltage_output": bool(actual & 0x10), "quick_stop_allowed": bool(actual & 0x20),
