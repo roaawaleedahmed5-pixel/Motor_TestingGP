@@ -16,6 +16,17 @@ bool tiva_uart_tx_enqueue_optional(const char *line);
 void tiva_uart_tx_poll(void);
 MotorServicePlatform tiva_platform_init(void);
 
+typedef struct {
+    const char *reason;
+    unsigned sts, err, peak_tec, peak_rec, tx_ok, tx_att, rx_hw;
+    unsigned ack, bit1, bit0, stuff, form, crc;
+    bool ready, fault, rx_overrun;
+} TivaCanSnapshot;
+
+/* Copy the controller's last observations without polling or CAN I/O. */
+TivaCanSnapshot tiva_can_snapshot(void);
+void tiva_print_can_fields(const TivaCanSnapshot *snapshot);
+
 /* Correlated snapshots for AQ discovery outside live motion. */
 void tiva_report_aq_sdo_can(uint32_t request_id, const char *phase);
 

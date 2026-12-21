@@ -91,6 +91,24 @@ typedef struct {
     bool aborted, size_known, segmented, timed_out, retired;
 } MotorAqRead;
 
+typedef enum {
+    AQ_CHECK_EQUAL, AQ_CHECK_DISABLED_STATUS, AQ_CHECK_IDLE_VELOCITY,
+    AQ_CHECK_MAXIMUM, AQ_CHECK_READ, AQ_CHECK_WRITE
+} MotorAqRule;
+
+typedef struct {
+    MotorAqRead response;
+    const char *check, *error;
+    uint32_t mask, expected, alternate, actual;
+    uint16_t index;
+    uint8_t sub, width;
+    MotorAqRule rule;
+    bool actual_valid;
+} MotorAqPreparation;
+
+/* Observers must only snapshot data on the CAN owner. No UART I/O here. */
+void motor_service_aq_set_preparation_observer(void (*observe)(const MotorAqPreparation *, bool after));
+
 typedef struct {
     int64_t started_us, ended_us;
     unsigned count, dropped;

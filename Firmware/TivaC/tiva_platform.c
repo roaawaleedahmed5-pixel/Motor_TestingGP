@@ -509,29 +509,40 @@ static bool tiva_transport_clean(void)
     return poll_status(NULL) && !rx_overrun;
 }
 
-static void print_transport_fields(void)
+TivaCanSnapshot tiva_can_snapshot(void)
+{
+    return (TivaCanSnapshot){
+        .reason=fault_reason,.sts=last_sts,.err=last_err,.peak_tec=peak_tec,.peak_rec=peak_rec,
+        .tx_ok=tx_successes,.tx_att=tx_attempts,.rx_hw=rx_high_water,.ack=lec_cnt[3],
+        .bit1=lec_cnt[4],.bit0=lec_cnt[5],.stuff=lec_cnt[1],.form=lec_cnt[2],.crc=lec_cnt[6],
+        .ready=can_ready,.fault=transport_fault,.rx_overrun=rx_overrun,
+    };
+}
+
+void tiva_print_can_fields(const TivaCanSnapshot *s)
 {
     printf("ready=%u,fault=%u,reason=%s,sts=%02X,err=%04X,tec=%u,rec=%u,"
            "peak_tec=%u,peak_rec=%u,tx_ok=%u,tx_att=%u,rx_hw=%u,ack=%u,bit1=%u,bit0=%u,stuff=%u,form=%u,crc=%u,rx_overrun=%u\n",
-        (unsigned)can_ready, (unsigned)transport_fault, fault_reason,
-        (unsigned)last_sts, (unsigned)last_err,
-        (unsigned)(last_err & 0xFFU), (unsigned)((last_err >> 8) & 0x7FU),
-        peak_tec, peak_rec, tx_successes, tx_attempts, rx_high_water,
-        lec_cnt[3], lec_cnt[4], lec_cnt[5], lec_cnt[1], lec_cnt[2], lec_cnt[6], (unsigned)rx_overrun);
+        (unsigned)s->ready, (unsigned)s->fault, s->reason,
+        s->sts, s->err, s->err & 0xFFU, (s->err >> 8) & 0x7FU,
+        s->peak_tec,s->peak_rec,s->tx_ok,s->tx_att,s->rx_hw,
+        s->ack,s->bit1,s->bit0,s->stuff,s->form,s->crc,(unsigned)s->rx_overrun);
     fflush(stdout);
 }
 
 static void tiva_report_transport(void)
 {
+    TivaCanSnapshot snapshot = tiva_can_snapshot();
     fputs("TIVA_CAN_STATUS,",stdout);
-    print_transport_fields();
+    tiva_print_can_fields(&snapshot);
 }
 
 void tiva_report_aq_sdo_can(uint32_t request_id, const char *phase)
 {
     if (can_ready) (void)poll_status(NULL);
+    TivaCanSnapshot snapshot = tiva_can_snapshot();
     printf("AQ_SDO_CAN,3,%" PRIu32 ",%s,",request_id,phase);
-    print_transport_fields();
+    tiva_print_can_fields(&snapshot);
 }
 
 static const char *tiva_recover_transport(void)

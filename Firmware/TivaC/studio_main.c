@@ -96,17 +96,29 @@ static void aq_reply(uint32_t id, const char *kind, const char *payload)
     else { puts(line); fflush(stdout); }
 }
 
-static void aq_frame_reply(uint32_t id, const char *kind, unsigned seq,
-                           int64_t timestamp_us, const CanFrame *f, int size,
-                           const char *status)
+static void aq_frame_hex(const CanFrame *f, char hex[17])
 {
-    char line[120], hex[17];
     static const char digits[] = "0123456789abcdef";
     for (unsigned i=0; i < f->dlc; ++i) {
         hex[i*2U] = digits[f->data[i] >> 4];
         hex[i*2U+1U] = digits[f->data[i] & 15U];
     }
     hex[f->dlc*2U] = 0;
+}
+
+static int64_t aq_server_abort_code(const MotorAqRead *reply)
+{
+    if (!reply->aborted) return -1;
+    const uint8_t *d = reply->frame.data;
+    return d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+}
+
+static void aq_frame_reply(uint32_t id, const char *kind, unsigned seq,
+                           int64_t timestamp_us, const CanFrame *f, int size,
+                           const char *status)
+{
+    char line[120], hex[17];
+    aq_frame_hex(f,hex);
     snprintf(line,sizeof line,"%u,%lld,%u,%u,%s,%d,%s",seq,(long long)timestamp_us,
         (unsigned)f->id,(unsigned)f->dlc,hex,size,status);
     aq_reply(id,kind,line);
@@ -120,20 +132,59 @@ static void aq_read_reply(uint32_t id, uint16_t index, uint8_t sub)
     tiva_report_aq_sdo_can(id,"after");
     const char *result = reply.aborted ? "ABORT" : reply.segmented ? "SEGMENTED" :
         reply.size_known ? "EXPEDITED" : "UNKNOWN_SIZE";
-    int64_t abort = -1;
-    if (reply.aborted) {
-        const uint8_t *d = reply.frame.data;
-        abort = d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
-    }
     printf("AQ_SDO_TRACE,3,%" PRIu32 ",%u,%u,%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%s\n",
         id,(unsigned)index,(unsigned)sub,(long long)reply.request_us,(long long)reply.timestamp_us,
-        (long long)reply.late_response_us,(unsigned)reply.timed_out,(long long)abort,
+        (long long)reply.late_response_us,(unsigned)reply.timed_out,(long long)aq_server_abort_code(&reply),
         reply.client_abort_code,error?error:reply.retired?"RETIRED":reply.timed_out?"TIMED_OUT":result);
     if (error) aq_reply(id,"ERR",error);
     else if (reply.timed_out || reply.retired)
         aq_reply(id,"AQ_TIMEOUT",reply.retired?"RETIRED":"RECOVERED");
     else aq_frame_reply(id,"AQ_SDO",0U,reply.timestamp_us,&reply.frame,
                         reply.size_known ? (int)reply.size : -1,result);
+}
+
+/* Staged in RAM during preparation. Print only after capture stops or
+ * preparation fails, so tracing cannot stretch the capture window. */
+#define AQ_PREPARATION_CAPACITY 16U
+static struct {
+    MotorAqPreparation step;
+    TivaCanSnapshot before, after;
+} aq_preparation[AQ_PREPARATION_CAPACITY];
+static unsigned aq_preparation_count, aq_preparation_dropped;
+
+static void note_preparation(const MotorAqPreparation *step, bool after)
+{
+    unsigned n = aq_preparation_count;
+    if (n == AQ_PREPARATION_CAPACITY) {
+        if (after) ++aq_preparation_dropped;
+        return;
+    }
+    if (!after) aq_preparation[n].before = tiva_can_snapshot();
+    else {
+        aq_preparation[n].step = *step;
+        aq_preparation[n].after = tiva_can_snapshot();
+        ++aq_preparation_count;
+    }
+}
+
+static void aq_preparation_reply(uint32_t id, unsigned seq)
+{
+    const MotorAqPreparation *s = &aq_preparation[seq].step;
+    const MotorAqRead *r = &s->response;
+    char hex[17];
+    aq_frame_hex(&r->frame,hex);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",before,",id);
+    tiva_print_can_fields(&aq_preparation[seq].before);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",after,",id);
+    tiva_print_can_fields(&aq_preparation[seq].after);
+    printf("STUDIO,3,%" PRIu32 ",AQ_PREP,%u,%u,%u,%u,%s,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32
+           ",%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%d,%u,%s,%s\n",
+           id,seq,(unsigned)s->index,(unsigned)s->sub,(unsigned)s->rule,s->check,(unsigned)s->width,
+           s->mask,s->expected,s->alternate,
+           s->actual_valid?(long long)s->actual:-1LL,(long long)r->request_us,(long long)r->timestamp_us,
+           (unsigned)r->timed_out,(long long)aq_server_abort_code(r),r->client_abort_code,
+           r->size_known?(int)r->size:-1,(unsigned)r->frame.id,hex,s->error?s->error:"OK");
+    fflush(stdout);
 }
 
 static bool acquisition_command(const char *verb, unsigned length, uint32_t id, const char *p)
@@ -149,6 +200,9 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
     unsigned a, b, c, d, slot = 0, timer = 0;
     if (AQ_VERB("AQ_STATUS") && !*p) {
         MotorAqStatus status = motor_service_aq_status();
+        if (!motor_service_aq_active())
+            printf("AQ_PREP_INFO,3,%" PRIu32 ",%u,%u\n",
+                   id,aq_preparation_count,aq_preparation_dropped);
         char payload[145];
         snprintf(payload,sizeof payload,"%lld,%lld,%u,%u,%s,%u,%u,%u,%u,%s",
             (long long)status.started_us,(long long)status.ended_us,
@@ -164,13 +218,21 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
         return true;
     }
     if (motor_service_aq_active()) error = "AQ_CAPTURING";
-    else if (AQ_VERB("AQ_OPEN") && aq_arg(&p,&a,126) && !*p)
+    else if (AQ_VERB("AQ_OPEN") && aq_arg(&p,&a,126) && !*p) {
+        aq_preparation_count = aq_preparation_dropped = 0;
         error = motor_service_aq_open((uint8_t)a);
-    else if (AQ_VERB("AQ_START") && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
+    } else if (AQ_VERB("AQ_START") && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
              aq_arg(&p,&c,2200) && aq_arg(&p,&d,1) &&
-             (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p)
+             (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p) {
+        aq_preparation_count = aq_preparation_dropped = 0;
         error = d == 1U ? motor_service_aq_start(a,b,c,slot,timer) : "AQ_INHIBITION_REQUIRED";
-    else if (AQ_VERB("AQ_READ") && aq_arg(&p,&a,65535) && aq_arg(&p,&b,255) && !*p) {
+    } else if (AQ_VERB("AQ_PREP") && aq_arg(&p,&a,AQ_PREPARATION_CAPACITY-1U) && !*p) {
+        if (a < aq_preparation_count) {
+            aq_preparation_reply(id,a);
+            return true;
+        }
+        error = "AQ_PREP_MISSING";
+    } else if (AQ_VERB("AQ_READ") && aq_arg(&p,&a,65535) && aq_arg(&p,&b,255) && !*p) {
         aq_read_reply(id,(uint16_t)a,(uint8_t)b);
         return true;
     } else if (AQ_VERB("AQ_FRAME") && aq_arg(&p,&a,MOTOR_AQ_CAPACITY-1U) && !*p) {
@@ -202,8 +264,10 @@ int main(void)
     }
     studio_set_realtime_output(realtime_output);
     studio_set_observation_output(observation_output);
-    if (motor_service_aq_enable(aq_frames,MOTOR_AQ_CAPACITY))
+    if (motor_service_aq_enable(aq_frames,MOTOR_AQ_CAPACITY)) {
+        motor_service_aq_set_preparation_observer(note_preparation);
         studio_set_acquisition_handler(acquisition_command);
+    }
     puts("STUDIO_BOOT,3");
     fflush(stdout);
 

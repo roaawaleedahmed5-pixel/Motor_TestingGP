@@ -5,7 +5,7 @@ import pytest
 
 from robot_studio.acquisition import (
     Frame, decode_status, export, frame_row, plan_capture, pdo_maps, pull_frames, quality_for,
-    run, sdo_diagnostic, sdo_record, survey,
+    preparation_record, run, sdo_diagnostic, sdo_record, survey,
 )
 from robot_studio.communication.connection import Completion
 from robot_studio.communication.protocol import DeviceError, ProtocolError
@@ -260,3 +260,82 @@ def test_j5_tpdo1_discovery_counts_nine_responses_before_next_object(tmp_path):
     quality = json.loads((tmp_path / "acquisition_quality.json").read_text())
     assert quality["capture_window_received_frames"] == 0
     assert quality["discovery_sdo_responses"] == 9
+
+
+def test_preparation_statusword_and_timeout_record():
+    disabled = preparation_record(
+        "AQ_PREP,0,24641,0,1,DISABLED_STATUSWORD,2,65535,1044,1076,1076,"
+        "900,120900,0,-1,0,2,1413,4b41600034040000,OK".split(","), 0)
+    assert disabled["raw_statusword"] == 0x0434
+    assert disabled["statusword_state"]["qualified_disabled_word"]
+    assert disabled["comparison"]["values"] == [0x0414, 0x0434]
+    assert disabled["mcu_response_us"] - disabled["mcu_request_us"] == 120000
+    timeout = preparation_record(
+        "AQ_PREP,1,24641,0,1,DISABLED_STATUSWORD,2,65535,1044,1076,-1,"
+        "900,0,1,-1,0,-1,0,,SDO_TIMEOUT".split(","), 1)
+    assert timeout["raw_statusword"] is None and timeout["timed_out"]
+    assert timeout["mcu_response_us"] is None and timeout["result"] == "SDO_TIMEOUT"
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_failed_preparation_keeps_error_and_available_diagnostics(monkeypatch, tmp_path, legacy):
+    class Link:
+        pending = False
+        connected = True
+        capabilities = {"AQ1"}
+
+        def __init__(self, log):
+            self.log = log
+
+        def connect(self, port):
+            self.response = Completion(None)
+
+        def request(self, command, parser, timeout):
+            ident = 19
+            message = command(ident)
+            self.log("> " + message)
+            verb = message.split(",")[0]
+            if verb == "AQ_START":
+                self.response = DeviceError("AQ_DISABLE_READBACK")
+                return
+            if verb == "AQ_STATUS":
+                if not legacy:
+                    self.log("AQ_PREP_INFO,3,19,1,0")
+                reason = "PREPARING" if legacy else "AQ_DISABLE_READBACK"
+                fields = f"AQ_STATUS,0,0,0,0,{reason},0,0,0,65535,UNKNOWN"
+            elif verb == "AQ_PREP":
+                assert not legacy and message.endswith(",0")
+                self.log("AQ_PREP_CAN,3,99,before,tec=99")
+                self.log("AQ_PREP_CAN,3,19,before,tec=0,tx_ok=161")
+                self.log("AQ_PREP_CAN,3,19,after,tec=0,tx_ok=162")
+                fields = ("AQ_PREP,0,24640,0,0,CONTROLWORD_ZERO,2,65535,0,0,2,"
+                          "210,390,0,-1,0,2,1413,4b40600002000000,AQ_DISABLE_READBACK")
+            else:
+                fields = "AQ_OK"
+            self.response = Completion(parser(f"STUDIO,3,{ident},{fields}", ident))
+
+        def poll(self):
+            if isinstance(self.response, Exception):
+                raise self.response
+            return self.response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("robot_studio.acquisition.Connection", Link)
+    monkeypatch.setattr("robot_studio.acquisition.survey", lambda *args: None)
+    output = tmp_path / "failed-capture"
+    assert run("COM7", 5, output, capture=True) == 1
+    quality = json.loads((output / "acquisition_quality.json").read_text())
+    assert quality["terminal_reason"] == "AQ_DISABLE_READBACK"
+    assert quality["capture_window_received_frames"] == 0 and quality["started_us"] is None
+    if legacy:
+        assert quality["reported_status_reason"] == "PREPARING"
+        assert "preparation" not in quality
+    else:
+        record, = quality["preparation"]["transactions"]
+        assert record["result"] == "AQ_DISABLE_READBACK" and record["check"] == "CONTROLWORD_ZERO"
+        assert record["requested_controlword"] is None and record["expected_controlword"] == 0
+        assert record["controlword_readback"] == 2 and record["comparison"]["mask"] == 0xFFFF
+        assert record["can_before"] == {"tec": "0", "tx_ok": "161"}
+        assert record["can_after"] == {"tec": "0", "tx_ok": "162"}

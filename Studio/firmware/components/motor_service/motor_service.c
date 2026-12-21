@@ -141,11 +141,23 @@ static struct {
     Observation obs;
     MotorAqStatus status;
     int64_t deadline;
-    bool active, open, restore_pending;
+    bool active, open, restore_pending, preparing;
     MotorAqFrame *frames;
     AqUploadKey retired[24];
     unsigned retired_count;
 } aq;
+
+static void (*aq_preparation_observer)(const MotorAqPreparation *, bool after);
+
+void motor_service_aq_set_preparation_observer(void (*observe)(const MotorAqPreparation *, bool after))
+{
+    aq_preparation_observer = observe;
+}
+
+static void aq_note_preparation(const MotorAqPreparation *step, bool after)
+{
+    if (aq.preparing && aq_preparation_observer) aq_preparation_observer(step, after);
+}
 
 static void aq_poll(void);
 static const char *aq_restore_timer(void);
@@ -737,23 +749,70 @@ const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *resu
     return aq_read_object(index,sub,result,aq_optional_survey_read(index,sub));
 }
 
-static const char *aq_limited_read(uint16_t index, uint8_t sub, uint8_t width, uint32_t *value)
+static bool aq_verified(const MotorAqPreparation *step)
 {
-    MotorAqRead r;
-    const char *e = aq_read_object(index,sub,&r,false);
-    if (e) return e;
-    if (!r.size_known || r.size != width) return "AQ_OBJECT_WIDTH";
-    *value = 0U;
-    for (unsigned i=0; i < width; ++i) *value |= (uint32_t)r.frame.data[i+4U] << (8U*i);
-    return NULL;
+    uint32_t raw = step->actual;
+    switch (step->rule) {
+    case AQ_CHECK_EQUAL: return (raw & step->mask) == step->expected;
+    case AQ_CHECK_DISABLED_STATUS: return motor_lifecycle_disabled_status(raw);
+    case AQ_CHECK_IDLE_VELOCITY:
+        /* Use the current idle tolerance without aliasing a four-byte
+         * 0x0000ffff to the two-byte representation of -1. */
+        if (step->response.size == 4U) {
+            if (raw == UINT32_MAX) raw = UINT16_MAX;
+            else if (raw == UINT16_MAX) return false;
+        }
+        return motor_lifecycle_idle_velocity(raw);
+    case AQ_CHECK_MAXIMUM: return raw <= step->expected;
+    default: return true;
+    }
 }
 
-static const char *aq_write_timer(uint16_t index, uint16_t value)
+static const char *aq_check_read(MotorAqPreparation step, const char *width_error,
+                                const char *value_error, uint32_t *value)
 {
-    MotorAqRead reply = {0};
+    aq_note_preparation(&step,false);
+    const char *e = aq_read_object(step.index,step.sub,&step.response,false);
+    const MotorAqRead *r = &step.response;
+    if (r->size_known) {
+        step.actual_valid = true;
+        for (unsigned i=0; i < r->size; ++i)
+            step.actual |= (uint32_t)r->frame.data[i+4U] << (8U*i);
+    }
+    if (value) *value = step.actual_valid ? step.actual : UINT32_MAX;
+    bool width_ok = r->size_known && (step.rule == AQ_CHECK_IDLE_VELOCITY ?
+        (r->size == 2U || r->size == 4U) : r->size == step.width);
+    if (!e) {
+        if (r->aborted) e = "SDO_ABORT";
+        else if (!width_ok) e = width_error;
+        else if (!aq_verified(&step)) e = value_error;
+    }
+    step.error = e;
+    aq_note_preparation(&step,true);
+    return e;
+}
+
+static const char *aq_timer_read(uint16_t index, uint8_t sub, uint8_t width,
+                                MotorAqRule rule, uint32_t mask, uint32_t expected,
+                                const char *check, const char *error, uint32_t *value)
+{
+    MotorAqPreparation step = {
+        .index=index,.sub=sub,.width=width,.rule=rule,.mask=mask,.expected=expected,.check=check
+    };
+    return aq_check_read(step,"AQ_OBJECT_WIDTH",error,value);
+}
+
+static const char *aq_write_timer(uint16_t index, uint16_t value, const char *check)
+{
+    MotorAqPreparation step = {
+        .index=index,.sub=5U,.width=2U,.rule=AQ_CHECK_WRITE,.expected=value,.check=check,
+    };
+    aq_note_preparation(&step,false);
     uint32_t data = value;
-    const char *e = exchange_sub_full(&aq.obs,index,5U,2U,true,&data,false,false,&reply,false);
-    return e ? e : reply.aborted ? "AQ_TIMER_ABORT" : NULL;
+    const char *e = exchange_sub_full(&aq.obs,index,5U,2U,true,&data,false,false,&step.response,false);
+    step.error = e ? e : step.response.aborted ? "AQ_TIMER_ABORT" : NULL;
+    aq_note_preparation(&step,true);
+    return step.error;
 }
 
 static const char *aq_restore_timer(void)
@@ -763,11 +822,12 @@ static const char *aq_restore_timer(void)
     if (!aq.open || lock_reason || sdo_uncertain || !fresh(&aq.obs) ||
         !platform.transport_clean()) e = "AQ_RESTORE_TRANSPORT";
     /* Read first so a rejected configuration requires no redundant write. */
-    if (!e) e = aq_limited_read(aq.status.timer_index,5U,2U,&actual);
+    if (!e) e = aq_timer_read(aq.status.timer_index,5U,2U,AQ_CHECK_READ,0,0,
+                             "TIMER_RESTORE_READ",NULL,&actual);
     if (!e && actual != aq.status.timer_before) {
-        e = aq_write_timer(aq.status.timer_index,aq.status.timer_before);
-        if (!e) e = aq_limited_read(aq.status.timer_index,5U,2U,&actual);
-        if (!e && actual != aq.status.timer_before) e = "AQ_RESTORE_READBACK";
+        e = aq_write_timer(aq.status.timer_index,aq.status.timer_before,"TIMER_RESTORE_WRITE");
+        if (!e) e = aq_timer_read(aq.status.timer_index,5U,2U,AQ_CHECK_EQUAL,UINT16_MAX,
+            aq.status.timer_before,"TIMER_RESTORE_READBACK","AQ_RESTORE_READBACK",NULL);
     }
     aq.restore_pending = false;
     aq.status.timer_restore = e ? e : "VERIFIED";
@@ -778,10 +838,10 @@ static const char *aq_restore_timer(void)
     return NULL;
 }
 
-const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
-                                   unsigned timer_slot, unsigned timer_ms)
+static const char *aq_prepare_capture(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                     unsigned timer_slot, unsigned timer_ms)
 {
-    if (!aq.open || aq.active || lock_reason) return "AQ_START_STATE";
+    if (!aq.open || lock_reason) return "AQ_START_STATE";
     if (rate != 10U && rate != 50U && rate != 100U && rate != 200U && rate != 500U)
         return "AQ_RATE";
     if (duration_ms < 2000U / rate || duration_ms > 2000U) return "AQ_DURATION";
@@ -794,61 +854,66 @@ const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned
         return "AQ_TIMER_PROFILE";
     if (timer_slot && (1000U + timer_ms - 1U) / timer_ms > planned_fps)
         return "AQ_CAPACITY";
-    aq.status = (MotorAqStatus){.reason="PREPARING",.timer_readback=UINT16_MAX};
-    /* Verify the same supported disabled statuswords used by the motor
-     * lifecycle, plus zero controlword, output and alarm. No state changes. */
-    const uint16_t guards[] = {0x6040, 0x6041, 0x2613, 0x260e};
+
+    /* Read-only checks. An INIT cold-entry signature does not satisfy them. */
+    const MotorAqPreparation guards[] = {
+        {.index=0x6040,.width=2,.mask=UINT16_MAX,.check="CONTROLWORD_ZERO"},
+        {.index=0x6041,.width=2,.mask=UINT16_MAX,.expected=0x0414,.alternate=0x0434,
+         .rule=AQ_CHECK_DISABLED_STATUS,.check="DISABLED_STATUSWORD"},
+        {.index=0x2613,.width=2,.mask=UINT16_MAX,.check="PWM_ZERO"},
+        {.index=0x260e,.width=2,.mask=UINT16_MAX,.check="ALARM_ZERO"},
+    };
+    const char *e;
     for (unsigned i = 0; i < sizeof guards / sizeof guards[0]; ++i) {
         if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
-        MotorAqRead r;
-        const char *e = aq_read_object(guards[i],0,&r,false);
+        e = aq_check_read(guards[i],"AQ_DISABLE_WIDTH","AQ_DISABLE_READBACK",NULL);
         if (e) return e;
-        if (!r.size_known || r.size != 2U) return "AQ_DISABLE_WIDTH";
-        unsigned value = r.frame.data[4] | ((unsigned)r.frame.data[5] << 8);
-        if (i == 1U ? !motor_lifecycle_disabled_status(value) : value != 0U)
-            return "AQ_DISABLE_READBACK";
     }
     if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
-    MotorAqRead velocity;
-    const char *velocity_error = aq_read_object(0x606cU,0,&velocity,false);
-    if (velocity_error) return velocity_error;
-    if (!velocity.size_known || (velocity.size != 2U && velocity.size != 4U))
-        return "AQ_VELOCITY_WIDTH";
-    uint32_t raw = 0;
-    for (unsigned i=0; i < velocity.size; ++i)
-        raw |= (uint32_t)velocity.frame.data[i+4U] << (8U*i);
-    /* Use the existing idle tolerance with the verified upload width.
-     * A four-byte 0x0000ffff must not alias the two-byte -1. */
-    if (velocity.size == 4U && raw == UINT32_MAX) raw = UINT16_MAX;
-    else if (velocity.size == 4U && raw == UINT16_MAX) return "AQ_NOT_STATIONARY";
-    if (!motor_lifecycle_idle_velocity(raw)) return "AQ_NOT_STATIONARY";
+    MotorAqPreparation velocity = {
+        .index=0x606cU,.rule=AQ_CHECK_IDLE_VELOCITY,.check="STATIONARY_VELOCITY",
+    };
+    e = aq_check_read(velocity,"AQ_VELOCITY_WIDTH","AQ_NOT_STATIONARY",NULL);
+    if (e) return e;
     if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
     if (timer_slot) {
         uint16_t index = (uint16_t)(0x1800U + timer_slot - 1U);
-        uint32_t cob, type, original, actual;
-        const char *e;
-        if ((e=aq_limited_read(index,1U,4U,&cob)) ||
-            (e=aq_limited_read(index,2U,1U,&type)) ||
-            (e=aq_limited_read(index,5U,2U,&original))) return e;
-        if ((cob & ~0x40000000U) != 0x180U + 0x100U*(timer_slot-1U) + aq.obs.node ||
-            type != 255U || original > 1000U) return "AQ_TIMER_UNVERIFIED";
+        uint32_t expected_cob = 0x180U + 0x100U*(timer_slot-1U) + aq.obs.node;
+        uint32_t original, actual;
+        if ((e=aq_timer_read(index,1U,4U,AQ_CHECK_EQUAL,~0x40000000U,expected_cob,
+                            "TIMER_COB_ID","AQ_TIMER_UNVERIFIED",NULL)) ||
+            (e=aq_timer_read(index,2U,1U,AQ_CHECK_EQUAL,UINT8_MAX,255U,
+                            "TIMER_TRANSMISSION_TYPE","AQ_TIMER_UNVERIFIED",NULL)) ||
+            (e=aq_timer_read(index,5U,2U,AQ_CHECK_MAXIMUM,0,1000U,
+                            "TIMER_ORIGINAL_RANGE","AQ_TIMER_UNVERIFIED",&original))) return e;
         if (atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
         aq.status.timer_index = index;
         aq.status.timer_before = (uint16_t)original;
         aq.status.timer_requested = (uint16_t)timer_ms;
         aq.restore_pending = true;
-        e = aq_write_timer(index,(uint16_t)timer_ms);
-        if (!e) e = aq_limited_read(index,5U,2U,&actual);
+        e = aq_write_timer(index,(uint16_t)timer_ms,"TIMER_WRITE");
         if (!e) {
-            aq.status.timer_readback = (uint16_t)actual;
-            if (actual != timer_ms) e = "AQ_TIMER_READBACK";
+            e = aq_timer_read(index,5U,2U,AQ_CHECK_EQUAL,UINT16_MAX,timer_ms,
+                              "TIMER_READBACK","AQ_TIMER_READBACK",&actual);
+            if (actual <= UINT16_MAX) aq.status.timer_readback = (uint16_t)actual;
         }
         if (!e && atomic_load(&stop_requested)) e = "AQ_STOP_REQUESTED";
-        if (e) {
-            aq.status.reason = e;
-            if (aq_restore_timer()) aq.status.reason = "AQ_RESTORE_FAILED";
-            return aq.status.reason;
-        }
+        if (e) return aq_restore_timer() ? "AQ_RESTORE_FAILED" : e;
+    }
+    return NULL;
+}
+
+const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                   unsigned timer_slot, unsigned timer_ms)
+{
+    if (aq.active) return "AQ_START_STATE";
+    aq.status = (MotorAqStatus){.reason="PREPARING",.timer_readback=UINT16_MAX};
+    aq.preparing = true;
+    const char *e = aq_prepare_capture(rate,duration_ms,planned_fps,timer_slot,timer_ms);
+    aq.preparing = false;
+    if (e) {
+        aq.status.reason = e;
+        return e;
     }
     aq.status.started_us = now();
     aq.status.reason = "CAPTURING";

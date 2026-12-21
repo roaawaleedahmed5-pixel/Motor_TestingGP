@@ -87,3 +87,20 @@ separately.
 In `acquisition_quality.json`, `capture_window_received_frames` counts frames
 retrieved from the capture window. `discovery_sdo_responses` counts recorded
 SDO response frames, including aborts and undecoded segmented initiations.
+
+### Capture preparation diagnostics
+
+AQ preparation checks controlword, statusword, PWM and alarm in that order,
+then stationarity. The full-width checks require zero controlword, PWM and
+alarm and a statusword of `0x0414` or `0x0434`. The AVATAR CANopen manual v1.6
+p. 15 describes the status bits. The full-word qualification comes from
+Studio's existing motor lifecycle. Initialization can issue an explicit
+disable for the qualified cold-entry state. AQ preparation only reads the
+controlword and reports its required and observed values separately.
+
+`acquisition_quality.json` reports the terminal preparation result and the
+internal SDOs that were reached, including timer checks and rollback when
+applicable. Each record includes the comparison, any readback, MCU request
+and response timestamps, abort and timeout information and CAN snapshots.
+The firmware buffers these diagnostics and serves them after preparation
+fails or the capture ends. Fail-fast checks leave later steps absent.

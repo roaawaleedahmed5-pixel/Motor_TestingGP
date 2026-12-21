@@ -16,6 +16,23 @@ static uint16_t missing_index;
 static uint8_t missing_sub;
 static int64_t late_at_us, transport_loss_at_us;
 static unsigned upload_requests;
+static uint16_t controlword, statusword = 0x0414, pwm, alarm, delayed_index, abort_index;
+static int64_t reply_at_us, reply_delay_us;
+static MotorAqPreparation last_step, status_step;
+static unsigned before_steps, after_steps;
+
+static void prep_observe(const MotorAqPreparation *step, bool after)
+{
+    if (after) {
+        assert(before_steps == after_steps + 1U);
+        last_step = *step;
+        if (step->index == 0x6041) status_step = *step;
+        ++after_steps;
+    } else {
+        assert(before_steps == after_steps);
+        ++before_steps;
+    }
+}
 
 static int64_t now_us(void) { return clock_us; }
 static bool clean(void) { return !drop_transport; }
@@ -32,7 +49,7 @@ static CanBackendResult receive_timed(CanFrame *frame, int64_t *time)
     if (late_at_us && clock_us >= late_at_us) {
         *frame = (CanFrame){.id=0x585,.dlc=8,.data={0x41,0x08,0x10,0,12}};
         late_at_us = 0;
-    } else if (reply_pending) {
+    } else if (reply_pending && clock_us >= reply_at_us) {
         *frame = reply;
         reply_pending = false;
     } else if (emcy) {
@@ -64,6 +81,7 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     reply = (CanFrame){.id=0x585,.dlc=8};
     memcpy(&reply.data[1],&frame->data[1],3);
     reply_pending = true;
+    reply_at_us = clock_us;
     if (frame->data[0] == 0x80U) {
         assert((index == 0x100a || index == 0x1008 || index == 0x1800) && frame->data[6] == 4);
         assert(frame->data[4] == (index == 0x100a ? 1 : 0) && frame->data[7] == 5);
@@ -90,6 +108,13 @@ static CanBackendResult send(void *context, const CanFrame *frame)
         reply_pending = false;
         return CAN_BACKEND_OK;
     }
+    if (index == delayed_index) reply_at_us += reply_delay_us;
+    if (index == abort_index) {
+        reply.data[0] = 0x80;
+        reply.data[6] = 2;
+        reply.data[7] = 6;
+        return CAN_BACKEND_OK;
+    }
     if (inject_next) {
         late_at_us = clock_us;
         inject_next = false;
@@ -101,8 +126,10 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     case 0x606c: reply.data[0] = (uint8_t)(0x43U | (4U-velocity_width)*4U);
                  value = velocity_bits; break;
     case 0x2612: reply.data[0] = 0x80U; value = 0x06020000; break;
-    case 0x6040: ++guarded_seconds; value = inhibit ? 0 : 15; break;
-    case 0x6041: value = 0x0414; break;
+    case 0x6040: ++guarded_seconds; value = inhibit ? controlword : 15; break;
+    case 0x6041: value = statusword; break;
+    case 0x2613: value = pwm; break;
+    case 0x260e: value = alarm; break;
     case 0x1800: case 0x1802:
         if (frame->data[3] == 1) {
             reply.data[0] = 0x43;
@@ -189,6 +216,79 @@ static void test_discovery(const char *scenario)
     assert(upload_requests == 1U && writes == 0);
 }
 
+static const char *prepare_run(void)
+{
+    before_steps = after_steps = 0;
+    return motor_service_aq_start(10,400,50,0,0);
+}
+
+static void verify_failure(const char *reason, const char *check)
+{
+    assert(!motor_service_aq_active());
+    MotorAqStatus status = motor_service_aq_status();
+    assert(!strcmp(status.reason,reason) && !status.started_us && !status.ended_us && !status.count);
+    assert(before_steps == after_steps && after_steps > 0);
+    assert(!strcmp(last_step.check,check) && !strcmp(last_step.error,reason));
+    assert(!writes);
+}
+
+static void test_preparation(const char *scenario)
+{
+    velocity_width = 2;
+    velocity_bits = 0;
+    motor_service_aq_set_preparation_observer(prep_observe);
+    if (!strcmp(scenario,"prep_valid")) {
+        for (unsigned i=0; i < 2; ++i) {
+            statusword = i ? 0x0434 : 0x0414;
+            delayed_index = 0x6041;
+            reply_delay_us = 120000;
+            assert(!prepare_run());
+            assert(motor_service_aq_active() && after_steps == 5U && before_steps == after_steps);
+            assert(!strcmp(last_step.check,"STATIONARY_VELOCITY") && !last_step.error);
+            assert(status_step.actual == statusword && !status_step.error && !status_step.response.timed_out);
+            assert(status_step.response.timestamp_us - status_step.response.request_us == 120000);
+            motor_service_aq_close();
+            assert(!motor_service_aq_open(5));
+        }
+    } else if (!strcmp(scenario,"prep_invalid")) {
+        controlword = 2;
+        assert(!strcmp(prepare_run(),"AQ_DISABLE_READBACK"));
+        verify_failure("AQ_DISABLE_READBACK","CONTROLWORD_ZERO");
+        assert(last_step.actual_valid && last_step.actual == 2 && last_step.expected == 0 &&
+               after_steps == 1U && last_step.response.timestamp_us >= last_step.response.request_us);
+        controlword = 0;
+        statusword = 0x0437;
+        assert(!strcmp(prepare_run(),"AQ_DISABLE_READBACK"));
+        verify_failure("AQ_DISABLE_READBACK","DISABLED_STATUSWORD");
+        assert(last_step.actual == 0x0437 && last_step.expected == 0x0414 &&
+               last_step.alternate == 0x0434);
+        statusword = 0x0414;
+        pwm = 60;
+        assert(!strcmp(prepare_run(),"AQ_DISABLE_READBACK"));
+        verify_failure("AQ_DISABLE_READBACK","PWM_ZERO");
+        pwm = 0;
+        alarm = 1;
+        assert(!strcmp(prepare_run(),"AQ_DISABLE_READBACK"));
+        verify_failure("AQ_DISABLE_READBACK","ALARM_ZERO");
+    } else if (!strcmp(scenario,"prep_abort")) {
+        abort_index = 0x6041;
+        assert(!strcmp(prepare_run(),"SDO_ABORT"));
+        verify_failure("SDO_ABORT","DISABLED_STATUSWORD");
+        assert(last_step.response.aborted && !last_step.actual_valid &&
+               last_step.response.frame.data[7] == 6);
+    } else {
+        assert(!strcmp(scenario,"prep_timeout"));
+        delayed_index = 0x6041;
+        reply_delay_us = 270000;
+        assert(!strcmp(prepare_run(),"SDO_TIMEOUT"));
+        verify_failure("SDO_TIMEOUT","DISABLED_STATUSWORD");
+        assert(last_step.response.timed_out && last_step.response.request_us &&
+               !last_step.response.timestamp_us && !last_step.actual_valid);
+        assert(motor_service_aq_start(10,400,50,0,0));
+        assert(!motor_service_aq_active() && !writes && upload_requests == 2);
+    }
+}
+
 int main(int argc, char **argv)
 {
     CanBackend can = {.send=send,.receive=receive};
@@ -201,7 +301,8 @@ int main(int argc, char **argv)
     assert(motor_service_aq_enable(capture_storage,MOTOR_AQ_CAPACITY));
     assert(!motor_service_aq_open(5));
     if (argc > 1 && strcmp(argv[1],"transport")) {
-        if (!strcmp(argv[1],"optional_config") || !strcmp(argv[1],"strict_timer"))
+        if (!strncmp(argv[1],"prep_",5)) test_preparation(argv[1]);
+        else if (!strcmp(argv[1],"optional_config") || !strcmp(argv[1],"strict_timer"))
             test_optional_configuration(!strcmp(argv[1],"strict_timer"));
         else test_discovery(argv[1]);
         return 0;

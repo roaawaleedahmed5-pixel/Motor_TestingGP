@@ -341,6 +341,62 @@ def decode_status(parts):
                            "restoration": parts[10]} if index else None}
 
 
+PREPARATION_RULES = ("equal", "disabled_statusword", "idle_velocity", "maximum", "read", "write")
+PREPARATION_CAPACITY = 16
+
+
+def preparation_record(parts, sequence):
+    if len(parts) != 20 or parts[0] != "AQ_PREP":
+        raise ProtocolError("Invalid acquisition preparation record")
+    seq, index, sub, rule = map(int, parts[1:5])
+    width, mask, expected, alternate, actual, sent, received, timed_out, abort, client_abort, size, can_id = (
+        map(int, parts[6:18]))
+    raw = bytes.fromhex(parts[18])
+    if (seq != sequence or not 0 <= index <= 0xFFFF or not 0 <= sub <= 0xFF
+            or not 0 <= rule < len(PREPARATION_RULES) or width not in (0, 1, 2, 4)
+            or size not in (-1, 1, 2, 3, 4) or len(raw) not in (0, 8)
+            or not all(0 <= t < 2**63 for t in (sent, received)) or timed_out not in (0, 1)
+            or not 0 <= can_id < 0x800):
+        raise ProtocolError("Invalid acquisition preparation fields")
+    name = PREPARATION_RULES[rule]
+    comparison = {"rule": name, "width_bytes": width or None, "mask": mask or None}
+    if name in ("equal", "disabled_statusword"):
+        comparison["values"] = [expected, alternate] if name == "disabled_statusword" else [expected]
+    elif name == "idle_velocity":
+        comparison.update(widths_bytes=[2, 4], signed_values=[-1, 0, 1])
+    elif name == "maximum":
+        comparison["maximum"] = expected
+    actual = actual if actual >= 0 else None
+    record = {
+        "sequence": seq, "index": index, "subindex": sub, "check": parts[5],
+        "operation": "download" if name == "write" else "upload",
+        "write_value": expected if name == "write" else None,
+        "comparison": comparison, "actual": actual,
+        "mcu_request_us": sent or None, "mcu_response_us": received or None,
+        "returned_size": size if size >= 0 else None, "response_can_id": can_id or None,
+        "response_hex": raw.hex() if raw else None,
+        "timed_out": bool(timed_out), "sdo_reply_timeout_us": 250_000,
+        "abort_code": abort if abort >= 0 else None, "client_abort_code": client_abort or None,
+        "result": parts[19],
+    }
+    if index == 0x6040:
+        record.update(requested_controlword=record["write_value"], expected_controlword=expected,
+                      controlword_readback=actual)
+    if index == 0x6041:
+        record["raw_statusword"] = actual
+        if actual is not None:
+            # AVATAR M-series manual v1.6 p. 15. These are reported flags;
+            # only the firmware's full-word comparison qualifies disable.
+            record["statusword_state"] = {
+                "qualified_disabled_word": actual in comparison["values"],
+                "ready_to_start": bool(actual & 0x01), "started": bool(actual & 0x02),
+                "operation_allowed": bool(actual & 0x04), "servo_alarm": bool(actual & 0x08),
+                "voltage_output": bool(actual & 0x10), "quick_stop_allowed": bool(actual & 0x20),
+                "target_reached": bool(actual & 0x400),
+            }
+    return record
+
+
 def pull_frames(request, status, frames, events):
     deadline = 0.0
     for seq in range(status["mcu_frame_count"]):
@@ -454,16 +510,40 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
     objects, frames, commands, events, diagnostics, quality = {}, [], [], [], {}, {}
     active_diagnostic = None
     active_sdo = None
+    active_preparation = None
+    status_request_id = None
+    preparation_offer = None
     capture_started = False
 
     def log(line):
+        nonlocal status_request_id, preparation_offer
         if line.startswith("> "):
             sent = time.monotonic()
             commands.append(dict(host_monotonic_s=sent, command=line[2:]))
             if active_sdo is not None and line.startswith("> AQ_READ,"):
                 active_sdo.update(request_id=line.split(",")[1], host_request_monotonic_s=sent)
+            if active_preparation is not None and line.startswith("> AQ_PREP,"):
+                active_preparation["request_id"] = line.split(",")[1]
+            if line.startswith("> AQ_STATUS,"):
+                status_request_id = line.split(",")[1]
+                preparation_offer = None
         elif active_sdo is not None and line.startswith(("AQ_SDO_CAN,", "AQ_SDO_TRACE,")):
             sdo_diagnostic(line, active_sdo)
+        elif line.startswith("AQ_PREP_INFO,"):
+            parts = line.split(",")
+            if parts[1:3] == ["3", status_request_id]:
+                if len(parts) != 5:
+                    raise ProtocolError("Invalid preparation summary")
+                count, dropped = map(int, parts[3:])
+                if not 0 <= count <= PREPARATION_CAPACITY or dropped < 0:
+                    raise ProtocolError("Invalid preparation count")
+                preparation_offer = count, dropped
+        elif active_preparation is not None and line.startswith("AQ_PREP_CAN,"):
+            parts = line.split(",")
+            if (len(parts) >= 5 and parts[1:3] == ["3", active_preparation.get("request_id")]
+                    and parts[3] in ("before", "after")):
+                active_preparation["can_" + parts[3]] = dict(
+                    field.split("=", 1) for field in parts[4:] if "=" in field)
         if active_diagnostic and line.startswith("TIVA_CAN_STATUS,"):
             diagnostics[active_diagnostic] = dict(
                 field.split("=", 1) for field in line.split(",")[1:] if "=" in field)
@@ -491,6 +571,22 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         finally:
             active_sdo = None
 
+    def retrieve_preparation():
+        nonlocal active_preparation
+        if preparation_offer is None:
+            return
+        count, dropped = preparation_offer
+        records = []
+        quality["preparation"] = {"recorded_transactions": count, "dropped": dropped,
+                                  "transactions": records}
+        for sequence in range(count):
+            active_preparation = {"sequence": sequence, "can_before": None, "can_after": None}
+            records.append(active_preparation)
+            try:
+                active_preparation.update(preparation_record(request("AQ_PREP", sequence), sequence))
+            finally:
+                active_preparation = None
+
     def expect_ok(verb, *args):
         if request(verb, *args) != ["AQ_OK"]:
             raise ProtocolError("Unexpected qualification response")
@@ -510,8 +606,18 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             try:
                 expect_ok("AQ_START", rate, duration_ms, quality["planned_can_frames_per_second"],
                           1, *(timer or ()))
-            except DeviceError:
-                quality.update(decode_status(request("AQ_STATUS")))
+            except DeviceError as exc:
+                reason = str(exc)
+                quality["terminal_reason"] = reason
+                try:
+                    status = decode_status(request("AQ_STATUS"))
+                    quality.update(status)
+                    if status["terminal_reason"] != reason:
+                        quality["reported_status_reason"] = status["terminal_reason"]
+                        quality["terminal_reason"] = reason
+                    retrieve_preparation()
+                except (OSError, ValueError) as diagnostic_error:
+                    events.append(("preparation_diagnostics_partial", str(diagnostic_error)))
                 raise
             capture_started = True
             time.sleep(duration_ms / 1000 + 0.02)
@@ -528,6 +634,7 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             active_diagnostic = "after"
             expect_ok("AQ_DIAG")
             pull_frames(request, quality, frames, events)
+            retrieve_preparation()
             if quality["terminal_reason"] != "COMPLETE":
                 raise ProtocolError(quality["terminal_reason"])
         expect_ok("AQ_CLOSE")
@@ -538,6 +645,8 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             try:
                 expect_ok("AQ_CLOSE")
                 quality.update(decode_status(request("AQ_STATUS")))
+                if "preparation" not in quality:
+                    retrieve_preparation()
                 if quality["started_us"] is not None and not frames:
                     active_diagnostic = "after"
                     expect_ok("AQ_DIAG")
