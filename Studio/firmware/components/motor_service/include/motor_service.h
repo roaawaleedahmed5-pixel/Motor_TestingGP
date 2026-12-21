@@ -84,10 +84,11 @@ void motor_service_note_dispatch(int64_t elapsed_us);
  * Buffer frames at CAN receipt and retrieve them only after capture ends. */
 #define MOTOR_AQ_CAPACITY 256U
 typedef struct {
-    int64_t timestamp_us;
+    int64_t request_us, timestamp_us, late_response_us;
     CanFrame frame;
+    uint32_t client_abort_code;
     uint8_t size;
-    bool aborted, size_known, segmented;
+    bool aborted, size_known, segmented, timed_out, retired;
 } MotorAqRead;
 
 typedef struct {

@@ -132,12 +132,19 @@ static struct {
     bool continuity_lost, interruption_seen;
 } configuration;
 
+typedef struct {
+    uint16_t index;
+    uint8_t sub, node;
+} AqUploadKey;
+
 static struct {
     Observation obs;
     MotorAqStatus status;
     int64_t deadline;
     bool active, open, restore_pending;
     MotorAqFrame *frames;
+    AqUploadKey retired[16];
+    unsigned retired_count;
 } aq;
 
 static void aq_poll(void);
@@ -301,6 +308,35 @@ static const char *aq_observe(Observation *o, const CanFrame *frame)
     return NULL;
 }
 
+/* Optional metadata is the only AQ timeout exception. No safety read,
+ * feedback read, PDO configuration read or download can use it. */
+static bool aq_optional_metadata(uint16_t index, uint8_t sub)
+{
+    return (sub == 0U && (index == 0x1000U || index == 0x1008U || index == 0x1009U ||
+                         index == 0x100aU || index == 0x260aU || index == 0x260bU)) ||
+           (index == 0x1018U && sub <= 4U) ||
+           ((index == 0x60f9U || index == 0x60fbU) && (sub == 1U || sub == 2U));
+}
+
+static bool aq_retired(uint8_t node, uint16_t index, uint8_t sub)
+{
+    for (unsigned i = 0; i < aq.retired_count; ++i) {
+        AqUploadKey key = aq.retired[i];
+        if (key.node == node && key.index == index && key.sub == sub) return true;
+    }
+    return false;
+}
+
+/* An initiation or abort identifies the retired upload. A segment, download
+ * acknowledgement or unrelated SDO is still an ambiguous response. */
+static bool aq_late_upload(const Observation *o, const CanFrame *f)
+{
+    uint8_t cs = f->data[0];
+    return f->id == 0x580U + o->response_node && f->dlc == 8U &&
+        ((cs >= 0x40U && cs <= 0x42U) || (cs & 0xf3U) == 0x43U || cs == 0x80U) &&
+        aq_retired(o->response_node, f->data[1] | ((uint16_t)f->data[2] << 8), f->data[3]);
+}
+
 static const char *drain(Observation *o, bool exchange_started)
 {
     const char *hb = mode_heartbeat();
@@ -313,6 +349,7 @@ static const char *drain(Observation *o, bool exchange_started)
                 (exchange_started ? lock("TRANSPORT") : "TRANSPORT");
         if (rc != CAN_BACKEND_OK) return lock("RX_BACKEND");
         if (f.id >= 0x580U && f.id <= 0x67FU) {
+            if (o == &aq.obs && aq_late_upload(o, &f)) continue;
             sdo_uncertain=true;
             return lock("UNSOLICITED_SDO");
         }
@@ -325,6 +362,62 @@ static const char *drain(Observation *o, bool exchange_started)
 static bool fresh(const Observation *o)
 {
     return o->heartbeats && now() - o->last_heartbeat <= 1500000;
+}
+
+static bool aq_abort_upload(const CanFrame *request, uint32_t code, MotorAqRead *record)
+{
+    CanFrame cancel = *request;
+    cancel.data[0] = 0x80U;
+    for (unsigned i = 0; i < 4U; ++i) cancel.data[4U+i] = (uint8_t)(code >> (8U*i));
+    if (can_backend_send(&platform.can, &cancel) != CAN_BACKEND_OK) return false;
+    record->client_abort_code = code;
+    return true;
+}
+
+static const char *aq_recover_upload_timeout(Observation *o, const CanFrame *request,
+                                            uint16_t index, uint8_t sub, MotorAqRead *record)
+{
+    if (lock_reason || test.heartbeat || test.armed || aq.active || aq.restore_pending ||
+        configuration.phase || atomic_load(&stop_requested)) return lock("SDO_TIMEOUT");
+    if (!platform.transport_clean()) return lock("TRANSPORT");
+    if (!fresh(o)) return lock("HEARTBEAT_STALE");
+    if (aq.retired_count == sizeof aq.retired / sizeof aq.retired[0])
+        return lock("AQ_SDO_RETIRE_LIMIT");
+    if (!aq_abort_upload(request, 0x05040000U, record)) return lock("AQ_SDO_CANCEL_TX");
+
+    /* CANopen has no request ID. Drain around the client abort, then retain
+     * the exact tuple for this boot so an arbitrarily late reply cannot match
+     * a later retry. The abort is sent once and is not an object download. */
+    aq.retired[aq.retired_count++] = (AqUploadKey){index, sub, o->response_node};
+    const int64_t deadline = now() + 50000;
+    do {
+        CanFrame frame = {0};
+        int64_t received_us;
+        CanBackendResult rc = platform.receive_timed(&frame, &received_us);
+        if (rc == CAN_BACKEND_WOULD_BLOCK) {
+            if (!platform.transport_clean()) return lock("TRANSPORT");
+            if (!fresh(o)) return lock("HEARTBEAT_STALE");
+            if (atomic_load(&stop_requested)) return lock("SDO_TIMEOUT");
+            platform.wait();
+            continue;
+        }
+        if (rc != CAN_BACKEND_OK) return lock("SDO_RX");
+        if (aq_late_upload(o, &frame)) {
+            if (!record->late_response_us && frame.data[1] == (uint8_t)index &&
+                frame.data[2] == (uint8_t)(index >> 8) && frame.data[3] == sub)
+                record->late_response_us = received_us;
+        } else {
+            if (frame.id >= 0x580U && frame.id <= 0x67fU) return lock("SDO_CORRELATION");
+            const char *e = aq_observe(o, &frame);
+            if (e) return lock(e);
+        }
+    } while (now() < deadline);
+    const char *e = drain(o, true);
+    if (e) return e;
+    if (!fresh(o)) return lock("HEARTBEAT_STALE");
+    if (atomic_load(&stop_requested)) return lock("SDO_TIMEOUT");
+    sdo_uncertain = false;
+    return NULL;
 }
 
 /* Exact node/index/subindex/type correlation; only the route-learning read
@@ -389,6 +482,7 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
                                                *value, &request) : false;
     if (!built) return lock("SDO_BUILD");
     sdo_uncertain=true; // retain on any ambiguous transaction outcome
+    if (aq_read) aq_read->request_us = now();
     if (can_backend_send(&platform.can, &request) != CAN_BACKEND_OK)
         return lock("SDO_TX");
     const int64_t deadline = now() + 250000;
@@ -401,16 +495,17 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
             can_backend_receive(&platform.can, &f);
         if (rc == CAN_BACKEND_WOULD_BLOCK) { platform.wait(); continue; }
         if (rc != CAN_BACKEND_OK) return lock("SDO_RX");
+        if (aq_read && aq_late_upload(o, &f)) continue;
         uint8_t reply_node = (uint8_t)(f.id & 0x7FU);
         if ((f.id & 0x780U) == 0x580U &&
             (reply_node == o->response_node ||
              (route_probe && reply_node == o->alternate_response))) {
             if (aq_read) {
-                aq_read->frame = f;
-                aq_read->timestamp_us = received_us;
                 if (f.dlc != 8 || f.data[1] != (uint8_t)index ||
                     f.data[2] != (uint8_t)(index >> 8) || f.data[3] != sub)
                     return lock("SDO_CORRELATION");
+                aq_read->frame = f;
+                aq_read->timestamp_us = received_us;
                 uint8_t cs = f.data[0];
                 if (cs == 0x80U) aq_read->aborted = true;
                 else if (write) {
@@ -422,12 +517,7 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
                 } else if (cs == 0x40U || cs == 0x41U) {
                     /* Close the unconsumed segmented upload using a client
                      * abort. This frame does not download an object value. */
-                    CanFrame cancel = request;
-                    cancel.data[0] = 0x80U;
-                    cancel.data[4] = 1U;
-                    cancel.data[6] = 4U;
-                    cancel.data[7] = 5U;
-                    if (can_backend_send(&platform.can, &cancel) != CAN_BACKEND_OK)
+                    if (!aq_abort_upload(&request, 0x05040001U, aq_read))
                         return lock("AQ_SDO_CANCEL_TX");
                     aq_read->segmented = true;
                 } else return lock("SDO_WIDTH_OR_TYPE");
@@ -454,8 +544,16 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
             sdo_uncertain=false;
             return NULL;
         }
+        if (aq_read && f.id >= 0x580U && f.id <= 0x67fU) return lock("SDO_CORRELATION");
         e = aq_read ? aq_observe(o, &f) : observe(o, &f);
         if (e) return lock(e);
+    }
+    if (aq_read) {
+        aq_read->timed_out = true;
+        if (!write && aq_optional_metadata(index, sub))
+            return aq_recover_upload_timeout(o, &request, index, sub, aq_read);
+        if (!platform.transport_clean()) return lock("TRANSPORT");
+        if (!fresh(o)) return lock("HEARTBEAT_STALE");
     }
     // A clean, read-only route probe may time out. No download is retried.
     if (route_probe && platform.transport_clean() && fresh(o)) {
@@ -538,6 +636,7 @@ static void aq_poll(void)
         }
         const char *e = rc == CAN_BACKEND_OK ? aq_observe(&aq.obs, &f) : "AQ_RX_BACKEND";
         if (rc == CAN_BACKEND_OK && f.id >= 0x580U && f.id <= 0x67fU) {
+            if (aq_late_upload(&aq.obs, &f)) continue;
             sdo_uncertain = true;
             e = "UNSOLICITED_SDO";
         }
@@ -606,8 +705,10 @@ void motor_service_aq_close(void)
 
 const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *result)
 {
-    if (!aq.open || aq.active) return "AQ_READ_STATE";
+    if (!result) return "AQ_OBJECT";
+    *result = (MotorAqRead){0};
     if (lock_reason) return locked_response;
+    if (!aq.open || aq.active) return "AQ_READ_STATE";
     /* Inputs are read-only and bounded to the qualification object list. */
     bool allowed = (sub == 0 && (index == 0x1000U || index == 0x1008U ||
         index == 0x1009U || index == 0x100aU || index == 0x1017U ||
@@ -619,8 +720,11 @@ const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *resu
         ((index == 0x60f9U || index == 0x60fbU) && (sub == 1U || sub == 2U)) ||
         (index >= 0x1800U && index <= 0x1803U && sub <= 6U) ||
         (index >= 0x1a00U && index <= 0x1a03U && sub <= 64U);
-    if (!allowed || !result) return "AQ_OBJECT";
-    *result = (MotorAqRead){0};
+    if (!allowed) return "AQ_OBJECT";
+    if (aq_retired(aq.obs.response_node, index, sub)) {
+        result->retired = true;
+        return NULL;
+    }
     uint32_t value = 0;
     return exchange_sub_full(&aq.obs,index,sub,0,false,&value,false,false,result);
 }

@@ -5,13 +5,14 @@ import pytest
 
 from robot_studio.acquisition import (
     Frame, decode_status, export, frame_row, plan_capture, pdo_maps, pull_frames, quality_for,
-    sdo_record,
+    run, sdo_diagnostic, sdo_record, survey,
 )
-from robot_studio.communication.protocol import ProtocolError
+from robot_studio.communication.connection import Completion
+from robot_studio.communication.protocol import DeviceError, ProtocolError
 
 
-def upload(cs, index, data, timestamp=2**32 + 50, status="EXPEDITED", width=2):
-    payload = bytes((cs,)) + index.to_bytes(2, "little") + b"\0" + data
+def upload(cs, index, data, timestamp=2**32 + 50, status="EXPEDITED", width=2, sub=0):
+    payload = bytes((cs,)) + index.to_bytes(2, "little") + bytes((sub,)) + data
     return ["AQ_SDO", "0", str(timestamp), "1413", "8", payload.hex(), str(width), status]
 
 
@@ -110,3 +111,97 @@ def test_partial_pull_and_export(tmp_path):
     assert quality["timer_test"]["restoration"] == "VERIFIED"
     assert quality["mcu_capture_dropped_minimum"] == 1
     assert quality["host_buffer_overflows"] is None
+
+
+def test_survey_prioritizes_feedback_and_keeps_optional_outcomes(tmp_path):
+    records = {}
+
+    def read(index, sub, record):
+        record["request_id"] = "91"
+        if index == 0x1008:
+            sdo_diagnostic(f"AQ_SDO_CAN,3,90,before,ack=999", record)
+            assert record["can_before"] is None
+            sdo_diagnostic(f"AQ_SDO_CAN,3,91,before,tec=5,ack=12", record)
+            sdo_diagnostic(f"AQ_SDO_CAN,3,91,after,tec=5,ack=12", record)
+            sdo_diagnostic(f"AQ_SDO_TRACE,3,91,{index},0,10,0,260010,1,-1,84148224,TIMED_OUT", record)
+            return ["AQ_TIMEOUT", "RECOVERED"]
+        if index == 0x1009:
+            return upload(0x80, index, b"\0\0\x02\x06", status="ABORT", width=-1)
+        if index == 0x100A:
+            return upload(0x41, index, b"\x12\0\0\0", status="SEGMENTED", width=-1)
+        return upload(0x4F, index, b"\0" * 4, width=1, sub=sub)
+
+    survey(read, 5, records)
+    assert list(records)[:5] == [(i, 0) for i in (0x6064, 0x606C, 0x6078, 0x6079, 0x1800)]
+    assert list(records)[-3:] == [(i, 0) for i in (0x1008, 0x1009, 0x100A)]
+    timed_out = records[0x1008, 0]
+    assert timed_out["result"] == "timed_out" and timed_out["timed_out"]
+    assert timed_out["mcu_request_us"] == 10 and timed_out["mcu_response_us"] is None
+    assert timed_out["late_response_us"] == 260010 and timed_out["client_abort_code"] == 0x05040000
+    assert timed_out["can_before"] == timed_out["can_after"] == {"tec": "5", "ack": "12"}
+    assert records[0x1009, 0]["result"] == "unsupported"
+    assert records[0x100A, 0]["result"] == "segmented_not_decoded"
+    export(tmp_path, 5, records, [], [], [], {}, {})
+    raw = [json.loads(line) for line in (tmp_path / "raw_traffic.jsonl").read_text().splitlines()]
+    assert timed_out in raw
+
+
+@pytest.mark.parametrize("lost_link", [False, True])
+def test_cli_keeps_failed_mandatory_request_and_diagnostics(monkeypatch, tmp_path, lost_link):
+    class Link:
+        pending = False
+        connected = True
+        capabilities = {"AQ1"}
+
+        def __init__(self, log):
+            self.log = log
+
+        def connect(self, port):
+            self.response = Completion(None)
+
+        def request(self, command, parser, timeout):
+            message = command(17)
+            self.log("> " + message)
+            if message.startswith("AQ_OPEN"):
+                self.response = Completion(parser("STUDIO,3,17,AQ_OK", 17))
+                return
+            _, _, idx, sub = message.split(",")
+            self.log("AQ_SDO_CAN,3,17,before,tec=4,ack=10")
+            if int(idx) == 0x6064:
+                self.log(f"AQ_SDO_TRACE,3,17,{idx},{sub},20,30,0,0,-1,0,EXPEDITED")
+                parts = upload(0x43, int(idx), b"\x64\0\0\0", timestamp=30, width=4)
+                self.response = Completion(parser("STUDIO,3,17," + ",".join(parts), 17))
+                return
+            assert int(idx) == 0x606C
+            if lost_link:
+                self.response = OSError("Serial device disconnected")
+            else:
+                self.log("AQ_SDO_CAN,3,17,after,tec=6,ack=12")
+                self.log(f"AQ_SDO_TRACE,3,17,{idx},{sub},512,0,0,1,-1,0,SDO_TIMEOUT")
+                self.response = DeviceError("SDO_TIMEOUT")
+
+        def poll(self):
+            if isinstance(self.response, Exception):
+                raise self.response
+            return self.response
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("robot_studio.acquisition.Connection", Link)
+    output = tmp_path / "run"
+    assert run("COM7", 5, output) == 1
+    first, failed = json.loads((output / "motor_metadata.json").read_text())["objects"]
+    assert first["result"] == "returned" and first["mcu_response_us"] == 30
+    assert failed["index"] == 0x606C and failed["subindex"] == 0
+    assert failed["host_request_monotonic_s"] > 0 and failed["mcu_response_us"] is None
+    assert failed["can_before"] == {"tec": "4", "ack": "10"}
+    if lost_link:
+        assert failed["result"] == "failed" and failed["timed_out"] is None
+        assert failed["can_after"] is None and failed["mcu_request_us"] is None
+    else:
+        assert failed["result"] == "timed_out" and failed["timed_out"]
+        assert failed["can_after"] == {"tec": "6", "ack": "12"} and failed["mcu_request_us"] == 512
+    with (output / "dataset.csv").open(newline="") as file:
+        row, = csv.DictReader(file)
+    assert row["position_raw"] == "100"

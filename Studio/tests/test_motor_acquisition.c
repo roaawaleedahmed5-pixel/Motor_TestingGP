@@ -11,6 +11,10 @@ static bool inhibit = true, fail_restore, drop_transport, refuse_timer, emcy;
 static CanFrame reply;
 static MotorAqFrame capture_storage[MOTOR_AQ_CAPACITY];
 static bool reply_pending;
+static bool suppress_heartbeat, fail_cancel, inject_next;
+static uint16_t missing_index;
+static int64_t late_at_us, transport_loss_at_us;
+static unsigned upload_requests;
 
 static int64_t now_us(void) { return clock_us; }
 static bool clean(void) { return !drop_transport; }
@@ -21,15 +25,19 @@ static void wait_step(void) { clock_us += 1000; }
 
 static CanBackendResult receive_timed(CanFrame *frame, int64_t *time)
 {
-    if (drop_transport) return CAN_BACKEND_ERROR;
+    if (drop_transport || (transport_loss_at_us && clock_us >= transport_loss_at_us))
+        return CAN_BACKEND_ERROR;
     *time = clock_us;
-    if (reply_pending) {
+    if (late_at_us && clock_us >= late_at_us) {
+        *frame = (CanFrame){.id=0x585,.dlc=8,.data={0x41,0x08,0x10,0,12}};
+        late_at_us = 0;
+    } else if (reply_pending) {
         *frame = reply;
         reply_pending = false;
     } else if (emcy) {
         *frame = (CanFrame){.id=0x85,.dlc=8};
         emcy = false;
-    } else if (clock_us >= next_heartbeat) {
+    } else if (!suppress_heartbeat && clock_us >= next_heartbeat) {
         *frame = (CanFrame){.id=0x705,.dlc=1,.data={5}};
         next_heartbeat += 100000;
     } else if (frames_pending) {
@@ -56,10 +64,11 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     memcpy(&reply.data[1],&frame->data[1],3);
     reply_pending = true;
     if (frame->data[0] == 0x80U) {
-        assert(index == 0x100a && frame->data[4] == 1 && frame->data[6] == 4);
+        assert((index == 0x100a || index == 0x1008) && frame->data[6] == 4);
+        assert(frame->data[4] == (index == 0x100a ? 1 : 0) && frame->data[7] == 5);
         reply_pending = false;
         ++cancel_requests;
-        return CAN_BACKEND_OK;
+        return fail_cancel ? CAN_BACKEND_ERROR : CAN_BACKEND_OK;
     }
     if (frame->data[0] == 0x2BU) {
         assert((index == 0x1800U || index == 0x1802U) && frame->data[3] == 5U);
@@ -75,9 +84,19 @@ static CanBackendResult send(void *context, const CanFrame *frame)
         return CAN_BACKEND_OK;
     }
     assert(frame->data[0] == 0x40U);
+    ++upload_requests;
+    if (index == missing_index) {
+        reply_pending = false;
+        return CAN_BACKEND_OK;
+    }
+    if (inject_next) {
+        late_at_us = clock_us;
+        inject_next = false;
+    }
     reply.data[0] = 0x4bU;
     switch (index) {
     case 0x100a: reply.data[0] = 0x41U; value = 9; break;
+    case 0x6064: reply.data[0] = 0x43U; value = 12345; break;
     case 0x606c: reply.data[0] = (uint8_t)(0x43U | (4U-velocity_width)*4U);
                  value = velocity_bits; break;
     case 0x2612: reply.data[0] = 0x80U; value = 0x06020000; break;
@@ -97,9 +116,56 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     return CAN_BACKEND_OK;
 }
 
+static void test_discovery(const char *scenario)
+{
+    MotorAqRead record;
+    missing_index = 0x1008;
+    if (!strcmp(scenario,"late")) {
+        late_at_us = clock_us + 260000;
+        assert(!motor_service_aq_read(0x1008,0,&record));
+        assert(record.timed_out && !record.timestamp_us && record.request_us > 0);
+        assert(record.late_response_us == record.request_us + 260000);
+        assert(record.client_abort_code == 0x05040000U && cancel_requests == 1);
+        unsigned submitted = upload_requests;
+        assert(!motor_service_aq_read(0x1008,0,&record) && record.retired);
+        assert(upload_requests == submitted && !record.request_us);
+        inject_next = true;
+        assert(!motor_service_aq_read(0x6064,0,&record));
+        assert(record.size == 4U && record.frame.data[1] == 0x64 &&
+            record.frame.data[4] == 0x39 && !record.timed_out);
+        assert(cancel_requests == 1 && writes == 0 && upload_requests == submitted + 1U);
+        /* The same tuple is never retried, including after closing/reopening AQ. */
+        motor_service_aq_close();
+        assert(!motor_service_aq_open(5));
+        assert(!motor_service_aq_read(0x1008,0,&record) && record.retired);
+        return;
+    }
+
+    const char *reason = "SDO_TIMEOUT";
+    if (!strcmp(scenario,"mandatory")) missing_index = 0x6064;
+    else if (!strcmp(scenario,"heartbeat")) {
+        suppress_heartbeat = true;
+        clock_us += 1300000;
+        reason = "HEARTBEAT_STALE";
+    } else if (!strcmp(scenario,"cancel")) {
+        fail_cancel = true;
+        reason = "AQ_SDO_CANCEL_TX";
+    } else {
+        assert(!strcmp(scenario,"disconnected"));
+        transport_loss_at_us = clock_us + 20000;
+        reason = "SDO_RX";
+    }
+    assert(!strcmp(motor_service_aq_read(missing_index,0,&record),reason));
+    assert(record.request_us > 0 && !record.timestamp_us && !record.client_abort_code);
+    assert(record.timed_out == !transport_loss_at_us);
+    assert(cancel_requests == (fail_cancel ? 1U : 0U));
+    assert(!strncmp(motor_service_aq_read(0x606c,0,&record),"LOCKED_",7));
+    assert(!strncmp(motor_service_aq_open(5),"LOCKED_",7));
+    assert(upload_requests == 1U && writes == 0);
+}
+
 int main(int argc, char **argv)
 {
-    (void)argv;
     CanBackend can = {.send=send,.receive=receive};
     MotorServicePlatform platform = {
         .can=can,.prepare_detection=prepare,.transport_clean=clean,.report_transport=report,
@@ -109,11 +175,16 @@ int main(int argc, char **argv)
     assert(motor_service_aq_open(5));
     assert(motor_service_aq_enable(capture_storage,MOTOR_AQ_CAPACITY));
     assert(!motor_service_aq_open(5));
+    if (argc > 1 && strcmp(argv[1],"transport")) {
+        test_discovery(argv[1]);
+        return 0;
+    }
     MotorAqRead r;
     assert(!motor_service_aq_read(0x606c,0,&r) && r.size_known && r.size == 3 &&
         r.frame.data[6] == 0xf0);
     assert(!motor_service_aq_read(0x2612,0,&r) && r.aborted && r.frame.data[7] == 6);
     assert(!motor_service_aq_read(0x100a,0,&r) && r.segmented && cancel_requests == 1);
+    assert(r.client_abort_code == 0x05040001U && !r.timed_out);
     assert(motor_service_aq_read(0x6040,1,&r));
     assert(motor_service_aq_start(500,400,2000,0,0));
     inhibit = false;

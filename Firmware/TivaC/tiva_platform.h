@@ -16,4 +16,7 @@ bool tiva_uart_tx_enqueue_optional(const char *line);
 void tiva_uart_tx_poll(void);
 MotorServicePlatform tiva_platform_init(void);
 
+/* Correlated snapshots for AQ discovery outside live motion. */
+void tiva_report_aq_sdo_can(uint32_t request_id, const char *phase);
+
 #endif

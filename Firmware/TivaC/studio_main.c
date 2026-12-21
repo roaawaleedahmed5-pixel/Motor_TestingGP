@@ -112,6 +112,30 @@ static void aq_frame_reply(uint32_t id, const char *kind, unsigned seq,
     aq_reply(id,kind,line);
 }
 
+static void aq_read_reply(uint32_t id, uint16_t index, uint8_t sub)
+{
+    MotorAqRead reply;
+    tiva_report_aq_sdo_can(id,"before");
+    const char *error = motor_service_aq_read(index,sub,&reply);
+    tiva_report_aq_sdo_can(id,"after");
+    const char *result = reply.aborted ? "ABORT" : reply.segmented ? "SEGMENTED" :
+        reply.size_known ? "EXPEDITED" : "UNKNOWN_SIZE";
+    int64_t abort = -1;
+    if (reply.aborted) {
+        const uint8_t *d = reply.frame.data;
+        abort = d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+    }
+    printf("AQ_SDO_TRACE,3,%" PRIu32 ",%u,%u,%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%s\n",
+        id,(unsigned)index,(unsigned)sub,(long long)reply.request_us,(long long)reply.timestamp_us,
+        (long long)reply.late_response_us,(unsigned)reply.timed_out,(long long)abort,
+        reply.client_abort_code,error?error:reply.retired?"RETIRED":reply.timed_out?"TIMED_OUT":result);
+    if (error) aq_reply(id,"ERR",error);
+    else if (reply.timed_out || reply.retired)
+        aq_reply(id,"AQ_TIMEOUT",reply.retired?"RETIRED":"RECOVERED");
+    else aq_frame_reply(id,"AQ_SDO",0U,reply.timestamp_us,&reply.frame,
+                        reply.size_known ? (int)reply.size : -1,result);
+}
+
 static bool acquisition_command(const char *verb, unsigned length, uint32_t id, const char *p)
 {
     if (length < 3 || memcmp(verb,"AQ_",3)) {
@@ -147,15 +171,8 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
              (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p)
         error = d == 1U ? motor_service_aq_start(a,b,c,slot,timer) : "AQ_INHIBITION_REQUIRED";
     else if (AQ_VERB("AQ_READ") && aq_arg(&p,&a,65535) && aq_arg(&p,&b,255) && !*p) {
-        MotorAqRead reply;
-        error = motor_service_aq_read((uint16_t)a,(uint8_t)b,&reply);
-        if (!error) {
-            aq_frame_reply(id,"AQ_SDO",0U,reply.timestamp_us,&reply.frame,
-                reply.size_known ? (int)reply.size : -1,
-                reply.aborted ? "ABORT" : reply.segmented ? "SEGMENTED" :
-                reply.size_known ? "EXPEDITED" : "UNKNOWN_SIZE");
-            return true;
-        }
+        aq_read_reply(id,(uint16_t)a,(uint8_t)b);
+        return true;
     } else if (AQ_VERB("AQ_FRAME") && aq_arg(&p,&a,MOTOR_AQ_CAPACITY-1U) && !*p) {
         CanFrame frame;
         int64_t received_us;

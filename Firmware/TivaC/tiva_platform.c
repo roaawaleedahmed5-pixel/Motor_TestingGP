@@ -509,9 +509,9 @@ static bool tiva_transport_clean(void)
     return poll_status(NULL) && !rx_overrun;
 }
 
-static void tiva_report_transport(void)
+static void print_transport_fields(void)
 {
-    printf("TIVA_CAN_STATUS,ready=%u,fault=%u,reason=%s,sts=%02X,err=%04X,tec=%u,rec=%u,"
+    printf("ready=%u,fault=%u,reason=%s,sts=%02X,err=%04X,tec=%u,rec=%u,"
            "peak_tec=%u,peak_rec=%u,tx_ok=%u,tx_att=%u,rx_hw=%u,ack=%u,bit1=%u,bit0=%u,stuff=%u,form=%u,crc=%u,rx_overrun=%u\n",
         (unsigned)can_ready, (unsigned)transport_fault, fault_reason,
         (unsigned)last_sts, (unsigned)last_err,
@@ -519,6 +519,19 @@ static void tiva_report_transport(void)
         peak_tec, peak_rec, tx_successes, tx_attempts, rx_high_water,
         lec_cnt[3], lec_cnt[4], lec_cnt[5], lec_cnt[1], lec_cnt[2], lec_cnt[6], (unsigned)rx_overrun);
     fflush(stdout);
+}
+
+static void tiva_report_transport(void)
+{
+    fputs("TIVA_CAN_STATUS,",stdout);
+    print_transport_fields();
+}
+
+void tiva_report_aq_sdo_can(uint32_t request_id, const char *phase)
+{
+    if (can_ready) (void)poll_status(NULL);
+    printf("AQ_SDO_CAN,3,%" PRIu32 ",%s,",request_id,phase);
+    print_transport_fields();
 }
 
 static const char *tiva_recover_transport(void)

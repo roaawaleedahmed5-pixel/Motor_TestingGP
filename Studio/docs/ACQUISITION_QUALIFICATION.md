@@ -55,3 +55,23 @@ measurement windows place zero acquisition-frame traffic on UART until
 retrieval. Buffer-full drop count is a lower bound because the window ends
 on the first missed frame. Missing assessment slots can reflect a slow drive
 publisher, missing mappings or transport loss. Logs report these separately.
+
+### Discovery timeout diagnostics
+
+Discovery reads essential feedback and PDO/configuration before optional
+metadata. Each discovery upload has a record in `motor_metadata.json` and
+`raw_traffic.jsonl`, including index and subindex, request and available
+response timestamps, timeout disposition, abort codes and bracketed
+`TIVA_CAN_STATUS` fields. MCU request time marks submission to the CAN backend.
+If the host loses the serial link before a field arrives, the export leaves it
+unknown and keeps the command and any diagnostics already received.
+
+After a 250 ms timeout on optional metadata, the controller can continue only
+if the CAN channel and heartbeat remain healthy. It sends the indexed CANopen
+client abort for timeout and drains for a bounded 50 ms. It retires the exact
+node, index and subindex for the rest of the MCU boot so delayed initiation or
+abort frames cannot satisfy a later read. Required reads, unexpected responses,
+and failed abort transmissions retain the normal fault handling. Absent-object
+aborts, timeouts and segmented responses with no decoded value are recorded
+separately.
+[CANopenNode SDO abort codes](https://github.com/CANopenNode/CANopenNode/blob/master/301/CO_SDOserver.h)

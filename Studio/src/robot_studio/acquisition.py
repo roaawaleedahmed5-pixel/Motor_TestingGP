@@ -42,14 +42,20 @@ CANDIDATE_BITS = {
     0x6041: {"manual": 16, "eds": 16},
     0x260E: {"manual": 16},
 }
-OBJECTS = (
-    *((i, 0) for i in (0x1000, 0x1008, 0x1009, 0x100A, *SIGNALS, 0x6040,
-                       0x260A, 0x260B, 0x6081, 0x6083, 0x1017)),
-    *((0x1018, s) for s in range(5)),
-    *((i, s) for i in (0x60F9, 0x60FB) for s in (1, 2)),
-    (0x1016, 0),
-    *((i, s) for i in range(0x1800, 0x1804) for s in (0, 1, 2, 3, 5, 6)),
-    *((i, 0) for i in range(0x1A00, 0x1A04)),
+OBJECT_GROUPS = (
+    ("essential_feedback", tuple((i, 0) for i in (0x6064, 0x606C, 0x6078, 0x6079))),
+    ("acquisition_configuration", (
+        *((i, s) for i in range(0x1800, 0x1804) for s in (0, 1, 2, 3, 5, 6)),
+        *((i, 0) for i in range(0x1A00, 0x1A04)),
+        *((i, 0) for i in (0x6040, 0x6041, 0x2613, 0x260E, 0x2612, 0x6081, 0x6083, 0x1017)),
+        (0x1016, 0),
+    )),
+    ("optional_metadata", (
+        *((i, 0) for i in (0x1000, 0x260A, 0x260B)),
+        *((0x1018, s) for s in range(5)),
+        *((i, s) for i in (0x60F9, 0x60FB) for s in (1, 2)),
+        *((i, 0) for i in (0x1008, 0x1009, 0x100A)),
+    )),
 )
 
 
@@ -114,19 +120,77 @@ def sdo_record(parts, node, index, sub):
     }
 
 
-def survey(request, node, records):
-    def read(index, sub):
-        record = sdo_record(request("AQ_READ", index, sub), node, index, sub)
-        records[index, sub] = record
-        return record
+def sdo_diagnostic(line, record):
+    """Attach only messages for the outstanding AQ_READ request."""
+    fields = line.split(",")
+    if len(fields) < 4 or fields[1:3] != ["3", record.get("request_id")]:
+        return
+    if fields[0] == "AQ_SDO_CAN" and fields[3] in ("before", "after"):
+        record["can_" + fields[3]] = dict(
+            field.split("=", 1) for field in fields[4:] if "=" in field)
+    if fields[0] == "AQ_SDO_TRACE":
+        if len(fields) != 12:
+            raise ProtocolError("Invalid SDO diagnostic")
+        index, sub, request_us, response_us, late_us, timeout, abort, client_abort = map(int, fields[3:11])
+        if ((index, sub) != (record["index"], record["subindex"]) or timeout not in (0, 1)
+                or not all(0 <= t < 2**63 for t in (request_us, response_us, late_us))
+                or not -1 <= abort <= 0xFFFFFFFF or not 0 <= client_abort <= 0xFFFFFFFF):
+            raise ProtocolError("Invalid SDO diagnostic correlation or value")
+        record.update(
+            mcu_request_us=request_us or None, mcu_response_us=response_us or None,
+            late_response_us=late_us or None, timed_out=bool(timeout),
+            abort_code=abort if abort >= 0 else None, client_abort_code=client_abort or None,
+            firmware_result=fields[11],
+        )
 
-    for index, sub in OBJECTS:
-        record = read(index, sub)
-        count = record["value_unsigned"] if record["returned_size"] == 1 else None
-        if sub == 0 and count is not None and (index == 0x1016 or 0x1A00 <= index <= 0x1A03):
-            limit = 8 if index == 0x1016 else 64
-            for entry in range(1, min(count, limit) + 1):
-                read(index, entry)
+
+def survey(read_request, node, records):
+    def read(category, index, sub):
+        record = {
+            "index": index, "subindex": sub, "category": category, "source": "SDO",
+            "result": "attempted", "availability": "unknown", "returned_size": None,
+            "value_unsigned": None, "abort_code": None, "client_abort_code": None,
+            "host_request_monotonic_s": None, "mcu_request_us": None, "mcu_response_us": None,
+            "late_response_us": None, "timed_out": None, "can_before": None, "can_after": None,
+        }
+        records[index, sub] = record
+        try:
+            parts = read_request(index, sub, record)
+            if parts in (["AQ_TIMEOUT", "RECOVERED"], ["AQ_TIMEOUT", "RETIRED"]):
+                if category != "optional_metadata":
+                    raise ProtocolError("Unexpected timeout recovery for a required SDO read")
+                recovered = parts[1] == "RECOVERED"
+                if record.get("firmware_result") != ("TIMED_OUT" if recovered else "RETIRED"):
+                    raise ProtocolError("Missing correlated optional timeout diagnostic")
+                record["result"] = "timed_out" if recovered else "previous_timeout"
+                return record
+            returned = sdo_record(parts, node, index, sub)
+            record.update(returned)
+            record["mcu_response_us"] = returned["timestamp_us"]
+            record["timed_out"] = False
+            record["result"] = {
+                "object_absent": "unsupported",
+                "initial_response_only": "segmented_not_decoded",
+            }.get(returned["availability"], returned["availability"])
+            return record
+        except (OSError, ValueError, KeyboardInterrupt) as exc:
+            record["error"] = str(exc) or type(exc).__name__
+            if isinstance(exc, DeviceError) and str(exc) == "SDO_TIMEOUT":
+                record.update(result="timed_out", timed_out=True)
+            elif isinstance(exc, TimeoutError):
+                record["result"] = "host_timeout"
+            else:
+                record["result"] = "failed"
+            raise
+
+    for category, objects in OBJECT_GROUPS:
+        for index, sub in objects:
+            record = read(category, index, sub)
+            count = record["value_unsigned"] if record["returned_size"] == 1 else None
+            if sub == 0 and count is not None and (index == 0x1016 or 0x1A00 <= index <= 0x1A03):
+                limit = 8 if index == 0x1016 else 64
+                for entry in range(1, min(count, limit) + 1):
+                    read(category, index, entry)
 
 
 def read_value(records, idx, sub, width):
@@ -301,7 +365,8 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
             quality["observed_can_occupancy_upper_estimate"] = sum(
                 47 + 8 * len(f.data) + (33 + 8 * len(f.data)) // 4 for f in frames) / duration
     else:
-        ordered = sorted(objects.values(), key=lambda record: record["timestamp_us"])
+        responses = (record for record in objects.values() if "data_hex" in record)
+        ordered = sorted(responses, key=lambda record: record["timestamp_us"])
         if ordered:
             origin = ordered[0]["timestamp_us"]
             for seq, record in enumerate(ordered):
@@ -371,11 +436,17 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
     output.mkdir(parents=True, exist_ok=False)
     objects, frames, commands, events, diagnostics, quality = {}, [], [], [], {}, {}
     active_diagnostic = None
+    active_sdo = None
     capture_started = False
 
     def log(line):
         if line.startswith("> "):
-            commands.append(dict(host_monotonic_s=time.monotonic(), command=line[2:]))
+            sent = time.monotonic()
+            commands.append(dict(host_monotonic_s=sent, command=line[2:]))
+            if active_sdo is not None and line.startswith("> AQ_READ,"):
+                active_sdo.update(request_id=line.split(",")[1], host_request_monotonic_s=sent)
+        elif active_sdo is not None and line.startswith(("AQ_SDO_CAN,", "AQ_SDO_TRACE,")):
+            sdo_diagnostic(line, active_sdo)
         if active_diagnostic and line.startswith("TIVA_CAN_STATUS,"):
             diagnostics[active_diagnostic] = dict(
                 field.split("=", 1) for field in line.split(",")[1:] if "=" in field)
@@ -395,6 +466,14 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             lambda line, ident: _response_parts(line, ident)[3:], 5)
         return wait_response()
 
+    def read_request(index, sub, record):
+        nonlocal active_sdo
+        active_sdo = record
+        try:
+            return request("AQ_READ", index, sub)
+        finally:
+            active_sdo = None
+
     def expect_ok(verb, *args):
         if request(verb, *args) != ["AQ_OK"]:
             raise ProtocolError("Unexpected qualification response")
@@ -405,7 +484,7 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         if "AQ1" not in connection.capabilities:
             raise ProtocolError("Connected firmware did not advertise AQ1")
         expect_ok("AQ_OPEN", node)
-        survey(request, node, objects)
+        survey(read_request, node, objects)
         if capture:
             quality.update(plan_capture(rate, duration_ms, objects, timer))
             quality["requested_timer_test"] = list(timer) if timer else None
