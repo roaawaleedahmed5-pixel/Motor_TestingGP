@@ -15,6 +15,9 @@ from .communication.connection import Connection
 from .communication.protocol import DeviceError, ProtocolError, _response_parts
 
 RATES = (10, 50, 100, 200, 500)
+HYBRID_RATES = (10, 50, 100)
+HYBRID_OBJECTS = (0x6078, 0x6079, 0x2613)
+HYBRID_NAMES = ("position", "velocity", "current", "voltage", "pwm")
 CAPACITY = 256
 UART_BAUD = 115200
 PULL_BYTES = 160  # conservative request/reply allowance, including delimiters
@@ -236,11 +239,21 @@ def pdo_maps(records):
     return {can_id: entries for can_id, entries in result.items() if candidates[can_id] == 1}
 
 
-def plan_capture(rate, duration_ms, records, timer=None):
+def plan_capture(rate, duration_ms, records, timer=None, *, hybrid=False):
     # Keep two nominal slots and fit all anticipated frames plus margin in MCU RAM.
     # Unknown active timers are assessed conservatively at the requested rate.
     if rate not in RATES or not 2000 // rate <= duration_ms <= 2000:
         raise ValueError("Capture duration must cover two nominal slots and be at most 2000 ms")
+    if hybrid and (rate not in HYBRID_RATES or duration_ms % (1000 // rate)):
+        raise ValueError("Hybrid requires 10, 50 or 100 Hz and whole sampling periods")
+    if hybrid:
+        if not any(all(any(i == target and sub == 0 and width in SIGNALS[target][2]
+                           for i, sub, width in entries)
+                       for target in (0x6064, 0x606C))
+                   for entries in pdo_maps(records).values()):
+            raise ValueError("Hybrid requires a verified PDO mapping for position and velocity")
+        if any(read_value(records, index, 0, 2) is None for index in HYBRID_OBJECTS):
+            raise ValueError("Hybrid requires verified two-byte current, voltage and PWM reads")
     planned_fps = 10  # margin for heartbeat and other traffic
     for slot in range(4):
         cob = read_value(records, 0x1800 + slot, 1, 4)
@@ -249,11 +262,16 @@ def plan_capture(rate, duration_ms, records, timer=None):
         interval_ms = (timer[1] if timer and slot == timer[0] - 1
                        else read_value(records, 0x1800 + slot, 5, 2))
         planned_fps += max(rate, (1000 + interval_ms - 1) // interval_ms) if interval_ms else rate
+    # Only RX occupies acquisition RAM. Bus accounting includes all SDO requests.
+    sdo_fps = len(HYBRID_OBJECTS) * rate if hybrid else 0
+    planned_fps += sdo_fps
     if planned_fps > 2200 or (planned_fps * duration_ms + 999) // 1000 + 8 > CAPACITY:
         raise ValueError("Requested window exceeds the bounded CAN capture budget")
     return {
         "rate_hz": rate, "duration_ms": duration_ms, "planned_can_frames_per_second": planned_fps,
-        "planned_can_bit_fraction_upper": planned_fps * 135 / 1_000_000,
+        "planned_can_bit_fraction_upper": (planned_fps + sdo_fps) * 135 / 1_000_000,
+        **({"hybrid": True, "planned_sdo_requests_per_second": sdo_fps,
+            "planned_total_can_frames_per_second": planned_fps + sdo_fps} if hybrid else {}),
         "uart_baud": UART_BAUD, "uart_bytes_per_pull_budget": PULL_BYTES,
         "uart_max_pull_hz": 1 / PULL_INTERVAL,
         "uart_wire_fraction_budget": 0.5,
@@ -275,11 +293,23 @@ def add_signal(row, index, data):
         row[name + "_conversion_status"] = "DOCUMENTED_CANDIDATE"
 
 
-def frame_row(frame, node, start_us, entries):
+def frame_row(frame, node, start_us, entries, *, hybrid=False):
     row = {"sample_index": frame.sequence, "mcu_timestamp_us": frame.timestamp_us,
            "elapsed_s": (frame.timestamp_us - start_us) / 1_000_000,
            "node_id": node, "can_id": frame.can_id, "dlc": len(frame.data),
            "source": "PDO" if entries else "CAN"}
+    if hybrid and frame.can_id == 0x580 + node and len(frame.data) == 8:
+        # Firmware accepted only an exact, timely response to the outstanding
+        # request. Decode only the fixed two-byte hybrid upload allowlist.
+        index = int.from_bytes(frame.data[1:3], "little")
+        if index in HYBRID_OBJECTS and frame.data[3] == 0:
+            row["source"] = "SDO"
+            row["sdo_index"] = index
+            if frame.data[0] == 0x4B:
+                add_signal(row, index, frame.data[4:6])
+            elif frame.data[0] == 0x80:
+                row["sdo_abort_code"] = int.from_bytes(frame.data[4:8], "little")
+        return row
     if entries:
         row["mapping_valid"] = int(sum(width for _, _, width in entries) == len(frame.data))
         if row["mapping_valid"]:
@@ -290,6 +320,46 @@ def frame_row(frame, node, start_us, entries):
                     add_signal(row, index, frame.data[offset:offset + width])
                 offset += width
     return row
+
+
+def hybrid_slots(rows, start_us, rate, duration_ms, node):
+    """One row per requested period, no interpolation or carry-forward.
+    Preserve independent receive times and prefer paired position/velocity PDOs.
+    The raw event dataset remains authoritative for timing/jitter.
+    """
+    period_us = 1_000_000 // rate
+    slots = [
+        {"slot_index": i, "node_id": node, "nominal_time_us": start_us + i * period_us,
+         "elapsed_s": i / rate}
+        for i in range(duration_ms * rate // 1000)
+    ]
+    for r in rows:
+        slot = (r["mcu_timestamp_us"] - start_us) // period_us
+        if not 0 <= slot < len(slots):
+            continue
+        target = slots[slot]
+        if r["source"] == "SDO":
+            names = ("current", "voltage", "pwm")
+        elif r["source"] == "PDO" and r.get("position_valid") and r.get("velocity_valid"):
+            names = ("position", "velocity")
+        else:
+            continue
+        for name in names:
+            if not r.get(name + "_valid"):
+                continue
+            for suffix in ("raw", "raw_bits", "width_bytes", "candidate",
+                           "conversion_status", "time_us", "valid"):
+                key = name + "_" + suffix
+                if key in r:
+                    target[key] = r[key]
+            target[name + "_source"] = r["source"]
+    for slot in slots:
+        for name in HYBRID_NAMES:
+            slot.setdefault(name + "_valid", 0)
+        times = [slot[name + "_time_us"] for name in HYBRID_NAMES if slot[name + "_valid"]]
+        slot["all_signals_valid"] = int(len(times) == len(HYBRID_NAMES))
+        slot["receive_skew_us"] = max(times) - min(times) if len(times) > 1 else None
+    return slots
 
 
 def quality_for(rows, start_us, end_us, rate):
@@ -429,7 +499,8 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
     discovery_responses = [record for record in objects.values() if "data_hex" in record]
     if start_us is not None and end_us is not None:
         maps = pdo_maps(objects)
-        rows = [frame_row(frame, node, start_us, maps.get(frame.can_id)) for frame in frames]
+        rows = [frame_row(frame, node, start_us, maps.get(frame.can_id),
+                          hybrid=quality.get("hybrid", False)) for frame in frames]
         duration = end_us - start_us
         if duration > 0:
             quality.update(quality_for(rows, start_us, end_us, quality["rate_hz"]))
@@ -484,9 +555,36 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
     signal_fields = [name + "_" + key for name, *_ in SIGNALS.values()
                      for key in ("raw", "raw_bits", "width_bytes", "candidate",
                                  "conversion_status", "time_us", "age_us", "valid")]
+    if quality.get("hybrid"):
+        slots = hybrid_slots(rows, start_us, quality["rate_hz"], quality["duration_ms"], node) if start_us is not None else []
+        # Full requested window includes slots never reached after a fault.
+        # Raw row counts and actual observed duration still live in quality.signals.
+        quality["hybrid_requested_slots"] = quality["duration_ms"] * quality["rate_hz"] // 1000
+        quality["hybrid_valid_slots"] = {name: sum(row[name + "_valid"] for row in slots)
+                                         for name in HYBRID_NAMES}
+        quality["hybrid_missing_slots"] = {
+            name: quality["hybrid_requested_slots"] - valid
+            for name, valid in quality["hybrid_valid_slots"].items()}
+        quality["hybrid_complete_slots"] = sum(row["all_signals_valid"] for row in slots)
+        quality["hybrid_complete_data"] = bool(slots and all(row["all_signals_valid"] for row in slots)
+                                                and quality.get("terminal_reason") == "COMPLETE"
+                                                and gap == 0 and quality.get("mcu_capture_dropped_minimum") == 0)
+        quality["hybrid_signal_quality"] = quality_for(
+            [{**row, "mcu_timestamp_us": row["nominal_time_us"]} for row in slots],
+            start_us, start_us + quality["duration_ms"] * 1000, quality["rate_hz"]
+        ).get("signals", {}) if slots else {}
+        quality["hybrid_max_slot_skew_us"] = max((row["receive_skew_us"] for row in slots
+                                                  if row["receive_skew_us"] is not None), default=None)
+        slot_fields = [name + "_" + key for name in HYBRID_NAMES
+                       for key in ("raw", "raw_bits", "width_bytes", "candidate",
+                                   "conversion_status", "time_us", "source", "valid")]
+        write_csv(output / "hybrid_samples.csv",
+                  ["slot_index", "node_id", "nominal_time_us", "elapsed_s",
+                   *slot_fields, "all_signals_valid", "receive_skew_us"], slots)
     write_csv(output / "dataset.csv", [
         "sample_index", "node_id", "mcu_timestamp_us", "elapsed_s", "can_id", "dlc", "source",
-        "mapping_valid", *signal_fields, "terminal_tec", "terminal_rec", "controller_ack_delta",
+        "mapping_valid", *(["sdo_index", "sdo_abort_code"] if quality.get("hybrid") else []),
+        *signal_fields, "terminal_tec", "terminal_rec", "controller_ack_delta",
         "mcu_capture_dropped_minimum", "transport_missing_expected_frames"], rows)
     write_csv(output / "commands.csv", ["host_monotonic_s", "command"], commands)
     write_csv(output / "events.csv", ["event", "detail"],
@@ -510,7 +608,9 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
 
 
 def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=None,
-        prepare_disable=False, torque_inhibited=False):
+        prepare_disable=False, torque_inhibited=False, hybrid=False):
+    if hybrid and (not capture or not torque_inhibited):
+        raise ValueError("Hybrid requires capture and independent torque inhibition")
     if prepare_disable and (not capture or not torque_inhibited):
         raise ValueError("Guarded disable requires capture and independent torque inhibition")
     output.mkdir(parents=True, exist_ok=False)
@@ -618,10 +718,13 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
         wait_response()
         if "AQ1" not in connection.capabilities:
             raise ProtocolError("Connected firmware did not advertise AQ1")
+        if hybrid:
+            # Fail before any guarded disable or timer writes on old firmware.
+            expect_ok("AQ_HYBRID_INFO")
         expect_ok("AQ_OPEN", node)
         survey(read_request, node, objects)
         if capture:
-            quality.update(plan_capture(rate, duration_ms, objects, timer))
+            quality.update(plan_capture(rate, duration_ms, objects, timer, hybrid=hybrid))
             quality["requested_timer_test"] = list(timer) if timer else None
             if prepare_disable:
                 disable_trace = {"transactions": []}
@@ -641,7 +744,7 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             active_diagnostic = "before"
             expect_ok("AQ_DIAG")
             try:
-                expect_ok("AQ_START", rate, duration_ms, quality["planned_can_frames_per_second"],
+                expect_ok("AQ_HYBRID" if hybrid else "AQ_START", rate, duration_ms, quality["planned_can_frames_per_second"],
                           1, *(timer or ()))
             except DeviceError as exc:
                 reason = str(exc)
@@ -675,6 +778,15 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             if quality["terminal_reason"] != "COMPLETE":
                 raise ProtocolError(quality["terminal_reason"])
         expect_ok("AQ_CLOSE")
+        if hybrid:
+            maps = pdo_maps(objects)
+            rows = [frame_row(f, node, quality["started_us"], maps.get(f.can_id), hybrid=True)
+                    for f in frames]
+            slots = hybrid_slots(rows, quality["started_us"], rate, duration_ms, node)
+            if (not slots or not all(r["all_signals_valid"] for r in slots)
+                    or quality["mcu_frame_count"] != len(frames)
+                    or quality["mcu_capture_dropped_minimum"]):
+                raise ProtocolError("HYBRID_INCOMPLETE_DATA")
         return 0
     except KeyboardInterrupt:
         events.append(("partial", "operator interrupted qualification"))
@@ -708,6 +820,8 @@ def main(argv=None):
     parser.add_argument("--node", type=int, default=5, choices=range(1, 127), metavar="1..126")
     parser.add_argument("--output", type=Path, required=True, help="New output directory")
     parser.add_argument("--capture", action="store_true", help="Record a stationary PDO window")
+    parser.add_argument("--hybrid", action="store_true",
+                        help="Add MCU-paced current, voltage and PWM reads to stationary PDO capture")
     parser.add_argument("--torque-inhibited", action="store_true",
                         help="Confirm independent physical torque inhibition")
     parser.add_argument("--prepare-disable", action="store_true",
@@ -717,6 +831,8 @@ def main(argv=None):
     parser.add_argument("--test-timer", nargs=2, type=int, metavar=("TPDO", "MS"),
                         help="Explicitly authorize one temporary timer change on TPDO 1 or 3")
     args = parser.parse_args(argv)
+    if args.hybrid and (not args.capture or args.rate not in HYBRID_RATES):
+        parser.error("--hybrid requires --capture and rate 10, 50 or 100")
     if args.capture and not args.torque_inhibited:
         parser.error("--capture requires independent inhibition confirmed with --torque-inhibited")
     if args.prepare_disable and (not args.capture or not args.torque_inhibited):
@@ -727,7 +843,8 @@ def main(argv=None):
     try:
         return run(args.port, args.node, args.output, capture=args.capture,
                    rate=args.rate, duration_ms=args.duration_ms, timer=args.test_timer,
-                   prepare_disable=args.prepare_disable, torque_inhibited=args.torque_inhibited)
+                   prepare_disable=args.prepare_disable, torque_inhibited=args.torque_inhibited,
+                   hybrid=args.hybrid)
     except OSError as exc:
         parser.exit(1, f"{exc}\n")
 

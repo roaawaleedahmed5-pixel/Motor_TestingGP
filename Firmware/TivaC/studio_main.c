@@ -252,11 +252,15 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
         error = motor_service_aq_open((uint8_t)a);
     } else if (AQ_VERB("AQ_DISABLE") && aq_arg(&p,&a,1) && aq_arg(&p,&b,1) && !*p) {
         error = aq_guarded_disable(id,a == 1U,b == 1U);
-    } else if (AQ_VERB("AQ_START") && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
+    } else if (AQ_VERB("AQ_HYBRID_INFO") && !*p) {
+        error = NULL;
+    } else if ((AQ_VERB("AQ_START") || AQ_VERB("AQ_HYBRID")) && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
              aq_arg(&p,&c,2200) && aq_arg(&p,&d,1) &&
              (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p) {
         aq_preparation_count = aq_preparation_dropped = 0;
-        error = d == 1U ? motor_service_aq_start(a,b,c,slot,timer) : "AQ_INHIBITION_REQUIRED";
+        error = d != 1U ? "AQ_INHIBITION_REQUIRED" :
+            AQ_VERB("AQ_HYBRID") ? motor_service_aq_start_hybrid(a,b,c,slot,timer) :
+            motor_service_aq_start(a,b,c,slot,timer);
     } else if (AQ_VERB("AQ_PREP") && aq_arg(&p,&a,AQ_PREPARATION_CAPACITY-1U) && !*p) {
         if (a < aq_preparation_count) {
             print_preparation("STUDIO",id,a,&aq_preparation[a].step,

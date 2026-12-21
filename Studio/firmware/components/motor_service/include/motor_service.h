@@ -131,6 +131,10 @@ const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *resu
 const char *motor_service_aq_guarded_disable(bool torque_inhibited, bool disable_authorized);
 const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps, unsigned timer_slot,
                                    unsigned timer_ms);
+/* Optional bounded stationary capture of current, voltage and PWM SDOs.
+ * Uses the existing RX buffer, guards and deadline-confirmed CAN owner. */
+const char *motor_service_aq_start_hybrid(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                         unsigned timer_slot, unsigned timer_ms);
 bool motor_service_aq_active(void);
 MotorAqStatus motor_service_aq_status(void);
 bool motor_service_aq_frame(unsigned seq, int64_t *timestamp_us, CanFrame *frame);

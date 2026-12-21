@@ -147,7 +147,15 @@ static struct {
     MotorAqFrame *frames;
     AqUploadKey retired[24];
     unsigned retired_count;
+    /* Stationary hybrid acquisition: one outstanding read, fixed phase per
+     * signal, no extra storage and no retries after an uncertain exchange. */
+    unsigned hybrid_rate, hybrid_next;
+    bool hybrid_pending;
+    int64_t hybrid_sent_us, hybrid_reply_deadline;
 } aq;
+static const uint16_t hybrid_objects[] = {0x6078U, 0x6079U, 0x2613U};
+#define AQ_HYBRID_SIGNALS 3U
+#define AQ_HYBRID_MIN_REPLY_US 1000LL
 
 static void (*aq_preparation_observer)(const MotorAqPreparation *, bool after);
 
@@ -633,34 +641,150 @@ static const char *discover(Observation *o)
 
 static void aq_finish(const char *reason)
 {
+    /* A cancelled or failed transmission may still get a late SDO reply.
+     * Do not send a timer restore or let another mode reuse that channel. */
+    if (aq.hybrid_pending) {
+        aq.hybrid_pending = false;
+        sdo_uncertain = true;
+        lock("AQ_HYBRID_SDO_UNCERTAIN");
+        if (!strcmp(reason,"STOPPED")) reason = "AQ_HYBRID_STOP_PENDING";
+    }
     aq.active = false;
     aq.status.ended_us = now();
+    /* Half-open capture window: retain the last fault-triggering frame even
+     * when a clock read has the same microsecond timestamp. */
+    if (aq.hybrid_rate && aq.status.count &&
+        aq.status.ended_us <= aq.frames[aq.status.count-1U].timestamp_us)
+        aq.status.ended_us = aq.frames[aq.status.count-1U].timestamp_us + 1;
     aq.status.reason = reason;
-    if (aq.restore_pending && aq_restore_timer()) aq.status.reason = "AQ_RESTORE_FAILED";
+    if (aq.restore_pending && aq_restore_timer()) {
+        /* Hybrid preserves the triggering error; timer_restore separately
+         * records unverified restoration. Legacy terminal semantics remain. */
+        if (!aq.hybrid_rate || !strcmp(reason,"COMPLETE") || !strcmp(reason,"STOPPED"))
+            aq.status.reason = "AQ_RESTORE_FAILED";
+    }
+    if (aq.hybrid_rate && lock_reason) aq.open = false;
+}
+
+/* Absolute phase times avoid drift and distribute the three requests
+ * across each sample period (e.g. 0, 3.333, 6.666 ms at 100 Hz). */
+static int64_t aq_hybrid_release(unsigned slot)
+{
+    return aq.status.started_us +
+        (int64_t)slot * 1000000LL / (AQ_HYBRID_SIGNALS * aq.hybrid_rate);
+}
+
+static const char *aq_hybrid_reply(const CanFrame *f, int64_t received_us)
+{
+    if (!aq.hybrid_pending || f->id != 0x580U + aq.obs.response_node ||
+        f->dlc != 8U || received_us < aq.hybrid_sent_us ||
+        received_us >= aq.hybrid_reply_deadline)
+        return "AQ_HYBRID_CORRELATION";
+    unsigned index = hybrid_objects[(aq.hybrid_next - 1U) % AQ_HYBRID_SIGNALS];
+    if (f->data[1] != (uint8_t)index || f->data[2] != (uint8_t)(index >> 8) ||
+        f->data[3] != 0U)
+        return "AQ_HYBRID_CORRELATION";
+    if (f->data[0] == 0x80U) return "AQ_HYBRID_SDO_ABORT";
+    if (f->data[0] != 0x4bU) return "AQ_HYBRID_SDO_WIDTH";
+    aq.hybrid_pending = false;
+    sdo_uncertain = false;
+    return NULL;
+}
+
+static void aq_hybrid_tick(bool drained)
+{
+    int64_t t = now();
+    if (aq.hybrid_pending) {
+        if (t >= aq.hybrid_reply_deadline) {
+            lock("AQ_HYBRID_SDO_TIMEOUT");
+            aq_finish("AQ_HYBRID_SDO_TIMEOUT");
+        }
+        return;
+    }
+    int64_t release = aq_hybrid_release(aq.hybrid_next);
+    if (release >= aq.deadline || t < release) return;
+    int64_t end = aq_hybrid_release(aq.hybrid_next + 1U);
+    if (end > aq.deadline) end = aq.deadline;
+    /* No catch-up burst, no new request while unprocessed RX is queued. */
+    if (t >= end - AQ_HYBRID_MIN_REPLY_US) {
+        aq_finish("AQ_HYBRID_RELEASE_MISSED");
+        return;
+    }
+    if (!drained || atomic_load(&stop_requested)) return;
+    CanFrame request = {0};
+    if (!canopen_sdo_build_read(aq.obs.request_node,
+            hybrid_objects[aq.hybrid_next % AQ_HYBRID_SIGNALS],0U,&request)) {
+        lock("SDO_BUILD");
+        aq_finish("SDO_BUILD");
+        return;
+    }
+    aq.hybrid_pending = true;
+    aq.hybrid_sent_us = now();
+    aq.hybrid_reply_deadline = end;
+    ++aq.hybrid_next;
+    sdo_uncertain = true;
+    int64_t tx_done = 0;
+    /* Hardware-confirmed send with a deadline, never the default long timeout.
+     * RX remains timestamped by the backend while sending. */
+    int64_t tx_deadline = end - AQ_HYBRID_MIN_REPLY_US;
+    /* Tiva timed sends have a 2 ms maximum horizon. Reserve margin. */
+    if (tx_deadline > aq.hybrid_sent_us + 1800LL)
+        tx_deadline = aq.hybrid_sent_us + 1800LL;
+    if (platform.send_deadline(&request,tx_deadline,&tx_done)
+            != CAN_BACKEND_OK) {
+        lock("AQ_HYBRID_SDO_TX");
+        aq_finish("AQ_HYBRID_SDO_TX");
+    }
+}
+
+static void aq_window_complete(void)
+{
+    if (aq.hybrid_rate && (aq.hybrid_pending ||
+        aq_hybrid_release(aq.hybrid_next) < aq.deadline)) {
+        if (aq.hybrid_pending) lock("AQ_HYBRID_SDO_TIMEOUT");
+        aq_finish(aq.hybrid_pending ? "AQ_HYBRID_SDO_TIMEOUT" : "AQ_HYBRID_RELEASE_MISSED");
+    } else {
+        aq_finish("COMPLETE");
+        aq.status.ended_us = aq.deadline;
+    }
 }
 
 static void aq_poll(void)
 {
     if (aq.active && atomic_load(&stop_requested)) aq_finish("STOPPED");
+    if (!aq.open) return;
+    bool drained = false;
     for (unsigned i = 0; i < 16U; ++i) {
         CanFrame f = {0};
         int64_t received_us;
         CanBackendResult rc = platform.receive_timed(&f, &received_us);
         if (rc == CAN_BACKEND_WOULD_BLOCK) {
+            drained = true;
             if (aq.active && now() >= aq.deadline && fresh(&aq.obs) &&
-                platform.transport_clean()) {
-                aq_finish("COMPLETE");
-                aq.status.ended_us = aq.deadline;
-            }
+                platform.transport_clean()) aq_window_complete();
             break;
         }
         const char *e = rc == CAN_BACKEND_OK ? aq_observe(&aq.obs, &f) : "AQ_RX_BACKEND";
+        bool hybrid_pwm_nonzero = false;
         if (rc == CAN_BACKEND_OK && f.id >= 0x580U && f.id <= 0x67fU) {
             if (aq_late_upload(&aq.obs, &f)) continue;
-            sdo_uncertain = true;
-            e = "UNSOLICITED_SDO";
+            if (aq.active && aq.hybrid_rate && aq.hybrid_pending) {
+                e = aq_hybrid_reply(&f,received_us);
+                hybrid_pwm_nonzero = !e && f.data[1] == 0x13U && f.data[2] == 0x26U &&
+                    (f.data[4] || f.data[5]);
+            } else {
+                sdo_uncertain = true;
+                e = "UNSOLICITED_SDO";
+            }
         }
         if (e) {
+            if (aq.active && aq.hybrid_rate &&
+                (!strcmp(e,"AQ_HYBRID_SDO_ABORT") || !strcmp(e,"AQ_HYBRID_SDO_WIDTH")) &&
+                aq.status.count < MOTOR_AQ_CAPACITY) {
+                unsigned seq = aq.status.count++;
+                aq.frames[seq].timestamp_us = received_us;
+                aq.frames[seq].frame = f;
+            }
             lock(e);
             if (aq.active) aq_finish(e);
             aq.open = false;
@@ -668,8 +792,7 @@ static void aq_poll(void)
         }
         if (aq.active && received_us >= aq.deadline && fresh(&aq.obs) &&
             platform.transport_clean()) {
-            aq_finish("COMPLETE");
-            aq.status.ended_us = aq.deadline;
+            aq_window_complete();
         }
         if (!aq.active || received_us < aq.status.started_us ||
             received_us >= aq.deadline) continue;
@@ -681,6 +804,11 @@ static void aq_poll(void)
         unsigned seq = aq.status.count++;
         aq.frames[seq].timestamp_us = received_us;
         aq.frames[seq].frame = f;
+        if (hybrid_pwm_nonzero) {
+            lock("AQ_HYBRID_PWM_NONZERO");
+            aq_finish("AQ_HYBRID_PWM_NONZERO");
+            return;
+        }
     }
     if (aq.active && (!fresh(&aq.obs) || !platform.transport_clean())) {
         const char *e = fresh(&aq.obs) ? "AQ_TRANSPORT" : "HEARTBEAT_STALE";
@@ -688,6 +816,7 @@ static void aq_poll(void)
         aq_finish(e);
         aq.open = false;
     }
+    if (aq.active && aq.hybrid_rate) aq_hybrid_tick(drained);
 }
 
 bool motor_service_aq_enable(MotorAqFrame *frames, unsigned capacity)
@@ -968,11 +1097,26 @@ static const char *aq_prepare_capture(unsigned rate, unsigned duration_ms, unsig
     return NULL;
 }
 
-const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
-                                   unsigned timer_slot, unsigned timer_ms)
+static const char *aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                            unsigned timer_slot, unsigned timer_ms, bool hybrid)
 {
     if (aq.active) return "AQ_START_STATE";
+    aq.hybrid_rate = aq.hybrid_next = 0U;
+    aq.hybrid_pending = false;
     aq.status = (MotorAqStatus){.reason="PREPARING",.timer_readback=UINT16_MAX};
+    if (hybrid) {
+        const char *error = NULL;
+        if (!platform.send_deadline) error = "AQ_HYBRID_UNSUPPORTED";
+        else if (rate != 10U && rate != 50U && rate != 100U) error = "AQ_HYBRID_RATE";
+        else if (duration_ms > 2000U || duration_ms % (1000U / rate))
+            error = "AQ_HYBRID_DURATION";
+        else if (planned_fps < 4U * rate) error = "AQ_CAPACITY";
+        else if (sdo_uncertain || !aq.open || lock_reason) error = "AQ_START_STATE";
+        for (unsigned i=0; !error && i<AQ_HYBRID_SIGNALS; ++i)
+            if (aq_retired(aq.obs.response_node,hybrid_objects[i],0))
+                error = "AQ_SDO_RETIRED";
+        if (error) { aq.status.reason = error; return error; }
+    }
     aq.preparing = true;
     const char *e = aq_prepare_capture(rate,duration_ms,planned_fps,timer_slot,timer_ms);
     aq.preparing = false;
@@ -983,8 +1127,21 @@ const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned
     aq.status.started_us = now();
     aq.status.reason = "CAPTURING";
     aq.deadline = aq.status.started_us + 1000LL * duration_ms;
+    aq.hybrid_rate = hybrid ? rate : 0U;
     aq.active = true;
     return NULL;
+}
+
+const char *motor_service_aq_start(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                   unsigned timer_slot, unsigned timer_ms)
+{
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,false);
+}
+
+const char *motor_service_aq_start_hybrid(unsigned rate, unsigned duration_ms, unsigned planned_fps,
+                                         unsigned timer_slot, unsigned timer_ms)
+{
+    return aq_start(rate,duration_ms,planned_fps,timer_slot,timer_ms,true);
 }
 
 bool motor_service_aq_active(void)

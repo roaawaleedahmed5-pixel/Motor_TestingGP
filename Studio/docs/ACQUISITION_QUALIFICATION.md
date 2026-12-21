@@ -116,3 +116,108 @@ applicable. Each record includes the comparison, any readback, MCU request
 and response timestamps, abort and timeout information and CAN snapshots.
 The firmware buffers these diagnostics and serves them after preparation
 fails or the capture ends. Fail-fast checks leave later steps absent.
+
+
+### Phase 5: stationary hybrid PDO/SDO qualification
+
+The optional `--hybrid` mode is a single-node, electrically powered but
+independently torque-inhibited bench test. No motion or custom trajectories
+are authorized by this command. The original PDO-only capture is unchanged.
+
+The MCU schedules one read-only expedited upload of each of the following
+objects per requested period, at phases 0, 1/3 and 2/3:
+
+| Signal | Object | Response width |
+| --- | --- | --- |
+| Current | 0x6078:00 | 2 bytes |
+| Supply voltage | 0x6079:00 | 2 bytes |
+| PWM | 0x2613:00 | 2 bytes |
+
+Position and velocity use the drive's surveyed PDO mapping, not guessed
+offsets. The CLI requires a verified paired position/velocity PDO mapping
+and valid two-byte discovery reads of the above three objects. The target
+rate is not a measurement of internal drive sensor bandwidth. All signal
+times are MCU CAN receive observations.
+
+There is one outstanding SDO at a time. The scheduler uses absolute phase
+deadlines; it does not retry, overlap requests, or catch up with a burst.
+The transmit deadline stays within the existing Tiva timed-send bound.
+Responses must match the requested node, index, subindex, expedited width
+and time window. A timeout, wrong reply, transmission failure, or nonzero
+PWM during capture terminates the run and locks the motor channel. Abort
+and wrong-width correlated replies can be retained as invalid raw evidence.
+The existing disable, heartbeat, stationarity, timer verification and
+transport checks run before capture. No extra CAN buffer is allocated.
+A Stop with an outstanding SDO also retains the uncertainty lock; clean Stop
+without an outstanding read uses normal timer restoration. Never treat a
+failed or unverified restoration as success. Keep physical inhibition in
+place and diagnose the retained lock/configuration before another capture.
+
+The fixed 256-frame RX buffer includes SDO responses. The host budgets both
+SDO requests and responses for bus load, but only RX for storage. The
+conservative rate plan may refuse a 400 ms 100 Hz capture; begin with 200 ms.
+Use whole sampling periods and at least two periods. Rates above 100 Hz
+remain unsupported. Do not change the capture buffer to bypass rejection.
+
+From Studio, with the GUI closed and updated firmware verified, confirm that
+the single drive is secured and independently torque-inhibited. Change COM4
+or node 5 if required. The explicit timer test below uses only a previously
+qualified TPDO3 rate and the existing verified restoration; the timer
+option is not required if the PDO already publishes at the requested rate.
+
+```powershell
+python -m robot_studio.acquisition --port COM4 --node 5 --output aq-j5-hybrid-10hz-v1 --capture --hybrid --torque-inhibited --prepare-disable --rate 10 --duration-ms 200
+```
+
+Review the output and fail/restore status before increasing the rate. Only
+if the 10 Hz result is acceptable, the timer was restored (if changed),
+and physical inhibition remains in place:
+
+```powershell
+python -m robot_studio.acquisition --port COM4 --node 5 --output aq-j5-hybrid-50hz-v1 --capture --hybrid --torque-inhibited --prepare-disable --rate 50 --duration-ms 200 --test-timer 3 20
+```
+
+Then repeat the review before the 100 Hz test:
+
+```powershell
+python -m robot_studio.acquisition --port COM4 --node 5 --output aq-j5-hybrid-100hz-v1 --capture --hybrid --torque-inhibited --prepare-disable --rate 100 --duration-ms 200 --test-timer 3 10
+```
+
+Use a fresh output folder for each retry. A successful capture window and
+complete CSV coverage are different conditions. A missing requested signal
+slot causes a nonzero CLI exit, even if the firmware reports COMPLETE.
+Inspect `hybrid_complete_data`, `hybrid_missing_slots`,
+`hybrid_signal_quality`, CAN diagnostics, and `timer_test.restoration`
+in acquisition_quality.json. The existing CAN diagnostics bracket preparation,
+capture and restoration: they are not isolated per-frame ACK measurements.
+
+- dataset.csv: all individually timestamped CAN observations (multiple rows
+  per sample period); raw_traffic.jsonl retains discovery and capture RX.
+- hybrid_samples.csv: one row for each requested period, including empty
+  periods after partial capture termination. Independent per-signal receive
+  timestamps/source/validity/raw widths, raw values and candidate conversions.
+  Selects latest paired position/velocity PDO and individual SDO readings
+  within each period. No forward fill or interpolation; a valid row is not
+  proof of simultaneous physical measurements. Empty fields mean unknown.
+- acquisition_quality.json: frame and slot completeness, receive jitter and
+  candidate rate statistics, skew, CAN diagnostic snapshots and restoration.
+  In hybrid_signal_quality, statistics use the selected samples and requested
+  duration; the raw event statistics remain separate.
+
+MATLAB:
+
+```matlab
+folder = "aq-j5-hybrid-10hz-v1";
+[data, quality] = import_acquisition(folder);
+samples = readtable(fullfile(folder,"hybrid_samples.csv"));
+valid = samples.all_signals_valid == 1;
+plot(samples.elapsed_s(valid), samples.current_candidate(valid));
+xlabel("Nominal time (s)"); ylabel("Current (candidate A)");
+```
+
+Voltage and current conversions remain candidates from prior documentation;
+PWM scaling/current semantics and encoder reference/gearing require
+independent verification. Do not use candidate engineering units for
+parameter estimation until verified. This implementation is stationary and
+finite-window only; dynamic acquisition and multiple simultaneous motors
+remain separate future work.

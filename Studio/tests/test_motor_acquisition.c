@@ -379,19 +379,108 @@ static void test_guarded_disable(const char *scenario)
     if (attempted) assert(!strcmp(prepare_run(),"AQ_START_STATE"));
 }
 
+static bool fail_timed_send;
+static unsigned timed_sends;
+static CanBackendResult send_deadline(const CanFrame *frame, int64_t deadline, int64_t *done)
+{
+    assert(deadline > clock_us && deadline - clock_us <= 2000);
+    ++timed_sends;
+    if (fail_timed_send) return CAN_BACKEND_ERROR;
+    *done = clock_us;
+    return send(NULL,frame);
+}
+
+static void test_hybrid(const char *scenario)
+{
+    unsigned rate = !strcmp(scenario,"hybrid_10") ? 10 :
+                    !strcmp(scenario,"hybrid_50") ? 50 : 100;
+    unsigned duration = 200;
+    velocity_width = 2;
+    velocity_bits = 0;
+    assert(!strcmp(motor_service_aq_start_hybrid(200,200,900,0,0),"AQ_HYBRID_RATE"));
+    assert(!strcmp(motor_service_aq_start_hybrid(100,400,710,0,0),"AQ_CAPACITY"));
+    assert(!strcmp(motor_service_aq_start_hybrid(rate,201,7*rate+10,0,0),"AQ_HYBRID_DURATION"));
+    assert(!strcmp(motor_service_aq_start_hybrid(rate,duration,rate,0,0),"AQ_CAPACITY"));
+    assert(!motor_service_aq_start_hybrid(rate,duration,7*rate+10,3,1000/rate));
+    int64_t start = now_us();
+    if (!strcmp(scenario,"hybrid_timeout")) missing_index=0x6078;
+    if (!strcmp(scenario,"hybrid_abort")) abort_index=0x6078;
+    if (!strcmp(scenario,"hybrid_tx")) fail_timed_send=true;
+    if (!strcmp(scenario,"hybrid_pwm")) pwm=1;
+    if (!strcmp(scenario,"hybrid_late")) { delayed_index=0x6078; reply_delay_us=4000; }
+    if (!strcmp(scenario,"hybrid_release")) clock_us+=4000;
+    if (!strcmp(scenario,"hybrid_stop")) {
+        motor_service_signal_stop();
+        motor_service_idle();
+        assert(!strcmp(motor_service_aq_status().reason,"STOPPED"));
+        assert(timer_value==100);
+        return;
+    }
+    motor_service_idle();
+    if (!strcmp(scenario,"hybrid_pending_stop")) motor_service_signal_stop();
+    if (!strcmp(scenario,"hybrid_wrong")) reply.data[1]=0x79;
+    for (;clock_us <= start+duration*1000LL && motor_service_aq_active();clock_us+=100) {
+        if ((clock_us-start)%(1000000/rate)==0) ++frames_pending;
+        motor_service_idle();
+    }
+    MotorAqStatus status=motor_service_aq_status();
+    assert(!motor_service_aq_active());
+    if (!strcmp(scenario,"hybrid_timeout") || !strcmp(scenario,"hybrid_late"))
+        assert(!strcmp(status.reason,"AQ_HYBRID_SDO_TIMEOUT") ||
+               !strcmp(status.reason,"AQ_HYBRID_CORRELATION"));
+    else if (!strcmp(scenario,"hybrid_abort")) {
+        assert(!strcmp(status.reason,"AQ_HYBRID_SDO_ABORT"));
+        CanFrame f; int64_t t;
+        assert(motor_service_aq_frame(status.count-1,&t,&f) && f.data[0]==0x80);
+    } else if (!strcmp(scenario,"hybrid_tx")) assert(!strcmp(status.reason,"AQ_HYBRID_SDO_TX"));
+    else if (!strcmp(scenario,"hybrid_wrong")) assert(!strcmp(status.reason,"AQ_HYBRID_CORRELATION"));
+    else if (!strcmp(scenario,"hybrid_pwm")) assert(!strcmp(status.reason,"AQ_HYBRID_PWM_NONZERO"));
+    else if (!strcmp(scenario,"hybrid_release")) {
+        assert(!strcmp(status.reason,"AQ_HYBRID_RELEASE_MISSED"));
+        assert(timer_value==100 && !timed_sends);
+        return;
+    } else if (!strcmp(scenario,"hybrid_pending_stop"))
+        assert(!strcmp(status.reason,"AQ_HYBRID_STOP_PENDING"));
+    else {
+        assert(!strcmp(status.reason,"COMPLETE"));
+        assert(timed_sends == 3*rate*duration/1000);
+        unsigned counts[3]={0};
+        int64_t previous=start;
+        for (unsigned i=0;i<status.count;++i) {
+            CanFrame f; int64_t t;
+            assert(motor_service_aq_frame(i,&t,&f));
+            assert(t>=previous && t<start+duration*1000LL);
+            previous=t;
+            if (f.id==0x585) {
+                unsigned index=f.data[1] | ((unsigned)f.data[2]<<8);
+                unsigned k=index==0x6078 ? 0 : index==0x6079 ? 1 : 2;
+                assert(f.data[0]==0x4b && (k!=2 || index==0x2613));
+                ++counts[k];
+            }
+        }
+        for (unsigned i=0;i<3;++i) assert(counts[i]==rate*duration/1000);
+        assert(timer_value==100 && !strcmp(status.timer_restore,"VERIFIED"));
+        return;
+    }
+    assert(status.timer_restore && strcmp(status.timer_restore,"VERIFIED"));
+    assert(motor_service_aq_open(5)); /* fail closed: no new transaction */
+}
+
 int main(int argc, char **argv)
 {
     CanBackend can = {.send=send,.receive=receive};
     MotorServicePlatform platform = {
         .can=can,.prepare_detection=prepare,.transport_clean=clean,.report_transport=report,
-        .recover_transport=recover,.now_us=now_us,.wait=wait_step,.receive_timed=receive_timed
+        .recover_transport=recover,.now_us=now_us,.wait=wait_step,.receive_timed=receive_timed,
+        .send_deadline=send_deadline
     };
     assert(motor_service_init(&platform));
     assert(motor_service_aq_open(5));
     assert(motor_service_aq_enable(capture_storage,MOTOR_AQ_CAPACITY));
     assert(!motor_service_aq_open(5));
     if (argc > 1 && strcmp(argv[1],"transport")) {
-        if (!strncmp(argv[1],"cold_",5)) test_guarded_disable(argv[1]);
+        if (!strncmp(argv[1],"hybrid_",7)) test_hybrid(argv[1]);
+        else if (!strncmp(argv[1],"cold_",5)) test_guarded_disable(argv[1]);
         else if (!strncmp(argv[1],"prep_",5)) test_preparation(argv[1]);
         else if (!strcmp(argv[1],"optional_config") || !strcmp(argv[1],"strict_timer"))
             test_optional_configuration(!strcmp(argv[1],"strict_timer"));
