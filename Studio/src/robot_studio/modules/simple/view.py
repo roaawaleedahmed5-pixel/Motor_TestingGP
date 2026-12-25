@@ -132,7 +132,7 @@ class SimpleView(QWidget):
         self.table_group = QGroupBox("Speed table")
         box = QVBoxLayout(self.table_group)
         self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels(["Speed (rpm)", "Hold (s)"])
+        self.table.setHorizontalHeaderLabels([f"Speed (±{PROFILE_MAX_RPM} rpm)", "Hold (0.2–60 s)"])
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setFixedHeight(125)

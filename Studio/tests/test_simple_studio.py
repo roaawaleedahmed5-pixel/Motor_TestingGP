@@ -357,3 +357,35 @@ def test_simple_page_custom_speed_table(tmp_path):
     finally:
         window.close()
         app.processEvents()
+
+
+def test_touchpad_scrolling_never_loses_the_plot():
+    from PySide6.QtCore import QPoint, QPointF, Qt
+    from PySide6.QtGui import QWheelEvent
+    from robot_studio.modules.experiments.plot import Plot
+    app = QApplication.instance() or QApplication([])
+    plot = Plot(show_legend=False)
+    plot.resize(400, 300)
+    plot.show()
+    plot.draw([("Measured", [(0, 0.004), (10, 0.008)], "solid")], "Time (s)", "Current (A)", 1)
+    app.processEvents()
+
+    def scroll(delta, count):
+        for _ in range(count):
+            plot.wheelEvent(QWheelEvent(QPointF(300, 150), QPointF(300, 150), QPoint(), QPoint(0, delta),
+                                        Qt.MouseButton.NoButton, Qt.KeyboardModifier.NoModifier,
+                                        Qt.ScrollPhase.NoScrollPhase, False))
+    before = plot.time_range()
+    scroll(-4, 1)
+    low, high = plot.time_range()
+    assert high - low < (before[1] - before[0]) * 1.05
+    scroll(-120, 300)
+    low, high = plot.time_range()
+    assert -10 <= low <= 0 and 10 <= high <= 20
+    scroll(120, 5)
+    low, high = plot.time_range()
+    assert 0 < high - low < 15
+    plot.mouseDoubleClickEvent(QWheelEvent(QPointF(), QPointF(), QPoint(), QPoint(), Qt.MouseButton.NoButton,
+                                           Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
+    assert plot.time_range() == pytest.approx((-0.2, 10.2))
+    plot.close()

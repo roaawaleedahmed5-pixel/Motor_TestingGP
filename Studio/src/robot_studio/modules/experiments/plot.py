@@ -33,6 +33,7 @@ class Plot(QChartView):
         self.setRubberBand(QChartView.RubberBand.HorizontalRubberBand)
         self.setMouseTracking(True)
         self._drag = None
+        self._data_range = None
         self._revision = None
         self._markers = ()
         self._event_labels = []
@@ -92,6 +93,7 @@ class Plot(QChartView):
             low = min(low, min(y for _, y in points))
             high = max(high, max(y for _, y in points))
         has_data = right != float("-inf")
+        self._data_range = (left, right) if has_data else None
         self.chart().setTitle("" if has_data else empty)
         self._axes[0].setTitleText(x_title)
         self._axes[1].setTitleText(y_title)
@@ -166,9 +168,26 @@ class Plot(QChartView):
         self.navigated.emit()
         low, high = self.time_range()
         center = self.chart().mapToValue(event.position()).x()
-        factor = 0.8 if event.angleDelta().y() > 0 else 1.25
-        self.set_time_range(center + (low-center)*factor, center + (high-center)*factor)
+        # A touchpad sends many small steps; one mouse notch is 120.
+        factor = 0.8 ** (event.angleDelta().y() / 120)
+        low, high = center + (low-center)*factor, center + (high-center)*factor
+        if self._data_range is not None:        # never lose the data off-screen
+            left, right = self._data_range
+            margin = max(right-left, 0.01)
+            low, high = max(low, left-margin), min(high, right+margin)
+            if low >= high:
+                low, high = left, right
+        self.set_time_range(low, high)
         self.range_changed.emit(*self.time_range())
+        event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        """Double-click shows all the data again."""
+        if self._data_range is not None:
+            left, right = self._data_range
+            pad = max((right-left)*0.02, 0.01)
+            self.set_time_range(left-pad, right+pad)
+            self.range_changed.emit(*self.time_range())
         event.accept()
 
     def mousePressEvent(self, event):
