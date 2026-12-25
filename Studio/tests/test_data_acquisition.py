@@ -109,3 +109,27 @@ def test_options_match_command_line_rules():
     full = capture_options(100, 60, True, False, True)
     assert full["duration_ms"] == 59000 and full["timer"] == (3, 10)
     assert capture_options(100, 60, False, False, True)["duration_ms"] == 60000
+
+
+def test_matlab_table_keeps_measured_times_and_gaps(tmp_path):
+    from robot_studio.modules.acquisition import matlab_export
+    folder = tmp_path / "aq-m"
+    folder.mkdir()
+    (folder / "acquisition_quality.json").write_text(json.dumps(GOOD))
+    fields = ["slot_index", "all_signals_valid"] + [
+        f"{n}_{k}" for n in dataset.SIGNALS for k in ("raw", "time_us", "valid")]
+    with (folder / "hybrid_samples.csv").open("w", newline="") as out:
+        writer = csv.DictWriter(out, fields)
+        writer.writeheader()
+        for i, current_ok in enumerate((True, False)):
+            row = {"slot_index": i, "all_signals_valid": int(current_ok)}
+            for n in dataset.SIGNALS:
+                ok = current_ok or n != "current"
+                row.update({n + "_raw": 2000 if ok else "", n + "_valid": int(ok),
+                            n + "_time_us": 1_000_000 + i * 10_000 + (2500 if n == "current" else 0)})
+            writer.writerow(row)
+    with matlab_export.write(folder).open(newline="") as stream:
+        first, second = csv.DictReader(stream)
+    assert (first["time_s"], first["current_A"], first["current_offset_s"]) == ("0.000000", "1.0", "0.002500")
+    assert second["time_s"] == "0.010000"
+    assert second["current_A"] == second["current_raw"] == second["current_offset_s"] == ""

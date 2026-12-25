@@ -15,6 +15,7 @@ from statistics import fmean, pstdev
 import sys
 import time
 
+from .modules.acquisition import matlab_export
 from .communication.connection import Connection
 from .communication.protocol import DeviceError, ProtocolError, _response_parts
 
@@ -776,6 +777,12 @@ def export(output, node, objects, frames, commands, events, diagnostics, quality
             print(json.dumps(record), file=out)
         for frame in frames:
             print(json.dumps({"source": "CAN_RX", **frame.record()}), file=out)
+    if quality.get("hybrid") and start_us is not None:
+        # Derived convenience table; its failure must not hide the recorded evidence.
+        try:
+            matlab_export.write(output)
+        except (OSError, ValueError, KeyError) as exc:
+            print(f"MATLAB table not written: {exc}", file=sys.stderr)
 
 
 def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=None,

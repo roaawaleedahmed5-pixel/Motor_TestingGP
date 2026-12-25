@@ -13,6 +13,12 @@ Requires Studio disconnected, the motor powered, secured and physically torque
 inhibited, and a confirmation before each run. It temporarily changes the TPDO3
 timer. There is no cancel button. Do not close the console or unplug during a run.
 
+## MATLAB files
+Each hybrid capture writes `matlab_data.csv` (one row per sample period) and
+`matlab_info.json`. Convert earlier runs with
+`python -m robot_studio.modules.acquisition.matlab_export FOLDER`, then load with
+`load_motor_data.m`. Its optional third output is interpolated onto a uniform grid.
+
 ## Not yet verified
 The capture button has been tested only with a substitute for the hardware call.
 First bench use: 10 Hz for 2 s, then 100 Hz for 10 s; check the verdict and

@@ -172,7 +172,7 @@ class AcquisitionView(QWidget):
                 "Data complete (this does not certify the CAN bus or units)" if not problems
                 else "Incomplete: " + "; ".join(problems))
             self.details.setText("\n".join(f"{k}: {v}" for k, v in self.current.summary()))
-            self.matlab.setText(f'MATLAB: [data, quality] = import_acquisition("{self.current.folder}");')
+            self.matlab.setText(f'MATLAB: [data, info] = load_motor_data("{self.current.folder}");')
             self._draw()
         except (OSError, ValueError, KeyError, TypeError) as exc:
             self.current = None
