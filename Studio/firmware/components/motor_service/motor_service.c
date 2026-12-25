@@ -58,13 +58,14 @@ static struct {
     /* Custom Mode 3 table copied at Prepare; unused by fixed regressions. */
     bool custom, tracked;
     int64_t step_start;
-    struct { int8_t rpm; uint16_t hold_ms; } profile[MOTOR_PROFILE_MAX_STEPS];
+    int32_t speed_base; /* highest speed still allowed while changing step */
+    struct { int16_t rpm; uint16_t hold_ms; } profile[MOTOR_PROFILE_MAX_STEPS];
 } test;
 /* Table being loaded by the host. Never read by a running test. */
 static struct {
     unsigned count;
     uint32_t total_ms;
-    struct { int8_t rpm; uint16_t hold_ms; } steps[MOTOR_PROFILE_MAX_STEPS];
+    struct { int16_t rpm; uint16_t hold_ms; } steps[MOTOR_PROFILE_MAX_STEPS];
 } staged_profile;
 /* Mode 7 terminal evidence: no formatting or extra SDO traffic inside the
  * 2 ms stream. Count distinct, spaced TPDO3 observations during the existing
@@ -229,8 +230,65 @@ static void track_configuration(const CanFrame *f)
     }
 }
 
+/* Motors found by the last scan. The selected one is tested; the others are
+ * peers. Peer problems are recorded here and never lock the bus themselves, so
+ * the executor can still disable the tested motor over a clean route. */
+static struct {
+    struct { uint8_t node, nmt; unsigned heartbeats; int64_t last, min_gap, max_gap; }
+        nodes[MOTOR_BUS_MAX_NODES];
+    unsigned count;
+    uint8_t selected;
+    const char *fault;
+} bus;
+
+static void peer_fault(const char *reason) { if (!bus.fault) bus.fault = reason; }
+
+/* True when the frame belongs to a motor that is not being tested. SDO frames
+ * are never peer traffic: only the selected motor is ever asked anything. */
+static bool peer_frame(const CanFrame *f)
+{
+    uint16_t base = f->id & 0x780U;
+    uint8_t node = (uint8_t)(f->id & 0x7FU);
+    return bus.selected && node && node != bus.selected && node != 127U &&
+        (base == 0x080U || base == 0x180U || base == 0x280U || base == 0x380U ||
+         base == 0x480U || base == 0x700U);
+}
+
+static void peer_observe(const CanFrame *f)
+{
+    uint16_t base = f->id & 0x780U;
+    unsigned i = 0;
+    while (i < bus.count && bus.nodes[i].node != (f->id & 0x7FU)) ++i;
+    if (i == bus.count) { peer_fault("PEER_UNKNOWN_NODE"); return; }
+    if (base == 0x080U) peer_fault("PEER_EMERGENCY");
+    else if (base == 0x700U) {
+        uint8_t nmt = f->data[0];
+        if (f->dlc != 1 || (nmt != 4 && nmt != 5 && nmt != 127)) {
+            peer_fault("PEER_RESTARTED");
+            return;
+        }
+        /* An idle motor follows the controller heartbeat between states 4 and 5
+         * when a session starts or ends. During motion it must not change. */
+        if (test.armed && nmt != bus.nodes[i].nmt) peer_fault("PEER_STATE_CHANGED");
+        bus.nodes[i].nmt = nmt;
+        bus.nodes[i].last = now();
+    } else if (base == 0x180U && f->dlc == 6 && (f->data[4] & 0x3fU) == 0x37U)
+        peer_fault("PEER_ENABLED");
+}
+
+static const char *peer_check(void)
+{
+    if (!bus.selected) return NULL;
+    if (bus.fault) return bus.fault;
+    for (unsigned i = 0; i < bus.count; ++i)
+        if (bus.nodes[i].node != bus.selected && now() - bus.nodes[i].last > 1500000)
+            return "PEER_HEARTBEAT_LOST";
+    return NULL;
+}
+
 static const char *observe(Observation *o, const CanFrame *f)
 {
+    if (peer_frame(f)) { peer_observe(f); return NULL; }
     track_configuration(f);
     uint8_t node = (uint8_t)(f->id & 0x7FU);
     if (node < 1 || node > 126) return "UNEXPECTED_FRAME";
@@ -344,6 +402,7 @@ const char *motor_service_recover_transport(void)
  * the existing heartbeat parser and fault rules without assuming PDO layout. */
 static const char *aq_observe(Observation *o, const CanFrame *frame)
 {
+    if (peer_frame(frame)) return observe(o, frame);
     if (frame->id >= 0x701U && frame->id <= 0x77eU) return observe(o, frame);
     if (frame->id >= 0x81U && frame->id <= 0xfeU) return "AQ_EMCY";
     return NULL;
@@ -640,6 +699,7 @@ static const char *discover_route(Observation *o,bool diagnostic)
                         !test.heartbeat && !configuration.phase)) return locked_response;
     const char *e = platform.prepare_detection();
     if (e) return e;
+    bus.fault = NULL;
     const int64_t deadline = now() + 3500000;
     while (now() < deadline) {
         e = drain(o, false);
@@ -648,6 +708,7 @@ static const char *discover_route(Observation *o,bool diagnostic)
     }
     if (o->heartbeats < 3) return "HEARTBEAT_MISSING";
     if (!fresh(o)) return "HEARTBEAT_STALE";
+    if ((e = peer_check())) return e;
     o->request_node = o->response_node = o->node;
     if(lock_reason && o->node!=test.obs.node) return "FAULT_NODE_CHANGED";
     return NULL;
@@ -844,6 +905,7 @@ static void aq_poll(void)
             platform.transport_clean()) {
             aq_window_complete();
         }
+        if (peer_frame(&f)) continue; /* supervised, not part of this recording */
         if (!aq.active || received_us < aq.status.started_us ||
             received_us >= aq.deadline) continue;
         if (!aq_store_frame(&f,received_us)) {
@@ -878,6 +940,10 @@ static void aq_poll(void)
             aq_finish("COMPLETE");
             return;
         }
+    }
+    if (aq.active && peer_check()) {
+        aq_finish(peer_check());
+        return;
     }
     if (aq.active && (!fresh(&aq.obs) || !platform.transport_clean())) {
         const char *e = fresh(&aq.obs) ? "AQ_TRANSPORT" : "HEARTBEAT_STALE";
@@ -1333,6 +1399,73 @@ static const char *pending_route(Observation *o)
     return NULL;
 }
 
+const char *motor_service_bus_scan(MotorBusNode *nodes, unsigned *count)
+{
+    if (!nodes || !count) return "INTERNAL";
+    *count = 0;
+    if (!initialized) return "NOT_INITIALIZED";
+    if (test.heartbeat || test.armed || aq.active) return "BUS_SCAN_IDLE_REQUIRED";
+    if (configuration.phase) return "CONFIGURATION_PENDING";
+    motor_service_idle();
+    memset(&bus, 0, sizeof bus);
+    const char *e = platform.prepare_detection();
+    if (e) return e;
+    const int64_t deadline = now() + 3500000;
+    while (now() < deadline) {
+        CanFrame f = {0};
+        CanBackendResult rc = can_backend_receive(&platform.can, &f);
+        if (rc == CAN_BACKEND_WOULD_BLOCK) {
+            if (!platform.transport_clean()) return "TRANSPORT";
+            platform.wait();
+            continue;
+        }
+        if (rc != CAN_BACKEND_OK) return lock("RX_BACKEND");
+        if (f.id >= 0x580U && f.id <= 0x67FU) {
+            sdo_uncertain = true;
+            return lock("UNSOLICITED_SDO");
+        }
+        uint8_t node = (uint8_t)(f.id & 0x7FU);
+        if (node < 1 || node > 126) return "UNEXPECTED_FRAME";
+        unsigned i = 0;
+        while (i < bus.count && bus.nodes[i].node != node) ++i;
+        if (i == MOTOR_BUS_MAX_NODES) return "BUS_TOO_MANY_NODES";
+        if (i == bus.count) { bus.nodes[i].node = node; ++bus.count; }
+        if ((f.id & 0x780U) != 0x700U) continue;
+        if (f.dlc != 1 || (f.data[0] != 4 && f.data[0] != 5 && f.data[0] != 127))
+            return "HEARTBEAT_STATE";
+        int64_t t = now(), gap = t - bus.nodes[i].last;
+        if (bus.nodes[i].heartbeats++) {
+            if (!bus.nodes[i].min_gap || gap < bus.nodes[i].min_gap) bus.nodes[i].min_gap = gap;
+            if (gap > bus.nodes[i].max_gap) bus.nodes[i].max_gap = gap;
+        }
+        bus.nodes[i].last = t;
+        bus.nodes[i].nmt = f.data[0];
+    }
+    if (!bus.count) return "HEARTBEAT_MISSING";
+    for (unsigned i = 0; i < bus.count; ++i) {
+        if (bus.nodes[i].heartbeats < 3) return "HEARTBEAT_MISSING";
+        /* Two motors with one number send two interleaved heartbeats. Beats
+         * exactly half a period apart cannot be told from a faster motor. */
+        if (bus.nodes[i].max_gap * 2 > bus.nodes[i].min_gap * 3) return "NODE_CONFLICT";
+    }
+    for (unsigned i = 0; i < bus.count; ++i)
+        nodes[i] = (MotorBusNode){bus.nodes[i].node, bus.nodes[i].nmt};
+    *count = bus.count;
+    return NULL;
+}
+
+const char *motor_service_select_node(uint8_t node)
+{
+    if (test.heartbeat || test.armed || aq.active) return "BUS_SCAN_IDLE_REQUIRED";
+    unsigned i = 0;
+    while (i < bus.count && bus.nodes[i].node != node) ++i;
+    if (i == bus.count) return "BUS_SCAN_FIRST";
+    /* A single motor keeps the original single-motor rules. */
+    bus.selected = bus.count > 1 ? node : 0;
+    bus.fault = NULL;
+    return NULL;
+}
+
 const char *motor_service_detect(MotorDetection *result)
 {
     if (!result) return "INTERNAL";
@@ -1438,6 +1571,7 @@ const char *motor_service_apply_node(uint8_t expected, uint8_t target,
 {
     if (!result || expected < 1 || expected > 126 ||
         target < 1 || target > 126 || expected == target) return "INVALID_NODE";
+    if (bus.selected) return "ISOLATE_MOTOR"; /* address changes need one motor */
     if (configuration.phase == 1 || configuration.phase == 2) return "CONFIGURATION_PENDING";
     Observation o = {0};
     const char *e = discover(&o);
@@ -2075,6 +2209,7 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
     if(test.status.state==MODE_FAULT) return "INITIALIZE_FIRST";
     if(test.heartbeat && !motor_supply_profile(test.settings.nominal_voltage).regression_motion_qualified)
         return "MOTOR_PROFILE_MOTION_UNQUALIFIED";
+    if (mode==7 && bus.selected) return "MODE7_SINGLE_MOTOR_ONLY"; /* 2 ms cycle unproven with peers */
     if (mode==7) return mode7_prepare();
     // Capture common settling settings once at Prepare.
     if ((mode==1 || mode==3) && !motor_settling_valid(settling))
@@ -2133,7 +2268,7 @@ const char *motor_service_profile_step(unsigned index, int32_t rpm, uint32_t hol
     if (rpm< -MOTOR_PROFILE_MAX_RPM || rpm>MOTOR_PROFILE_MAX_RPM) return "PROFILE_SPEED_RANGE";
     if (hold_ms<MOTOR_PROFILE_MIN_HOLD_MS ||
         hold_ms>MOTOR_PROFILE_MAX_TOTAL_MS-staged_profile.total_ms) return "PROFILE_TIME_RANGE";
-    staged_profile.steps[index].rpm=(int8_t)rpm;
+    staged_profile.steps[index].rpm=(int16_t)rpm;
     staged_profile.steps[index].hold_ms=(uint16_t)hold_ms;
     staged_profile.total_ms+=hold_ms;
     ++staged_profile.count;
@@ -2150,6 +2285,10 @@ const char *motor_service_mode_prepare_profile(const MotorSettling *settling, un
 {
     if (!count || count!=staged_profile.count) return "PROFILE_COUNT";
     if (staged_profile.steps[count-1].rpm) return "PROFILE_END_NOT_ZERO";
+    if (test.obs.node<4 || test.obs.node>6)
+        for (unsigned i=0;i<count;++i)
+            if (distance(staged_profile.steps[i].rpm,0)>MOTOR_PROFILE_COMMON_RPM)
+                return "PROFILE_NODE_SPEED";
     const char *e=motor_service_mode_prepare(3,settling);
     if (e) return e;
     if (test.reference< -(INT32_MAX/2) || test.reference>INT32_MAX/2) {
@@ -2169,6 +2308,8 @@ const char *motor_service_mode_start(void)
     if (!test.heartbeat || test.status.state!=MODE_PREPARED || lock_reason ||
         now()>test.lease || atomic_load(&stop_requested))
         return "PREPARE_FIRST";
+    const char *peer=peer_check();
+    if (peer) return peer;
     mode_observation=(MotorObservation){0};
     dynamic_count=0;
     /* START response precedes enable. */
@@ -2282,7 +2423,10 @@ static const char *mode_issue(void)
         }
         test.deadline=now()+20000000;
     } else {
+        int32_t before=!k ? 0 : test.tracked ? (int32_t)distance(test.target,0) : test.speed_base;
         test.target=test.custom ? test.profile[k].rpm : velocity_demands[k];
+        test.speed_base=(int32_t)distance(test.target,0);
+        if (before>test.speed_base) test.speed_base=before;
         if (!test.custom && distance(actual,test.reference)>(test.target?98304:131072))
             return "VELOCITY_TRAVEL";
         if ((e=mode_wr(0x60ff,4,(uint32_t)test.target))) return e;
@@ -2361,7 +2505,12 @@ static const char *profile_tick(void)
     bool reached=distance(velocity,test.target*10)<=tolerance;
     int64_t elapsed=now()-test.step_start;
     int64_t hold=(int64_t)test.profile[test.status.step].hold_ms*1000;
-    if (distance(velocity,0)>600) return "PROFILE_OVERSPEED";
+    /* Up to 50 rpm the trip stays at 60 rpm. Above that it follows the commanded
+     * speed with the same 10 rpm margin. While slowing down, the earlier speed
+     * counts until the new one is reached. */
+    int32_t allowed=test.tracked ? magnitude : test.speed_base;
+    if (distance(velocity,0)>(allowed>MOTOR_PROFILE_COMMON_RPM ? allowed*10+100 : 600))
+        return "PROFILE_OVERSPEED";
     if (reached) test.tracked=true;
     else if (!test.tracked && elapsed>(test.target?2000000:4000000)) return "TARGET_TIMEOUT";
     if (test.tracked && ((test.target>0 && velocity< -10) || (test.target<0 && velocity>10)))
@@ -2392,6 +2541,7 @@ static void mode_tick(void)
         !configuration.phase && !test.m7_configured && !test.m7.pending &&
         (test.status.state==MODE_COMPLETE || test.status.state==MODE_STOPPED);
     const char *e=drain(&test.obs,true);
+    if(!e) e=peer_check();
     if(idle_boundary && e && lock_reason &&
        (!strcmp(e,"CONTROLLER_HEARTBEAT_TX") || !strcmp(e,"MODE_TRANSPORT") ||
         !strcmp(e,"RX_BACKEND") || !strcmp(e,"TRANSPORT"))) idle_transport_lock=true;

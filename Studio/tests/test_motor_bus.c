@@ -1,0 +1,287 @@
+/* Runs the real motor_service.c against simulated motors on one bus, with a
+ * virtual clock. No CAN hardware. This checks logic, not a real motor. */
+#include "motor_service.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    uint8_t node, nmt;
+    bool silent, enabled_report, emergency, restart;
+    int64_t next_heartbeat, next_status, extra_heartbeat;
+    uint32_t cw, mode, target_velocity, target_position, producer, consumer, acceleration;
+    double velocity, position;     /* raw rpm*10, counts */
+    double overshoot;              /* extra rpm*10 the drive adds on its own */
+    unsigned writes;
+} Motor;
+static Motor motors[7];
+static unsigned motor_count;
+static int64_t clock_us=1000000;
+static CanFrame queue[256];
+static unsigned head, tail;
+static double peak;
+
+static void push(uint16_t id,uint8_t dlc,const uint8_t *data)
+{
+    CanFrame f={0};
+    f.id=id; f.dlc=dlc; memcpy(f.data,data,dlc);
+    queue[tail++%256]=f;
+    assert(tail-head<256);
+}
+static uint32_t status_of(const Motor *m) { return m->enabled_report || m->cw==15 ? 0x0437 : 0x0414; }
+static void advance(int64_t us)
+{
+    clock_us+=us;
+    for (unsigned i=0;i<motor_count;++i) {
+        Motor *m=&motors[i];
+        double goal=m->cw==15 && m->mode==3 ? (double)(int32_t)m->target_velocity*10 : 0;
+        if (goal && m->overshoot) goal+=goal>0 ? m->overshoot : -m->overshoot;
+        double step=us*0.01;       /* 1000 rpm per second */
+        m->velocity=m->velocity<goal-step ? m->velocity+step : m->velocity>goal+step ? m->velocity-step : goal;
+        m->position+=m->velocity/600.0*32768*us/1e6;
+        double speed=m->velocity<0 ? -m->velocity : m->velocity;
+        if (speed>peak) peak=speed;
+        if (m->silent) continue;
+        uint8_t hb[1]; hb[0]=m->restart ? 0 : m->nmt;
+        if (clock_us>=m->next_heartbeat) { push(0x700+m->node,1,hb); m->next_heartbeat+=1000000; }
+        if (m->extra_heartbeat && clock_us>=m->extra_heartbeat) { push(0x700+m->node,1,hb); m->extra_heartbeat+=1000000; }
+        if (m->emergency) { uint8_t zero[8]={0}; push(0x80+m->node,8,zero); m->emergency=false; }
+        if (clock_us>=m->next_status) {
+            uint32_t p=(uint32_t)(int32_t)m->position, sw=status_of(m);
+            uint8_t d[6]; for (unsigned k=0;k<4;++k) d[k]=(uint8_t)(p>>(8*k));
+            d[4]=(uint8_t)sw; d[5]=(uint8_t)(sw>>8);
+            push(0x180+m->node,6,d); m->next_status+=100000;
+        }
+    }
+}
+static int64_t now_us(void) { return clock_us; }
+static void wait_step(void) { advance(500); }
+static bool clean(void) { return true; }
+static void report(void) {}
+static const char *ok(void) { head=tail; return NULL; }
+static CanBackendResult receive_timed(CanFrame *f,int64_t *t)
+{
+    *t=clock_us;
+    if (head==tail) return CAN_BACKEND_WOULD_BLOCK;
+    *f=queue[head++%256];
+    return CAN_BACKEND_OK;
+}
+static CanBackendResult receive(void *c,CanFrame *f) { int64_t t; (void)c; return receive_timed(f,&t); }
+static CanBackendResult send(void *c,const CanFrame *f)
+{
+    (void)c;
+    advance(150);
+    if (f->id==0x77f || f->id==0) {
+        for (unsigned i=0;i<motor_count;++i)
+            if (!f->id && f->data[1]==motors[i].node) motors[i].nmt=f->data[0]==1 ? 5 : 127;
+        return CAN_BACKEND_OK;
+    }
+    Motor *m=NULL;
+    for (unsigned i=0;i<motor_count;++i) if (f->id==0x600U+motors[i].node) m=&motors[i];
+    assert(m);
+    uint16_t index=(uint16_t)(f->data[1] | f->data[2]<<8);
+    uint8_t d[8]={0}; memcpy(d+1,f->data+1,3);
+    uint32_t v=0;
+    if (f->data[0]!=0x40) {
+        for (unsigned k=0;k<4;++k) v|=(uint32_t)f->data[4+k]<<(8*k);
+        ++m->writes;
+        switch (index) {
+        case 0x6040: m->cw=v; break;
+        case 0x6060: m->mode=v; break;
+        case 0x60ff: m->target_velocity=v; break;
+        case 0x607a: m->target_position=v; break;
+        case 0x1017: m->producer=v; break;
+        case 0x1016: m->consumer=v; break;
+        case 0x6083: m->acceleration=v; break;
+        case 0x6081: case 0x261d: break;
+        default: assert(!"unexpected write");
+        }
+        d[0]=0x60;
+    } else {
+        unsigned width=2;
+        switch (index) {
+        case 0x2615: v=m->node; break;
+        case 0x6060: v=m->mode; width=1; break;
+        case 0x6040: v=m->cw; break;
+        case 0x6041: v=status_of(m); break;
+        case 0x607a: v=m->target_position; width=4; break;
+        case 0x60ff: v=m->target_velocity; width=4; break;
+        case 0x6064: v=(uint32_t)(int32_t)m->position; width=4; break;
+        case 0x606c: v=(uint16_t)(int16_t)m->velocity; break;
+        case 0x1017: v=m->producer; break;
+        case 0x1016: v=m->consumer; width=4; break;
+        case 0x261d: v=3503; break;
+        case 0x6078: v=8; break;
+        case 0x6079: v=7972; break;
+        case 0x6081: v=100; width=4; break;
+        case 0x6083: v=m->acceleration; width=4; break;
+        case 0x261c: case 0x2613: case 0x260e: case 0x2614: break;
+        default: assert(!"unexpected read");
+        }
+        d[0]=(uint8_t)(0x43 | (4-width)<<2);
+        for (unsigned k=0;k<width;++k) d[4+k]=(uint8_t)(v>>(8*k));
+    }
+    push(0x580+m->node,8,d);
+    return CAN_BACKEND_OK;
+}
+
+static void same(const char *actual,const char *expected)
+{
+    if ((!actual)!=(!expected) || (actual && strcmp(actual,expected))) {
+        fprintf(stderr,"got %s, expected %s\n",actual?actual:"OK",expected?expected:"OK");
+        abort();
+    }
+}
+static void add(uint8_t node)
+{
+    Motor m={0};
+    m.node=node; m.nmt=5; m.mode=1; m.producer=1000; m.consumer=0x007f07d0; m.acceleration=1000;
+    m.position=1000.0*node;
+    m.next_heartbeat=clock_us+37000*(motor_count+1); m.next_status=clock_us+11000*(motor_count+1);
+    motors[motor_count++]=m;
+}
+static void initialize(uint8_t node)
+{
+    MotorInitSettings settings={0}; MotorInitReport result={0};
+    settings.producer=1000; settings.consumer_timeout=2000; settings.current_limit=3503;
+    settings.profile_velocity=100; settings.profile_acceleration=1000; settings.nominal_voltage=24;
+    same(motor_service_initialize(node,&settings,&result),NULL);
+}
+static const MotorSettling settling={1200,3,20};
+static void load(const int32_t (*steps)[2],unsigned n)
+{
+    same(motor_service_profile_clear(),NULL);
+    for (unsigned i=0;i<n;++i) same(motor_service_profile_step(i,steps[i][0],(uint32_t)steps[i][1]),NULL);
+}
+/* Runs until the state is final. at_ms triggers one event once in motion. */
+static MotorModeStatus run(int64_t at_ms,void (*event)(void))
+{
+    MotorModeStatus s={0};
+    int64_t begun=clock_us;
+    same(motor_service_mode_start(),NULL);
+    do {
+        motor_service_idle();
+        advance(300);
+        if (event && clock_us-begun>at_ms*1000) { event(); event=NULL; }
+        motor_service_mode_status(&s);
+        assert(clock_us-begun<90000000);
+    } while (s.state==3 || s.state==4);
+    return s;
+}
+static void peer_silent(void) { motors[1].silent=true; }
+static void peer_enabled(void) { motors[1].enabled_report=true; }
+static void peer_emergency(void) { motors[1].emergency=true; }
+static void peer_restart(void) { motors[1].restart=true; }
+static void peer_stopped(void) { motors[1].nmt=4; }
+static void runaway(void) { motors[0].overshoot=200; }
+static void stop(void) { same(motor_service_mode_stop(),NULL); }
+
+int main(int argc,char **argv)
+{
+    const char *scenario=argc>1 ? argv[1] : "";
+    MotorServicePlatform p={0};
+    p.can.send=send; p.can.receive=receive;
+    p.prepare_detection=ok; p.transport_clean=clean; p.report_transport=report; p.recover_transport=ok;
+    p.now_us=now_us; p.wait=wait_step; p.receive_timed=receive_timed;
+    assert(motor_service_init(&p));
+    MotorBusNode nodes[MOTOR_BUS_MAX_NODES]; unsigned count=0;
+    MotorDetection d={0};
+    static const int32_t fast[][2]={{60,2000},{166,2000},{-166,2000},{20,1000},{0,1000}};
+    static const int32_t slow[][2]={{20,3000},{0,1000}};
+
+    if (!strcmp(scenario,"speed")) {
+        add(4);
+        same(motor_service_detect(&d),NULL);     /* works without a scan, as before */
+        initialize(4);
+        same(motor_service_profile_clear(),NULL);
+        same(motor_service_profile_step(0,167,1000),"PROFILE_SPEED_RANGE");
+        same(motor_service_profile_step(0,-167,1000),"PROFILE_SPEED_RANGE");
+        load(fast,5);
+        same(motor_service_mode_prepare_profile(&settling,5),NULL);
+        MotorModeStatus s=run(0,NULL);
+        same(s.reason,"NONE");
+        assert(s.state==5 && s.step==5 && motors[0].cw==0 && peak==1660);
+    } else if (!strcmp(scenario,"short_steps")) {
+        static const int32_t steps[][2]={{166,1000},{0,200},{20,200},{0,1000}};
+        add(5); initialize(5); motors[0].acceleration=1000; load(steps,4);
+        same(motor_service_mode_prepare_profile(&settling,4),NULL);
+        assert(run(0,NULL).state==5);
+    } else if (!strcmp(scenario,"overspeed_slow") || !strcmp(scenario,"overspeed_fast")) {
+        /* 45+20 rpm passes 60; 166+20 passes 176. */
+        static const int32_t a[][2]={{45,3000},{0,1000}}, b[][2]={{166,3000},{0,1000}};
+        add(6); initialize(6); load(scenario[10]=='s' ? a : b,2);
+        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+        MotorModeStatus s=run(1500,runaway);
+        same(s.reason,"PROFILE_OVERSPEED");
+        assert(s.state==6 && motors[0].cw==0);
+    } else if (!strcmp(scenario,"stop_fast")) {
+        static const int32_t b[][2]={{166,5000},{0,1000}};
+        add(4); initialize(4); load(b,2);
+        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+        assert(run(2000,stop).state==7 && motors[0].cw==0 && motors[0].velocity==0);
+    } else if (!strcmp(scenario,"other_joint")) {
+        add(2); initialize(2); load(fast,5);
+        same(motor_service_mode_prepare_profile(&settling,5),"PROFILE_NODE_SPEED");
+        load(slow,2);
+        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+    } else if (!strcmp(scenario,"scan")) {
+        for (uint8_t n=1;n<=6;++n) add(n);
+        same(motor_service_detect(&d),"MULTIPLE_NODES");
+        same(motor_service_select_node(3),"BUS_SCAN_FIRST");
+        same(motor_service_bus_scan(nodes,&count),NULL);
+        assert(count==6);
+        for (unsigned i=0;i<6;++i) assert(nodes[i].node>=1 && nodes[i].node<=6 && nodes[i].nmt==5);
+        same(motor_service_select_node(9),"BUS_SCAN_FIRST");
+        for (uint8_t n=1;n<=6;++n) {
+            same(motor_service_select_node(n),NULL);
+            same(motor_service_detect(&d),NULL);
+            assert(d.node==n && d.configured_node==n);
+        }
+        same(motor_service_apply_node(6,9,&d),"ISOLATE_MOTOR");
+        for (unsigned i=0;i<6;++i) assert(!motors[i].writes);      /* scan and detect never write */
+    } else if (!strcmp(scenario,"scan_seven")) {
+        for (uint8_t n=1;n<=7;++n) add(n);
+        same(motor_service_bus_scan(nodes,&count),"BUS_TOO_MANY_NODES");
+    } else if (!strcmp(scenario,"scan_conflict")) {
+        add(4); add(5); motors[1].extra_heartbeat=clock_us+300000;
+        same(motor_service_bus_scan(nodes,&count),"NODE_CONFLICT");
+    } else if (!strcmp(scenario,"scan_single")) {
+        add(5);
+        same(motor_service_bus_scan(nodes,&count),NULL);
+        assert(count==1);
+        same(motor_service_select_node(5),NULL);
+        same(motor_service_detect(&d),NULL);
+        add(6);                                   /* single-motor rule still applies */
+        same(motor_service_detect(&d),"MULTIPLE_NODES");
+    } else if (!strcmp(scenario,"new_motor")) {
+        add(4); add(5);
+        same(motor_service_bus_scan(nodes,&count),NULL);
+        same(motor_service_select_node(4),NULL);
+        add(6);
+        same(motor_service_detect(&d),"PEER_UNKNOWN_NODE");
+    } else {
+        /* Six motors, node 4 runs, the others stay still and are never written. */
+        static const struct { const char *name, *reason; void (*event)(void); } cases[]={
+            {"six_run",NULL,NULL}, {"peer_silent","PEER_HEARTBEAT_LOST",peer_silent},
+            {"peer_enabled","PEER_ENABLED",peer_enabled}, {"peer_emergency","PEER_EMERGENCY",peer_emergency},
+            {"peer_restart","PEER_RESTARTED",peer_restart}, {"peer_stopped","PEER_STATE_CHANGED",peer_stopped}};
+        unsigned i=0;
+        while (i<6 && strcmp(cases[i].name,scenario)) ++i;
+        assert(i<6);
+        add(4); add(1); add(2); add(3); add(5); add(6);
+        same(motor_service_bus_scan(nodes,&count),NULL);
+        same(motor_service_select_node(4),NULL);
+        same(motor_service_detect(&d),NULL);
+        initialize(4); load(slow,2);
+        same(motor_service_mode_prepare(7,NULL),"MODE7_SINGLE_MOTOR_ONLY");
+        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+        MotorModeStatus s=run(1500,cases[i].event);
+        if (cases[i].reason) { same(s.reason,cases[i].reason); assert(s.state==6); }
+        else assert(s.state==5);
+        assert(motors[0].cw==0);                  /* tested motor ends disabled */
+        for (unsigned k=1;k<6;++k) assert(!motors[k].writes && motors[k].velocity==0);
+    }
+    printf("MOTOR_BUS PASS %s\n",scenario);
+    return 0;
+}

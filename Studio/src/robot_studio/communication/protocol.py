@@ -54,6 +54,33 @@ def recover_command(request_id):
     return _command("CAN_RECOVER", request_id)
 
 
+def bus_scan_command(request_id):
+    return _command("BUS_SCAN", request_id)
+
+
+def parse_bus_nodes(line, request_id):
+    """Return ((node, NMT state), ...) for every motor heard on the bus."""
+    parts = _response_parts(line, request_id)
+    if len(parts) < 7 or parts[3] != "NODES":
+        raise ProtocolError("Invalid bus scan response")
+    count = _uint(parts[4], 6)
+    if len(parts) != 5 + 2 * count:
+        raise ProtocolError("Invalid bus scan response")
+    nodes = tuple((_node(_uint(parts[i], 126)), _uint(parts[i + 1], 127)) for i in range(5, len(parts), 2))
+    if len({node for node, _ in nodes}) != count or any(nmt not in (4, 5, 127) for _, nmt in nodes):
+        raise ProtocolError("Invalid bus scan response")
+    return tuple(sorted(nodes))
+
+
+def select_node_command(request_id, node):
+    return f"{_command('SELECT_NODE', request_id)},{_node(node)}"
+
+
+def parse_selected(line, request_id, node):
+    if _response_parts(line, request_id)[3:] != ["SELECTED", str(node)]:
+        raise ProtocolError("Motor selection mismatch")
+
+
 def _node(value):
     if not isinstance(value, int) or not 1 <= value <= 126:
         raise ProtocolError("Invalid node ID")
@@ -245,7 +272,9 @@ class SettlingSettings:
 
 
 PROFILE_MAX_STEPS = 32
-PROFILE_MAX_RPM = 50
+PROFILE_MAX_RPM = 166           # rated speed of the M6030G9B (J4, J5, J6), with capability MODE3_SPEED166
+PROFILE_COMMON_RPM = 50         # every other joint, and older firmware
+PROFILE_FAST_NODES = (4, 5, 6)
 PROFILE_MIN_HOLD_MS = 200
 PROFILE_MAX_TOTAL_MS = 60_000
 

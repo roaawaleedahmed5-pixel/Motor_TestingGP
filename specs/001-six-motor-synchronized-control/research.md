@@ -65,13 +65,17 @@ An earlier attempt (wider idle band, 7 samples, same instant fault above 5) did 
 | `STUDIO_CAP,3,<id>,MODE3_PROFILE1` | controller to PC | can run a custom Mode 3 speed table |
 | `MODE_STATUS,<id>,<token>,20,1` | PC to controller | status, 20 Hz samples, also current and PWM |
 | `STUDIO_AUX,1,<hex>` | controller to PC | after a `STUDIO_TEL` line: token 8, sequence 8, node 2, mode 2, time 16, current age 8, PWM age 8, current 4, PWM 4 hex digits |
+| `STUDIO_CAP,3,<id>,MODE3_SPEED166` | controller to PC | custom table up to 166 rpm on nodes 4 to 6 |
+| `STUDIO_CAP,3,<id>,BUS_SCAN1` | controller to PC | can list the motors on the bus and select one |
+| `BUS_SCAN,<id>` | PC to controller | listen 3.5 s. Reply `STUDIO,3,<id>,NODES,<count>,<node>,<nmt>,...` |
+| `SELECT_NODE,<id>,<node>` | PC to controller | later commands address this scanned node. Reply `STUDIO,3,<id>,SELECTED,<node>` |
 | `PROFILE_CLEAR,<id>` | PC to controller | empty the staged table. Reply `STUDIO,3,<id>,PROFILE,0,0` |
 | `PROFILE_STEP,<id>,<index>,<rpm>,<hold_ms>` | PC to controller | add step `index` (must be the next one). Reply `STUDIO,3,<id>,PROFILE,<count>,<total_ms>` |
 | `MODE_PREPARE,<id>,3,<timeout>,<samples>,<interval>,<count>` | PC to controller | prepare Mode 3 with the staged table of `count` steps |
 
 The controller's receive buffer is 64 characters per line, which is why the table is sent one step per line.
 
-Custom table rules in the firmware (`motor_service.c`, `profile_tick`): a step ends when its hold time has passed. Faults: speed above 60 rpm (`PROFILE_OVERSPEED`), target speed not reached within 2 s or rest not reached within 4 s (`TARGET_TIMEOUT`), turning against the target after reaching it (`PROFILE_DIRECTION`). The laptop must keep polling; after 3 s without a status request the controller stops the motor.
+Custom table rules in the firmware (`motor_service.c`, `profile_tick`): a step ends when its hold time has passed. Faults: speed above 60 rpm, or for steps above 50 rpm more than 10 rpm above the step (`PROFILE_OVERSPEED`), target speed not reached within 2 s or rest not reached within 4 s (`TARGET_TIMEOUT`), turning against the target after reaching it (`PROFILE_DIRECTION`). The laptop must keep polling; after 3 s without a status request the controller stops the motor.
 
 ## Parameter estimation
 
@@ -79,3 +83,40 @@ Custom table rules in the firmware (`motor_service.c`, `profile_tick`): a step e
 - Mechanical fit: Kt i = J dw/dt + B w + Tc sign(w). Without Kt the results are J/Kt, B/Kt and Tc/Kt. The script assumes Kt = Ke when none is given and says so.
 - At about 18 samples per second the fits see only slow changes. The winding inductance cannot be found.
 - The example file is simulated from R 1.5, Ke 1.2, Kt 1.2, J 0.02, B 0.05, Tc 0.15. A Python copy of the fits recovered 1.4999, 1.1999, 0.0200, 0.0491, 0.1500.
+
+## Speed limit 166 rpm (2026-12-25)
+
+The team asked for 166 rpm. **This limit was raised before bench evidence above 51 rpm existed, which is an exception to rule 1 of the constitution.** It does not count as verified until T022 has passed.
+
+Reasons for the value:
+
+- The M6030G9B nameplates (three photos in the evidence package) say Nn 166 rpm, 100 W, 24 to 36 V, 4.4 A, 32768 counts.
+- The reported speed and the encoder agree with the nameplate. In run `86235064` (45 rpm for 10 s) the position moved about 32 950 counts per turn of the reported speed.
+- Seven completed Mode 3 runs on nodes 4 and 5 reached at most 50.9 rpm for a 50 rpm command.
+
+| Run | Node | Highest command | Highest speed | Result |
+| --- | --- | --- | --- | --- |
+| 2d2aa6b9 | 4 | 50 rpm | 49.8 rpm | complete |
+| 7df53397 | 4 | 50 rpm | 50.9 rpm | complete |
+| 9baafd22 | 4 | 49 rpm | 48.9 rpm | complete |
+| 86235064 | 4 | 45 rpm | 46.1 rpm | complete |
+| T022 | | 60, 80, 100, 130, 166 rpm | | not run |
+
+What changed with the limit:
+
+- Only nodes 4 to 6 may exceed 50 rpm. The node number stands for the model, so a wrong node number gives a wrong limit. J1, J2 and J3 are other models.
+- The overspeed trip stays at 60 rpm for steps up to 50 rpm. For faster steps it is the step speed plus 10 rpm (176 rpm at most).
+- Table speeds were stored in 8 bits, which cannot hold more than 127. They now use 16 bits.
+- Fixed Mode 1, 3 and 7 tests are unchanged.
+
+Not known: whether the drive reaches 166 rpm on 24 V, and whether braking from 166 rpm lifts the supply above 26.4 V, which the firmware reports as `MOTOR_VOLTAGE` and answers by disabling the motor.
+
+## Several motors on one bus (2026-12-25)
+
+Verified by simulation only (`Studio/tests/test_motor_bus.c`, the real firmware logic with up to seven simulated motors).
+
+- The scan only listens. More than six motors, or two motors with one number, is an error. Two motors whose heartbeats are exactly half a period apart cannot be told from one motor.
+- One motor is tested at a time. The others are never written to individually. All motors hear the controller heartbeat, which can bring an idle motor back from its heartbeat alarm, still disabled.
+- The tested motor is disabled if another motor goes silent for 1.5 s, restarts, changes state during motion, sends an emergency frame, reports itself enabled, or was not in the scan.
+- Refused with several motors: Mode 7, and changing a node number.
+- Current (0x6078) stays at 4 or 8 mA whatever the motor does. This question is parked at the team's request, so T021 stays open.

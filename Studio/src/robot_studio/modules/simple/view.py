@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from ... import matlab_export
 from ...communication.protocol import (
-    PROFILE_MAX_RPM, PROFILE_MAX_STEPS, PROFILE_MAX_TOTAL_MS, ProtocolError, VelocityProfile,
+    PROFILE_COMMON_RPM, PROFILE_FAST_NODES, PROFILE_MAX_RPM, PROFILE_MAX_STEPS, PROFILE_MAX_TOTAL_MS, ProtocolError, VelocityProfile,
 )
 from ..experiments.plot import MEASURED, REFERENCE, Plot
 
@@ -29,13 +29,14 @@ PLOTS = (("velocity_rpm", "Velocity (rpm)", "command_velocity_rpm"),
          ("current_A", "Current (A)", None), ("pwm_percent", "PWM (%)", None))
 CUSTOM = "custom"
 PROFILE_CAPABILITY = "MODE3_PROFILE1"
+SPEED_CAPABILITY = "MODE3_SPEED166"
 AUXILIARY_CAPABILITY = "MODE_OBSERVE_AUX1"
 STOP_STEP = (0, 1000)       # added automatically when the table does not end at 0 rpm
 DEFAULT_TABLE = ((20, 3.0), (40, 3.0), (0, 2.0), (-20, 3.0))
 TABLE_HEADER = ["speed_rpm", "hold_s"]
 
 
-def profile_from_rows(rows):
+def profile_from_rows(rows, max_rpm=PROFILE_MAX_RPM):
     """Build the table sent to the Tiva from (speed rpm, hold s) text pairs.
 
     Raises ValueError with a message for the operator. A final stop step is
@@ -49,6 +50,8 @@ def profile_from_rows(rows):
             raise ValueError(f"Step {number}: type a number for speed and time") from None
         if not math.isfinite(rpm) or rpm != int(rpm):
             raise ValueError(f"Step {number}: speed must be a whole number of rpm")
+        if abs(rpm) > max_rpm:
+            raise ValueError(f"Step {number}: speed must be between -{max_rpm} and {max_rpm} rpm")
         if not 0 < seconds <= PROFILE_MAX_TOTAL_MS / 1000:
             raise ValueError(f"Step {number}: hold time must be between 0.2 and {PROFILE_MAX_TOTAL_MS // 1000} s")
         steps.append((int(rpm), round(seconds * 1000)))
@@ -96,6 +99,12 @@ class SimpleView(QWidget):
         self.detect = QPushButton("Detect motor")
         self.detect.clicked.connect(self.detect_requested.emit)
         self.motor = QLabel("Not detected")
+        # Shown only when the bus scan found more than one motor.
+        self.motor_choice = QComboBox()
+        self.motor_choice.setAccessibleName("Motor to test")
+        self.motor_choice.hide()
+        self.motor_choice.currentIndexChanged.connect(lambda *_: self.set_context(*self._context))
+        box.addWidget(self.motor_choice)
         box.addWidget(self.detect)
         box.addWidget(self.motor)
         steps.addWidget(motor)
@@ -118,6 +127,7 @@ class SimpleView(QWidget):
         mode_view.mode.currentIndexChanged.connect(self._follow_test)
         self.capabilities = frozenset()
         self._profile_error = ""
+        self._speed_limit = PROFILE_MAX_RPM
         self.name = QLineEdit(maxLength=100, placeholderText="Optional, e.g. J4 velocity test")
         self.name.textChanged.connect(experiments_view.run_name.setText)
         experiments_view.run_name.textChanged.connect(self.name.setText)
@@ -222,6 +232,26 @@ class SimpleView(QWidget):
         self.refresh()
         self.set_context(*self._context)
 
+    def set_motors(self, nodes):
+        """Motors heard by the last bus scan: ((node, NMT state), ...)."""
+        kept = self.chosen_motor()
+        self.motor_choice.clear()
+        self.motor_choice.addItem("Choose the motor to test…", None)
+        for node, _ in nodes:
+            self.motor_choice.addItem(f"Node {node}", node)
+        self.motor_choice.setCurrentIndex(max(0, self.motor_choice.findData(kept)))
+        self.motor_choice.setVisible(len(nodes) > 1)
+
+    def chosen_motor(self):
+        return self.motor_choice.currentData()
+
+    def _limit_for(self, node, connected):
+        """Highest table speed the connected firmware accepts for this motor."""
+        if connected and (SPEED_CAPABILITY not in self.capabilities or
+                          node is not None and node not in PROFILE_FAST_NODES):
+            return PROFILE_COMMON_RPM
+        return PROFILE_MAX_RPM
+
     def _choose_supply(self, *_):
         value = self.supply.currentData()
         if value is not None:
@@ -292,7 +322,7 @@ class SimpleView(QWidget):
             rows = [tuple(cell.strip() for cell in row) for row in rows[1:] if row]
             if any(len(row) != 2 for row in rows) or len(rows) > PROFILE_MAX_STEPS:
                 raise ValueError(f"Use two columns and at most {PROFILE_MAX_STEPS} steps")
-            profile_from_rows(rows)
+            profile_from_rows(rows, self._speed_limit)
         except (OSError, ValueError, csv.Error) as exc:
             self.table_note.setText(f"Not loaded: {exc}")
             return
@@ -313,13 +343,15 @@ class SimpleView(QWidget):
         self._profile_error = ""
         if self.test.currentData() == CUSTOM:
             try:
-                profile = profile_from_rows(self._rows())
+                profile = profile_from_rows(self._rows(), self._speed_limit)
                 steps = profile.steps
                 added = " A stop step (0 rpm, 1 s) is added at the end." if len(steps) > self.table.rowCount() else ""
+                fast = ("" if max(abs(s[0]) for s in steps) <= PROFILE_COMMON_RPM else
+                        " Above 50 rpm is not proven on the bench yet: go up in steps (60, 80, 100, 130, 166).")
                 self.table_note.setText(
                     f"{len(steps)} steps, {sum(s[1] for s in steps) / 1000:g} s. Limits: "
-                    f"±{PROFILE_MAX_RPM} rpm, {PROFILE_MAX_TOTAL_MS // 1000} s in total. "
-                    f"The motor turns freely with no travel limit.{added}")
+                    f"±{self._speed_limit} rpm, {PROFILE_MAX_TOTAL_MS // 1000} s in total. "
+                    f"The motor turns freely with no travel limit.{added}{fast}")
             except ValueError as exc:
                 self._profile_error = str(exc)
                 self.table_note.setText(self._profile_error)
@@ -350,6 +382,12 @@ class SimpleView(QWidget):
 
     def set_context(self, node, connected, busy, state, result, problem):
         self._context = (node, connected, busy, state, result, problem)
+        limit = self._limit_for(node, connected)
+        if limit != self._speed_limit:
+            self._speed_limit = limit
+            self.table.setHorizontalHeaderLabels([f"Speed (±{limit} rpm)", "Hold (0.2–60 s)"])
+            self._table_changed()       # checks the table again, then returns here
+            return
         moving = state in (3, 4)
         chosen = self.supply.currentData() is not None
         blocker = self._custom_blocker(connected)
@@ -358,11 +396,16 @@ class SimpleView(QWidget):
         self.signal_note.setText(missing)
         self.signal_note.setVisible(bool(missing))
         self.detect.setEnabled(connected and not busy and not moving)
+        self.motor_choice.setEnabled(self.detect.isEnabled())
         self.motor.setText(f"Node {node} detected" if node is not None else "Not detected")
+        # The buttons act on the detected motor, never on a newly chosen one.
+        other = self.chosen_motor()
+        other = "" if node is None or other in (None, node) else (
+            f"Node {other} is chosen but node {node} is still active. Click Detect motor first.")
         for primary, twin in self._twins:
-            blocked = bool(blocker) and twin in (self.prepare, self.start)
+            blocked = bool(other) and twin is not self.stop or bool(blocker) and twin in (self.prepare, self.start)
             twin.setEnabled(primary.isEnabled() and (chosen or twin is self.stop) and not blocked)
-            twin.setToolTip(blocker if blocked else primary.toolTip())
+            twin.setToolTip((other or blocker) if blocked else primary.toolTip())
         self.supply.setEnabled(connected and not busy and not moving)
         self.test.setEnabled(self.mode_view.mode.isEnabled())
         self.table_group.setEnabled(not busy and not moving)
@@ -370,6 +413,8 @@ class SimpleView(QWidget):
         hint = self._next_step(node, connected, busy, state, result, problem, chosen)
         if blocker and not moving and not busy and state in (1, 2, 5, 7):
             hint = blocker
+        if other and not moving and not busy:
+            hint = other
         self.hint.setText(hint)
 
     @staticmethod

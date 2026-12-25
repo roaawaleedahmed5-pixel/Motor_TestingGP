@@ -41,7 +41,9 @@ On the motor (one motor, bolted down, nothing on the output):
 - [ ] T020 **BENCH** Fixed Mode 7 test, five times. Expected each time: `MODE7_STREAM,COMPLETE`. Save the `MODE7_FINAL_SAMPLE` lines of every run in `research.md`. If a run faults, record the reason and the samples before changing anything.
 - [ ] T021 Run `estimate_motor_parameters` on three real Mode 3 recordings with current and PWM. Compare R and Ke between them. Check the sign of the current against the direction of rotation and note it (question Q3).
 
-**Gate 1**: T010 to T021 done. Update the guide if anything behaved differently from what it says.
+- [ ] T022 **BENCH** Speed steps for the 166 rpm limit, node 4, 5 or 6, bolted down, nothing on the output. One run each of 60, 80, 100, 130 and 166 rpm: hold 2 s, 0 rpm for 2 s, the same speed reversed for 2 s, 0 rpm. Go to the next speed only if the run completes, the overshoot is below 5 rpm and the voltage stays between 21.6 and 26.4 V. Write each result in `research.md`. Press STOP once at 100 rpm.
+
+**Gate 1**: T010 to T022 done. Update the guide if anything behaved differently from what it says.
 
 ## Phase 2: Mode 7 data and custom Mode 7 paths
 
@@ -59,8 +61,8 @@ On the motor (one motor, bolted down, nothing on the output):
 - [ ] T040 Answer question Q1 (motors in the arm or on the bench) and Q5 (torque inhibition and cutoff). Write the limits per joint in `spec.md`.
 - [ ] T041 **BENCH** Give each motor its own node number, one motor at a time on an otherwise empty bus: Advanced, Motor Testing, Apply, Save, repower, Detect. Label each motor.
 - [ ] T042 **BENCH** Wire two motors: CANH and CANL in a line, 120 ohm at each end only (60 ohm measured with power off), COM of each motor to the controller ground after checking COM is open circuit to that motor's supply.
-- [ ] T043 Firmware: node table (up to 6) with per-node heartbeat observation and state. Detect returns every node found. Refuse two motors with the same node number.
-- [ ] T044 Protocol and desktop: list of detected nodes, choose the node for a test. New capability name.
+- [ ] T043 (written ahead of the gate at the team's request, 2026-12-25; verified by simulation in `Studio/tests/test_motor_bus.c`, not on hardware) Firmware: node table (up to 6) with per-node heartbeat observation and state. Detect returns every node found. Refuse two motors with the same node number.
+- [ ] T044 (written ahead of the gate, verified by test only) Protocol and desktop: list of detected nodes, choose the node for a test. New capability name.
 - [ ] T045 **BENCH** Standstill capture on each of the two nodes with the other one connected and powered. Expected: zero CAN errors.
 - [ ] T046 **BENCH** A Mode 3 test on one node while the other stays disabled and still, then the other way round.
 

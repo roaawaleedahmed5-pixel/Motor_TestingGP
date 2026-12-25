@@ -235,7 +235,7 @@ def test_custom_table_rules():
     from robot_studio.modules.simple.view import profile_from_rows
     assert profile_from_rows([("20", "3"), ("-40", "2.5")]).steps == ((20, 3000), (-40, 2500), (0, 1000))
     assert profile_from_rows([("20", "3"), ("0", "2")]).steps == ((20, 3000), (0, 2000))
-    for rows, message in (([("51", "1")], "between -50 and 50"), ([("20", "0.1")], "at least 0.2"),
+    for rows, message in (([("167", "1")], "between -166 and 166"), ([("20", "0.1")], "at least 0.2"),
                           ([("20.5", "1")], "whole number"), ([("x", "1")], "type a number"),
                           ([("inf", "1")], "whole number"), ([("1e999", "1")], "whole number"),
                           ([("nan", "1")], "whole number"), ([("20", "inf")], "hold time"),
@@ -249,7 +249,10 @@ def test_custom_table_rules():
     assert profile_command(9, 2, -30, 1500) == "PROFILE_STEP,9,2,-30,1500"
     assert len("PROFILE_STEP,4294967295,31,-50,60000") < 64      # Tiva line buffer
     with pytest.raises(ProtocolError):
-        profile_command(9, 0, 60, 1000)
+        profile_command(9, 0, 167, 1000)
+    assert profile_from_rows([("166", "1")]).steps[0] == (166, 1000)
+    with pytest.raises(ValueError, match="between -50 and 50"):
+        profile_from_rows([("51", "1")], 50)
     assert mode_command(9, "PREPARE", 3, SettlingSettings(), profile_steps=3) == "MODE_PREPARE,9,3,1200,3,20,3"
     assert mode_command(9, "PREPARE", 3, SettlingSettings()) == "MODE_PREPARE,9,3,1200,3,20"
     with pytest.raises(ProtocolError):
@@ -389,3 +392,106 @@ def test_touchpad_scrolling_never_loses_the_plot():
                                            Qt.KeyboardModifier.NoModifier, Qt.ScrollPhase.NoScrollPhase, False))
     assert plot.time_range() == pytest.approx((-0.2, 10.2))
     plot.close()
+
+
+def test_speed_limit_follows_firmware_and_motor(tmp_path):
+    from robot_studio.main_window import MainWindow
+    from robot_studio.modules.simple.view import CUSTOM
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        simple, modes = window.simple_view, window.mode_view
+        simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
+        simple.table.item(0, 0).setText("166")
+        assert modes.custom_profile.steps[0] == (166, 3000)
+        assert "not proven on the bench" in simple.table_note.text()
+        old = frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
+        window._connected = True
+        for node, capabilities, allowed in ((4, old, False), (4, old | {"MODE3_SPEED166"}, True),
+                                            (2, old | {"MODE3_SPEED166"}, False), (6, old | {"MODE3_SPEED166"}, True)):
+            window._mode_node, window._capabilities = node, capabilities
+            window._controls()
+            assert (modes.custom_profile is not None) == allowed, (node, capabilities)
+            limit = 166 if allowed else 50
+            assert f"±{limit} rpm" in simple.table.horizontalHeaderItem(0).text()
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_detect_scans_then_uses_only_the_chosen_motor(tmp_path):
+    from robot_studio.communication.connection import Completion
+    from robot_studio.communication.protocol import ProtocolError, parse_bus_nodes
+    from robot_studio.main_window import MainWindow
+    from robot_studio.modules.motor_testing.service import MotorService
+    from robot_studio.worker import Worker
+
+    class Bus:
+        connected = pending = False
+
+        def __init__(self, nodes):
+            self.nodes, self.capabilities, self.sent, self.selected = nodes, {"BUS_SCAN1"}, [], None
+
+        def request(self, command, parser, timeout):
+            line = command(7)
+            self.sent.append(line)
+            name, node = line.split(",")[0], line.split(",")[-1]
+            if name == "BUS_SCAN":
+                reply = f"NODES,{len(self.nodes)}," + ",".join(f"{n},5" for n in self.nodes)
+            elif name == "SELECT_NODE":
+                self.selected, reply = int(node), f"SELECTED,{node}"
+            else:
+                reply = f"OK,{self.selected},5,{self.selected},0,1076,3,0,0"
+            self.pending, self.connected = True, True
+            self.reply = lambda: Completion(parser(f"STUDIO,3,7,{reply}", 7))
+
+        def poll(self):
+            if self.pending:
+                self.pending = False
+                return self.reply()
+
+        def close(self):
+            self.connected = False
+
+    def detect(nodes, args):
+        worker, bus = Worker(), Bus(nodes)
+        worker._connection, worker._motor = bus, MotorService(bus)
+        done, failed, seen = [], [], []
+        worker.completed.connect(lambda action, value: done.append(value.node))
+        worker.failed.connect(lambda action, message, connected: failed.append((message, connected)))
+        worker.bus_nodes.connect(seen.append)
+        worker.execute("detect", "COM4", args)
+        for _ in range(5):
+            worker._poll()
+        return done, failed, seen, [line.split(",")[0] for line in bus.sent]
+
+    assert detect([5], ()) == ([5], [], [((5, 5),)], ["BUS_SCAN", "SELECT_NODE", "DETECT"])
+    assert detect([4, 5, 6], ())[:2] == ([], [("CHOOSE_MOTOR", True)])      # never guesses
+    assert detect([4, 5, 6], (6,))[0] == [6]
+    assert detect([4, 5], (6,))[:2] == ([], [("CHOOSE_MOTOR", True)])
+    for bad in ("NODES,2,4,5", "NODES,2,4,5,4,5", "NODES,0", "NODES,1,4,9", "NODES,7" + ",1,5" * 7):
+        with pytest.raises(ProtocolError):
+            parse_bus_nodes("STUDIO,3,7," + bad, 7)
+
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        simple, modes = window.simple_view, window.mode_view
+        simple.set_motors(((4, 5),))
+        assert simple.motor_choice.isHidden()
+        simple.set_motors(((4, 5), (5, 5)))
+        assert not simple.motor_choice.isHidden() and simple.chosen_motor() is None
+        window._connected, window._mode_node, window._motion_state = True, 4, 1
+        simple.supply.setCurrentIndex(simple.supply.findData(24))
+        modes._session.initialized(modes.settings())
+        simple.motor_choice.setCurrentIndex(simple.motor_choice.findData(4))
+        window._controls()
+        assert simple.prepare.isEnabled()
+        simple.motor_choice.setCurrentIndex(simple.motor_choice.findData(5))
+        assert not simple.prepare.isEnabled() and not simple.initialize.isEnabled()
+        assert "Click Detect motor first" in simple.hint.text()
+    finally:
+        window.close()
+        app.processEvents()

@@ -14,6 +14,8 @@ Every ordinary command includes a nonzero u32 request ID. A response echoes it. 
 | --- | --- | --- |
 | HELLO,id | READY | 5 s |
 | DETECT,id | OK,... | 8 s |
+| BUS_SCAN,id | NODES,count,node,nmt,... | 10 s |
+| SELECT_NODE,id,node | SELECTED,node | 5 s |
 | CAN_RECOVER,id | RECOVERED | 10 s |
 | APPLY_NODE,id,expected,target | OK,... | 15 s |
 | SAVE_NODE,id,target | OK,... | 15 s |

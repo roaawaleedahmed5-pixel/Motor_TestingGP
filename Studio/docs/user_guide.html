@@ -99,7 +99,7 @@ uv sync --python 3.13</pre>
 <table>
   <tr><th style="width:4%">#</th><th style="width:30%">Do this</th><th>What happens</th></tr>
   <tr><td>1</td><td>Choose the serial port and click <b>Connect</b></td><td>The status line shows "Connected to Studio firmware v3". If it times out, press RESET on the LaunchPad and try again.</td></tr>
-  <tr><td>2</td><td>Click <b>Detect motor</b></td><td>Shows the node number, for example "Node 4 detected". Only reads from the motor.</td></tr>
+  <tr><td>2</td><td>Click <b>Detect motor</b></td><td>Shows the node number, for example "Node 4 detected". Only reads from the motor. If several motors are connected, choose one from the list that appears and click <b>Detect motor</b> again.</td></tr>
   <tr><td>3</td><td>Choose <b>Motor supply</b></td><td>24 V or 36 V, as printed on the motor nameplate. Initialize stays grey until you choose.</td></tr>
   <tr><td>4</td><td>Click <b>Initialize</b> and confirm</td><td>Writes temporary settings (heartbeat, current limit, profile speed) and checks the motor is disabled. Nothing is saved in the motor.</td></tr>
   <tr><td>5</td><td>Choose the <b>Test</b>, type a name, click <b>Prepare</b></td><td>Sets the mode and checks the motor is still. Start with Mode 3.</td></tr>
@@ -128,7 +128,7 @@ uv sync --python 3.13</pre>
 <ul>
   <li><b>Add</b> and <b>Remove</b> change the rows. Double-click a cell to edit it. The line under the table shows the number of steps and the total time, or what is wrong.</li>
   <li><b>Save&hellip;</b> and <b>Load&hellip;</b> keep tables as small CSV files, so you can have many profiles. The file has the header <code>speed_rpm,hold_s</code> and one line for each step.</li>
-  <li>Limits, checked by the program and again by the Tiva: speed between &minus;50 and +50 rpm in whole numbers, each hold at least 0.2 s, at most 32 steps and 60 s in total.</li>
+  <li>Limits, checked by the program and again by the Tiva: speed between &minus;166 and +166 rpm in whole numbers for nodes 4, 5 and 6 (&minus;50 to +50 rpm for the other joints and for older firmware), each hold at least 0.2 s, at most 32 steps and 60 s in total.</li>
   <li>The test always ends at 0 rpm. If your last row is not 0, a stop step is added.</li>
   <li>After changing the table, click <b>Prepare</b> again.</li>
 </ul>

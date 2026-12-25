@@ -64,7 +64,7 @@ const char *motor_service_profile_clear(void) { profile_count=0; profile_total=0
 const char *motor_service_profile_step(unsigned index,int32_t rpm,uint32_t hold_ms)
 {
     if (index!=profile_count) return "PROFILE_INDEX";
-    if (rpm< -50 || rpm>50) return "PROFILE_SPEED_RANGE";
+    if (rpm< -166 || rpm>166) return "PROFILE_SPEED_RANGE";
     profile_last_rpm=rpm; profile_total+=hold_ms; ++profile_count;
     return NULL;
 }
@@ -79,6 +79,10 @@ const char *motor_service_fault_disable(uint8_t node,MotorInitReport *out) { (vo
 const char *motor_service_initialize(uint8_t node,const MotorInitSettings *settings,MotorInitReport *out)
 { (void)node; (void)settings; (void)out; return NULL; }
 const char *motor_service_detect(MotorDetection *out) { (void)out; return NULL; }
+static uint8_t selected_node;
+const char *motor_service_bus_scan(MotorBusNode *nodes,unsigned *count)
+{ nodes[0]=(MotorBusNode){4,5}; nodes[1]=(MotorBusNode){6,127}; *count=2; return NULL; }
+const char *motor_service_select_node(uint8_t node) { selected_node=node; return node==4 ? NULL : "BUS_SCAN_FIRST"; }
 const char *motor_service_apply_node(uint8_t old,uint8_t next,MotorDetection *out)
 { (void)old; (void)next; (void)out; return NULL; }
 const char *motor_service_save_node(uint8_t node,MotorDetection *out) { (void)node; (void)out; return NULL; }
@@ -244,7 +248,7 @@ int main(void)
     studio_dispatch("PROFILE_STEP,20,1,0,1000");
     assert(profile_count==2 && profile_last_rpm==0 && profile_total==2500);
     studio_dispatch("PROFILE_STEP,21,1,10,1000");   /* wrong index */
-    studio_dispatch("PROFILE_STEP,22,2,60,1000");   /* too fast */
+    studio_dispatch("PROFILE_STEP,22,2,167,1000");   /* too fast */
     studio_dispatch("PROFILE_STEP,23,2,10");        /* malformed: no reply */
     assert(profile_count==2);
     studio_dispatch("MODE_PREPARE,24,3,1200,3,20");
@@ -257,5 +261,10 @@ int main(void)
     assert(profile_count==2 && replies==before+1);
     realtime=false;
     puts("Studio observation framing, deferral, backpressure, Stop and terminal accounting passed");
+    studio_dispatch("BUS_SCAN,31");
+    studio_dispatch("SELECT_NODE,32,4");
+    studio_dispatch("SELECT_NODE,33,5");
+    studio_dispatch("SELECT_NODE,34");          /* malformed: no reply, no call */
+    assert(selected_node==5);
     return 0;
 }

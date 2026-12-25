@@ -83,7 +83,7 @@ class MainWindow(QMainWindow):
         self.activity_button.toggled.connect(self._set_activity_visibility)
         self.tabs.currentChanged.connect(self._show_activity_for_tab)
         self._show_activity_for_tab(0)
-        self.simple_view.detect_requested.connect(lambda: self._start("detect"))
+        self.simple_view.detect_requested.connect(self._detect)
         self.simple_view.end_requested.connect(lambda: self._start("mode_end"))
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 1)
@@ -104,6 +104,7 @@ class MainWindow(QMainWindow):
         self.worker.failed.connect(self._failed)
         self.worker.log.connect(self.log.capture)
         self.worker.mode_status.connect(self._mode_status)
+        self.worker.bus_nodes.connect(self.simple_view.set_motors)
         self.thread.started.connect(self.worker.start_monitor)
         self.thread.finished.connect(self.worker.shutdown)
         self.thread.finished.connect(self.worker.deleteLater)
@@ -115,7 +116,7 @@ class MainWindow(QMainWindow):
         self.connect_button.clicked.connect(self._toggle_connection)
         self.recover_button.clicked.connect(self._recover_can)
         self.fault_disable_button.clicked.connect(self._fault_disable)
-        self.view.detect_requested.connect(lambda: self._start("detect"))
+        self.view.detect_requested.connect(self._detect)
         self.view.apply_requested.connect(self._apply_node)
         self.view.save_requested.connect(self._save_node)
         self.view.new_node.valueChanged.connect(self._controls)
@@ -198,6 +199,10 @@ class MainWindow(QMainWindow):
         self.simple_view.capabilities = self._capabilities
         self.simple_view.set_context(self._mode_node, self._connected, self._busy,
                                      self._motion_state, self._last_mode, self._problem)
+
+    def _detect(self):
+        node = self.simple_view.chosen_motor()
+        self._start("detect", () if node is None else (node,))
 
     def _toggle_connection(self):
         self._start("disconnect" if self._connected else "connect")
@@ -392,6 +397,7 @@ class MainWindow(QMainWindow):
             self._connected = True
             self._connection_session = uuid4().hex
             self._capabilities = result
+            self.simple_view.set_motors(())
             self.status.setText("Connected to Studio firmware v3")
         elif action == "disconnect":
             self._connected = False
@@ -451,6 +457,8 @@ class MainWindow(QMainWindow):
                 "Then press Detect Motor to verify the change.")
 
     def _failed(self, action, message, connected):
+        if message == "CHOOSE_MOTOR":
+            message = "Several motors are on the bus. Choose the motor to test, then click Detect motor"
         self._active_action, self._active_args = None, ()
         self._busy = False
         self._connected = connected

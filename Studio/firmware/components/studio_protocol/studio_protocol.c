@@ -267,6 +267,8 @@ void studio_dispatch(const char *line)
     bool end = len == 8 && !memcmp(line,"MODE_END",len);
     bool profile_clear = len == 13 && !memcmp(line,"PROFILE_CLEAR",len);
     bool profile_step = len == 12 && !memcmp(line,"PROFILE_STEP",len);
+    bool scan = len == 8 && !memcmp(line,"BUS_SCAN",len);
+    bool select = len == 11 && !memcmp(line,"SELECT_NODE",len);
     uint32_t token=0;
     bool dynamic=false, auxiliary=false;
     if (status && observation_output && *p==',') {
@@ -325,7 +327,7 @@ void studio_dispatch(const char *line)
         fflush(stdout);
         return;
     }
-    if (apply || save || init || prepare || fault_disable) {
+    if (apply || save || init || prepare || fault_disable || select) {
         if (*p++ != ',' || !decimal(&p, &a) || a < 1 || a > 126) return;
         if (apply && (*p++ != ',' || !decimal(&p, &b) || b < 1 || b > 126)) return;
     }
@@ -362,7 +364,7 @@ void studio_dispatch(const char *line)
             }
         }
     }
-    if (*p || !(hello || detect || recover || fault_disable || apply || save || init || prepare || start || stop || status || end)) return;
+    if (*p || !(hello || detect || recover || fault_disable || apply || save || init || prepare || start || stop || status || end || scan || select)) return;
     if(fault_disable) {
         MotorInitReport r={0};
         const char *e=motor_service_fault_disable((uint8_t)a,&r);
@@ -404,6 +406,20 @@ void studio_dispatch(const char *line)
         const char *e=motor_service_mode_end();
         if (e) { printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e); fflush(stdout); return; }
     }
+    if (scan || select) {
+        MotorBusNode nodes[MOTOR_BUS_MAX_NODES];
+        unsigned count=0;
+        const char *e=scan ? motor_service_bus_scan(nodes,&count) : motor_service_select_node((uint8_t)a);
+        if (e) printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e);
+        else if (select) printf("STUDIO,3,%" PRIu32 ",SELECTED,%u\n",id,(unsigned)a);
+        else {
+            printf("STUDIO,3,%" PRIu32 ",NODES,%u",id,count);
+            for (unsigned i=0;i<count;++i) printf(",%u,%u",(unsigned)nodes[i].node,(unsigned)nodes[i].nmt);
+            puts("");
+        }
+        fflush(stdout);
+        return;
+    }
     if (hello) {
         if (acquisition_handler)
             printf("STUDIO_CAP,3,%" PRIu32 ",AQ1\n",id);
@@ -413,6 +429,8 @@ void studio_dispatch(const char *line)
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE_AUX1\n",id);
         }
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_SPEED166\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);
         return;

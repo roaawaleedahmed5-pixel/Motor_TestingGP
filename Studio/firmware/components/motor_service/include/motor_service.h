@@ -41,6 +41,16 @@ const char *motor_service_fault_disable(uint8_t expected, MotorInitReport *resul
 // Returns NULL on success, otherwise an error token. Never writes motor state.
 const char *motor_service_detect(MotorDetection *result);
 
+/* Several motors on one bus, one tested at a time. The scan only listens.
+ * Selecting a scanned node makes every later operation address that node while
+ * the others are supervised: an idle motor that disappears, restarts, reports
+ * an emergency, or reports itself enabled stops and disables the tested one.
+ * With one motor on the bus nothing changes. */
+#define MOTOR_BUS_MAX_NODES 6U
+typedef struct { uint8_t node, nmt; } MotorBusNode;
+const char *motor_service_bus_scan(MotorBusNode *nodes, unsigned *count);
+const char *motor_service_select_node(uint8_t node);
+
 /* Single isolated actuator; no drive-control or reset commands. */
 const char *motor_service_apply_node(uint8_t expected, uint8_t target, MotorDetection *result);
 const char *motor_service_save_node(uint8_t expected, MotorDetection *result);
@@ -61,7 +71,12 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
  * copied at Prepare. Each step holds one speed for a fixed time and the last
  * step must be 0 rpm. Travel is not limited; speed and total time are. */
 #define MOTOR_PROFILE_MAX_STEPS 32U
-#define MOTOR_PROFILE_MAX_RPM 50
+/* 166 rpm is the rated speed (Nn) on the M6030G9B nameplate: joints J4, J5 and
+ * J6, nodes 4 to 6. The other joints are different models and stay at 50 rpm.
+ * Bench evidence so far ends at 51 rpm; see research.md, "Speed limit 166 rpm",
+ * for the steps that must pass before 166 rpm counts as verified. */
+#define MOTOR_PROFILE_MAX_RPM 166
+#define MOTOR_PROFILE_COMMON_RPM 50
 #define MOTOR_PROFILE_MIN_HOLD_MS 200U
 #define MOTOR_PROFILE_MAX_TOTAL_MS 60000U
 const char *motor_service_profile_clear(void);

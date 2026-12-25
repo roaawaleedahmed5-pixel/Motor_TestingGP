@@ -16,6 +16,7 @@ class Worker(QObject):
     failed = Signal(str, str, bool)
     log = Signal(str)
     mode_status = Signal(object)
+    bus_nodes = Signal(object)
     experiment_observation = Signal(str, object, object, object)
 
     def __init__(self):
@@ -70,7 +71,9 @@ class Worker(QObject):
         try:
             completion = self._connection.poll()
             if completion is not None and self._chain:
-                # Loading a custom table: send the next request of the same action.
+                # One action, several requests: bus scan then detect, or a custom table.
+                if self._action == "detect" and completion.value is not None:
+                    self.bus_nodes.emit(completion.value)
                 self._chain.pop(0)()
                 return
             if completion is not None:
@@ -172,7 +175,12 @@ class Worker(QObject):
             elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
                 self._modes.operation(action[5:].upper(), *args)
             elif action == "detect":
-                self._motor.detect()
+                if "BUS_SCAN1" in self._connection.capabilities:
+                    wanted = args[0] if args else None
+                    self._chain = [lambda: self._motor.select(wanted), self._motor.detect]
+                    self._motor.scan()
+                else:
+                    self._motor.detect()
             else:
                 raise RuntimeError("Invalid action")
             if not self._connection.pending:
