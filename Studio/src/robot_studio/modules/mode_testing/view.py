@@ -33,6 +33,7 @@ class ModeTestingView(QWidget):
         super().__init__()
         self._node = None
         self.custom_profile = None
+        self._custom_blocker = ""
         self._session = ModeSession()
         self._available = False
         layout = QVBoxLayout(self)
@@ -178,6 +179,12 @@ class ModeTestingView(QWidget):
             self.custom_profile = profile
             self._profile_changed()
 
+    def set_custom_blocker(self, reason):
+        """Why the chosen custom table cannot run; empty when it can or is not used."""
+        if reason != self._custom_blocker:
+            self._custom_blocker = reason
+            self._buttons()
+
     def mark_prepared(self, result, submitted_args):
         self._session.prepared(result, submitted_args)
         self._buttons()
@@ -227,9 +234,11 @@ class ModeTestingView(QWidget):
         self.settling_group.setEnabled(ready)
         settings, args = self.settings(), self.prepare_args()
         blocker = self._session.prepare_blocker(self._node, self._available, settings, args)
+        custom_blocker = self._custom_blocker if self.mode.currentData() == 3 else ""
+        blocker = blocker or custom_blocker or None
         self.prepare_button.setEnabled(blocker is None)
         self.prepare_button.setToolTip(blocker or "")
-        can_start = self._session.can_start(self._node, self._available, settings, args)
+        can_start = not custom_blocker and self._session.can_start(self._node, self._available, settings, args)
         self.start_button.setEnabled(can_start)
         self.start_button.setToolTip("" if can_start else (blocker or "Prepare selected mode with current settling settings"))
         self.stop_button.setEnabled(self._available and state in (2,3))

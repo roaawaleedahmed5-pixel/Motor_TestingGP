@@ -4,6 +4,7 @@ It adds no motor behaviour. Every button presses the matching Mode Testing
 button, so all existing checks, confirmations and firmware limits still apply.
 """
 import csv
+import math
 import shutil
 from pathlib import Path
 
@@ -45,7 +46,7 @@ def profile_from_rows(rows):
             rpm, seconds = float(speed), float(hold)
         except (TypeError, ValueError):
             raise ValueError(f"Step {number}: type a number for speed and time") from None
-        if rpm != int(rpm):
+        if not math.isfinite(rpm) or rpm != int(rpm):
             raise ValueError(f"Step {number}: speed must be a whole number of rpm")
         if not 0 < seconds <= PROFILE_MAX_TOTAL_MS / 1000:
             raise ValueError(f"Step {number}: hold time must be between 0.2 and {PROFILE_MAX_TOTAL_MS // 1000} s")
@@ -224,7 +225,9 @@ class SimpleView(QWidget):
         with QSignalBlocker(self.test):
             self.test.setCurrentIndex(index)
         self.table_group.setVisible(False)
+        self._profile_error = ""
         self.mode_view.set_custom_profile(None)
+        self.set_context(*self._context)
 
     def _rows(self):
         def text(row, column):
@@ -313,6 +316,7 @@ class SimpleView(QWidget):
         moving = state in (3, 4)
         chosen = self.supply.currentData() is not None
         blocker = self._custom_blocker(connected)
+        self.mode_view.set_custom_blocker(blocker)
         self.detect.setEnabled(connected and not busy and not moving)
         self.motor.setText(f"Node {node} detected" if node is not None else "Not detected")
         for primary, twin in self._twins:

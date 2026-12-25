@@ -218,6 +218,8 @@ def test_custom_table_rules():
     assert profile_from_rows([("20", "3"), ("0", "2")]).steps == ((20, 3000), (0, 2000))
     for rows, message in (([("51", "1")], "between -50 and 50"), ([("20", "0.1")], "at least 0.2"),
                           ([("20.5", "1")], "whole number"), ([("x", "1")], "type a number"),
+                          ([("inf", "1")], "whole number"), ([("1e999", "1")], "whole number"),
+                          ([("nan", "1")], "whole number"), ([("20", "inf")], "hold time"),
                           ([("20", "30"), ("20", "30")], "at most 60"), ([], "at least one step"),
                           ([("10", "1")] * 32, "1 to 32")):
         with pytest.raises(ValueError, match=message):
@@ -290,15 +292,31 @@ def test_simple_page_custom_speed_table(tmp_path):
         modes._session.initialized(modes.settings())
         window._motion_state = 1
         window._controls()
-        assert modes.prepare_button.isEnabled() and not simple.prepare.isEnabled()
+        assert not modes.prepare_button.isEnabled() and not simple.prepare.isEnabled()
+        assert "cannot run a custom speed table" in modes.prepare_button.toolTip()
         assert "cannot run a custom speed table" in simple.hint.text()
         window._capabilities = frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
         window._controls()
+        assert modes.prepare_button.isEnabled()
         assert simple.prepare.isEnabled() and "Prepare" in simple.hint.text()
 
         simple.table.item(1, 0).setText("80")
         assert modes.custom_profile is None and not simple.prepare.isEnabled()
         assert "between -50 and 50" in simple.hint.text()
+        # An invalid table never falls back to the previous table or the fixed test.
+        for text in ("inf", "1e999", "abc"):
+            simple.table.item(1, 0).setText("45")
+            assert modes.prepare_button.isEnabled()
+            simple.table.item(1, 0).setText(text)
+            assert modes.custom_profile is None and "Step 2" in simple.table_note.text()
+            assert not modes.prepare_button.isEnabled() and not simple.prepare.isEnabled()
+        # Leaving the custom test on the Advanced page clears the block.
+        modes.mode.setCurrentIndex(modes.mode.findData(1))
+        assert modes.prepare_button.isEnabled() and simple.prepare.isEnabled()
+        modes.mode.setCurrentIndex(modes.mode.findData(3))
+        assert modes.prepare_button.isEnabled() and len(modes.prepare_args()) == 2
+        simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
+        assert not modes.prepare_button.isEnabled()
         simple.table.item(1, 0).setText("45")
         assert modes.custom_profile.steps[1] == (45, 3000) and simple.prepare.isEnabled()
 
