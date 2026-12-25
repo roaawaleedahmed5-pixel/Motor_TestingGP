@@ -128,12 +128,15 @@ def auxiliary_sample(run_id, node, mode, token, line, monotonic_ns, wall_ns):
     wire_token, seq, wire_node, wire_mode, stamp, current_age, pwm_age, current, pwm = values
     if (wire_token, wire_node, wire_mode) != (token, node, mode):
         raise ValueError("Current/PWM telemetry does not match this experiment")
-    if max(current_age, pwm_age) == 0xFFFFFFFF or max(current_age, pwm_age) > stamp:
+    # The first firmware with this line marked both ages unknown although the
+    # values were read. Keep the values; an unknown read time stays empty.
+    current_time, pwm_time = (None if age == 0xFFFFFFFF else stamp - age for age in (current_age, pwm_age))
+    if any(time is not None and time < 0 for time in (current_time, pwm_time)):
         raise ValueError("Invalid current/PWM timestamp")
     return Sample(run_id, node, mode, "MODE_OBSERVE_AUX1", "auxiliary", monotonic_ns, wall_ns,
                   firmware_sequence=seq, firmware_time_us=stamp, current_raw=signed(current, 16),
-                  pwm_raw=signed(pwm, 16), current_time_us=stamp - current_age,
-                  pwm_time_us=stamp - pwm_age, validity="fresh")
+                  pwm_raw=signed(pwm, 16), current_time_us=current_time,
+                  pwm_time_us=pwm_time, validity="fresh")
 
 
 OBSERVATION_PREFIX = "STUDIO_TEL,1,"

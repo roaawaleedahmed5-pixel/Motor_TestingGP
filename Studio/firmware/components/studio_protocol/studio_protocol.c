@@ -161,6 +161,11 @@ static void queue_auxiliary(void)
 {
     const MotorObservation *s=&pending_observation.sample;
     if (s->current_us<=0 || s->pwm_us<=0) return;
+    /* These are read after the group is stamped (now_us is its voltage read),
+     * so this line carries its own later stamp. Ages must never be negative. */
+    int64_t stamp=s->now_us;
+    if (s->current_us>stamp) stamp=s->current_us;
+    if (s->pwm_us>stamp) stamp=s->pwm_us;
     char *out=auxiliary_line;
     memcpy(out,"STUDIO_AUX,1,",sizeof("STUDIO_AUX,1,")-1U);
     out+=sizeof("STUDIO_AUX,1,")-1U;
@@ -168,10 +173,10 @@ static void queue_auxiliary(void)
     hex_field(&out,pending_observation.sequence,8);
     hex_field(&out,s->node,2);
     hex_field(&out,s->mode,2);
-    hex_field(&out,(uint32_t)((uint64_t)s->now_us>>32),8);
-    hex_field(&out,(uint32_t)s->now_us,8);
-    hex_field(&out,age_us(s->now_us,s->current_us),8);
-    hex_field(&out,age_us(s->now_us,s->pwm_us),8);
+    hex_field(&out,(uint32_t)((uint64_t)stamp>>32),8);
+    hex_field(&out,(uint32_t)stamp,8);
+    hex_field(&out,age_us(stamp,s->current_us),8);
+    hex_field(&out,age_us(stamp,s->pwm_us),8);
     hex_field(&out,(uint16_t)s->current,4);
     hex_field(&out,(uint16_t)s->pwm,4);
     *out=0;

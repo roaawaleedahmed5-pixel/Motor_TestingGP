@@ -63,9 +63,14 @@ def test_current_and_pwm_line_is_checked():
     assert (row["current_raw"], row["pwm_raw"], row["firmware_sequence"]) == (-6, 3277, 2)
     assert (row["current_time_us"], row["pwm_time_us"]) == (999_600, 999_900)
     for bad in (good[:-1], good.replace("STUDIO_AUX,1,00000009", "STUDIO_AUX,1,00000008"),
-                hex_line("STUDIO_AUX,1,", (9, 2, 4, 3, 1_000_000, 0xFFFFFFFF, 100, 0, 0), AUXILIARY_WIDTHS)):
+                hex_line("STUDIO_AUX,1,", (9, 2, 4, 3, 1_000_000, 1_000_001, 100, 0, 0), AUXILIARY_WIDTHS)):
         with pytest.raises(ValueError):
             auxiliary_sample("run", 4, 3, 9, bad, 0, 0)
+    # First firmware: values read, times unknown. The values must not be lost.
+    unknown = hex_line("STUDIO_AUX,1,", (9, 2, 4, 3, 1_000_000, 0xFFFFFFFF, 0xFFFFFFFF, 8, -1239), AUXILIARY_WIDTHS)
+    row = auxiliary_sample("run", 4, 3, 9, unknown, 0, 0).row()
+    assert (row["current_raw"], row["pwm_raw"], row["validity"]) == (8, -1239, "fresh")
+    assert row["current_time_us"] is None and row["pwm_time_us"] is None
 
 
 def test_recording_writes_one_matlab_csv(tmp_path):

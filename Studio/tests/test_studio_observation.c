@@ -223,6 +223,15 @@ int main(void)
     assert(offered==extra+2 && strlen(optional_line)==73);
     assert(!strncmp(optional_line,"STUDIO_AUX,1,0000004d000000000501",33));
     assert(!strcmp(optional_line+strlen(optional_line)-24,"0000000600000003fffe012c"));
+    /* Real order: both are read after the group stamp (the voltage read). */
+    dynamic_count=2;
+    dynamic_sample.now_us+=50000;
+    dynamic_sample.voltage_us=dynamic_sample.now_us;
+    dynamic_sample.current_us=dynamic_sample.now_us+1200;
+    dynamic_sample.pwm_us=dynamic_sample.now_us+2400;
+    service_optional();
+    assert(offered==extra+4);
+    assert(!strcmp(optional_line+strlen(optional_line)-24,"000004b000000000fffe012c"));
     studio_dispatch("MODE_STATUS,16,77,20");
     assert(!auxiliary_enabled);
     studio_dispatch("MODE_STATUS,17,77,20,2");
