@@ -42,6 +42,7 @@ def main():
         capture("1-start")
         window._connected = True
         window._mode_node = 4
+        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1"})
         window.status.setText("Detection complete")
         simple.supply.setCurrentIndex(simple.supply.findData(24))
         simple.test.setCurrentIndex(simple.test.findData(3))
@@ -56,10 +57,12 @@ def main():
         simple.saved.setText("Saved for MATLAB: C:\\Users\\<you>\\AppData\\Local\\GP Robot Studio\\"
                              "experiments\\<run id>\\matlab_data.csv")
         capture("3-done")
-        window.advanced.setChecked(True)
-        capture("4-advanced")
-        window.advanced.setChecked(False)
-        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE3_PROFILE1"})
+        for name, page in (("4-results", window.experiments_view), ("6-standstill", window.acquisition_view),
+                           ("7-settings", window.settings_page)):
+            window.tabs.setCurrentWidget(page)
+            capture(name)
+        window.tabs.setCurrentWidget(simple)
+        window.resize(1180, 980)
         simple.test.setCurrentIndex(simple.test.findData("custom"))
         simple.name.setText("J4 custom speeds")
         window._mode_status(ModeState(1, 3, 0, 16, 0, 0, 0x414, "NONE"))

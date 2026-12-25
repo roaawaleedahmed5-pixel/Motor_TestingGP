@@ -1,4 +1,4 @@
-# Data Acquisition tab
+# Standstill Capture tab
 
 ## Review (no hardware)
 Choose a folder that holds `aq-*` run folders (or one run folder). The verdict

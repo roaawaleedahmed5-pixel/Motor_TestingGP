@@ -1,4 +1,4 @@
-"""Simple Test page: the normal bench workflow on one screen.
+"""Run Test page: the normal bench workflow on one screen.
 
 It adds no motor behaviour. Every button presses the matching Mode Testing
 button, so all existing checks, confirmations and firmware limits still apply.
@@ -8,11 +8,11 @@ import math
 import shutil
 from pathlib import Path
 
-from PySide6.QtCore import QSignalBlocker, QTimer, QUrl, Signal
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QPushButton, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
 from ... import matlab_export
@@ -77,8 +77,19 @@ class SimpleView(QWidget):
         self._drawn = None
         self._saved = None
         layout = QHBoxLayout(self)
-        steps = QVBoxLayout()
-        layout.addLayout(steps)
+        # Settings scroll on a small screen; Run and STOP below never do.
+        left = QVBoxLayout()
+        layout.addLayout(left)
+        settings_column = QWidget()
+        steps = QVBoxLayout(settings_column)
+        steps.setContentsMargins(0, 0, 0, 0)
+        scroll = QScrollArea(widgetResizable=True)
+        scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setFixedWidth(350)
+        scroll.setWidget(settings_column)
+        left.addWidget(scroll, 1)
+        self._settings_scroll = scroll
 
         motor = QGroupBox("1. Motor")
         box = QVBoxLayout(motor)
@@ -109,9 +120,13 @@ class SimpleView(QWidget):
         self._profile_error = ""
         self.name = QLineEdit(maxLength=100, placeholderText="Optional, e.g. J4 velocity test")
         self.name.textChanged.connect(experiments_view.run_name.setText)
+        experiments_view.run_name.textChanged.connect(self.name.setText)
+        experiments_view.notes.setPlaceholderText("Optional, e.g. load on the joint")
         form.addRow("Motor supply", self.supply)
         form.addRow("Test", self.test)
         form.addRow("Recording name", self.name)
+        form.addRow("Notes", experiments_view.notes)
+        form.addRow(experiments_view.record)
         steps.addWidget(settings)
 
         self.table_group = QGroupBox("Speed table")
@@ -136,9 +151,10 @@ class SimpleView(QWidget):
         self.table.itemChanged.connect(self._table_changed)
         self.table_group.setVisible(False)
         steps.addWidget(self.table_group)
+        steps.addStretch()
 
         run = QGroupBox("3. Run")
-        box = QVBoxLayout(run)
+        box = QGridLayout(run)
         self.initialize = QPushButton("Initialize")
         self.prepare = QPushButton("Prepare")
         self.start = QPushButton("Start")
@@ -150,16 +166,18 @@ class SimpleView(QWidget):
                        (mode_view.start_button, self.start), (mode_view.stop_button, self.stop))
         for primary, twin in self._twins:
             twin.clicked.connect(primary.click)
-            box.addWidget(twin)
         self.end.clicked.connect(self.end_requested.emit)
-        box.addWidget(self.end)
-        steps.addWidget(run)
+        box.addWidget(self.initialize, 0, 0)
+        box.addWidget(self.prepare, 0, 1)
+        box.addWidget(self.start, 1, 0)
+        box.addWidget(self.end, 1, 1)
+        box.addWidget(self.stop, 2, 0, 1, 2)
+        left.addWidget(run)
 
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         self.hint.setStyleSheet("font-weight: bold; padding: 6px;")
-        steps.addWidget(self.hint)
-        steps.addStretch()
+        left.addWidget(self.hint)
         for group in (motor, settings, self.table_group, run, self.hint):
             group.setFixedWidth(330)
 
@@ -220,6 +238,8 @@ class SimpleView(QWidget):
     def _choose_test(self, *_):
         custom = self.test.currentData() == CUSTOM
         self.table_group.setVisible(custom)
+        if custom:      # it may start below the visible part of a small window
+            QTimer.singleShot(0, self, lambda: self._settings_scroll.ensureWidgetVisible(self.table_group))
         modes = self.mode_view.mode
         modes.setCurrentIndex(modes.findData(3) if custom else self.test.currentIndex())
         self._table_changed()

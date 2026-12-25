@@ -191,7 +191,7 @@ def test_offscreen_preview_and_prepare_invalidation(tmp_path, monkeypatch):
     mode_view.show_mode_state(protocol.ModeState(2, 1, 0, 10, 0, 0, 0, "NONE"))
     mode_view.mark_prepared(protocol.ModeState(2, 1, 0, 10, 0, 0, 0, "NONE"), mode_view.prepare_args())
     view.set_context(5, True, False, 2, set())
-    assert view.start.isEnabled()
+    assert mode_view.start_button.isEnabled()
     assert "Legacy status" in view.context.text()
     old_timeout = mode_view.settling_inputs["timeout_ms"].value()
     mode_view.settling_inputs["timeout_ms"].setValue(old_timeout + 100)

@@ -133,12 +133,15 @@ def test_simple_page_guides_the_operator(tmp_path):
         window.experiments.root = tmp_path
         simple = window.simple_view
         assert window.tabs.currentWidget() is simple
-        pages = (window.view, window.mode_view, window.experiments_view, window.acquisition_view)
-        assert all(window.tabs.isTabVisible(window.tabs.indexOf(page)) for page in pages)
-        assert not window.recover_button.isHidden() and not window.log.isHidden()
-        window.advanced.setChecked(False)
-        assert not any(window.tabs.isTabVisible(window.tabs.indexOf(page)) for page in pages)
-        assert window.recover_button.isHidden() and window.log.isHidden()
+        tabs = [window.tabs.tabText(i) for i in range(window.tabs.count())]
+        assert tabs == ["Run Test", "Results", "Standstill Capture", "Motor Settings"]
+        assert not window.log.isHidden() and window.stop_button.isHidden()
+        window.tabs.setCurrentWidget(window.experiments_view)
+        assert window.log.isHidden() and not window.stop_button.isHidden()
+        assert window.experiments_view.tabs.currentWidget() is window.experiments_view.history_page
+        window.tabs.setCurrentWidget(window.settings_page)
+        assert not window.stop_button.isHidden() and not window.log.isHidden()
+        window.tabs.setCurrentWidget(simple)
         assert window.tabs.currentWidget() is simple and "Connect" in simple.hint.text()
 
         window._connected = True
@@ -163,9 +166,11 @@ def test_simple_page_guides_the_operator(tmp_path):
         assert window.mode_view.mode.currentData() == 3
         simple.name.setText("J4 velocity")
         assert window.experiments_view.run_name.text() == "J4 velocity"
+        window.experiments_view.run_name.setText("Copied run")
+        assert simple.name.text() == "Copied run"
 
         window._mode_status(ModeState(3, 3, 2, 16, 0, 0, 0x437, "NONE"))
-        assert "Step 2 of 16" in simple.hint.text() and simple.stop.isEnabled() and not simple.detect.isEnabled()
+        assert "Step 2 of 16" in simple.hint.text() and simple.stop.isEnabled() and window.stop_button.isEnabled() and not simple.detect.isEnabled()
         window._mode_status(ModeState(6, 3, 2, 16, 0, 0, 0x414, "MOTOR_VOLTAGE"))
         assert "MOTOR_VOLTAGE" in simple.hint.text()
         window._failed("detect", "Timed out waiting for a controller response", True)
@@ -296,6 +301,8 @@ def test_simple_page_custom_speed_table(tmp_path):
         window.show()
         assert simple.table_group.isHidden() and modes.custom_profile is None
         simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
+        app.processEvents()
+        assert window.minimumSizeHint().height() <= 700     # STOP must fit on a laptop screen
         assert not simple.table_group.isHidden() and modes.mode.currentData() == 3
         assert modes.custom_profile.steps == ((20, 3000), (40, 3000), (0, 2000), (-20, 3000), (0, 1000))
         assert len(modes.prepare_args()) == 3 and "stop step" in simple.table_note.text()

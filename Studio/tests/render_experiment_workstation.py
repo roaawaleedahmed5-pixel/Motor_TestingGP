@@ -44,6 +44,7 @@ def main():
                 raise OSError(f"Could not save {name}")
 
         try:
+            page.tabs.setCurrentWidget(page.setup_page)
             page.kind.setCurrentIndex(3)
             capture("experiment-setup")
             page._replay([runs[2]])
@@ -51,11 +52,11 @@ def main():
             page._show_results([runs[3]])
             page.category.setCurrentText("Shutdown verification")
             page.diagnostics.setCurrentIndex(1)
-            page.tabs.setCurrentIndex(2)
+            page.tabs.setCurrentWidget(page.results_page)
             capture("results-diagnostics")
             page._load_history()
             page.history.selectRow(0)
-            page.tabs.setCurrentIndex(3)
+            page.tabs.setCurrentWidget(page.history_page)
             capture("experiment-history")
         finally:
             window.close()

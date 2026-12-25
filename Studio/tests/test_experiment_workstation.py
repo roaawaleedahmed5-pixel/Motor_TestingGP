@@ -159,7 +159,7 @@ def test_connected_and_recording_keep_shared_lifecycle(tmp_path, monkeypatch):
     running = ModeState(3, 1, 1, 10, 120, 3, 55, "NONE")
     modes.show_mode_state(running)
     page.set_context(5, True, False, 3, set())
-    assert page.live_stop.isEnabled() and not page.start.isEnabled()
+    assert modes.stop_button.isEnabled() and not modes.start_button.isEnabled()
     assert "Legacy status" in page.context.text()
     named = {"node": 5, "mode": 1, "name": "Paused live", "type": "fixed regression"}
     session.begin(named, "MODE_START")

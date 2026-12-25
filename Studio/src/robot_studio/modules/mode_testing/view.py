@@ -44,7 +44,7 @@ class ModeTestingView(QWidget):
         scroll.setWidget(content)
         layout.addWidget(scroll)
 
-        config = QGroupBox("Motor Configuration (last initialization readback)")
+        config = QGroupBox("Motor settings and last readback")
         form = QFormLayout(config)
         self.node_label = QLabel("Detect motor first")
         form.addRow("Detected node", self.node_label)
@@ -63,7 +63,11 @@ class ModeTestingView(QWidget):
             control.setCurrentIndex(control.findData(default))
             control.currentIndexChanged.connect(self._settings_changed)
             self.inputs[key] = control
-            form.addRow(label, control)
+            if key == "nominal_voltage":        # chosen on Run Test, never from a default
+                control.setParent(self)
+                control.hide()
+            else:
+                form.addRow(label, control)
         self.heartbeat_label = QLabel("Inactive")
         form.addRow("Controller heartbeat", self.heartbeat_label)
         self.values = {}
@@ -93,27 +97,25 @@ class ModeTestingView(QWidget):
         self.initialize_button = QPushButton("Initialize Motor")
         self.initialize_button.clicked.connect(self.initialize_requested.emit)
         self.initialize_button.setEnabled(False)
-        form.addRow(self.initialize_button)
         self.status = QLabel("Not initialized")
         self.status.setWordWrap(True)
         form.addRow(self.status)
-        note = QLabel("Temporary common settings, independent of mode. "
+        note = QLabel("After a change, click Initialize on the Run Test tab. "
+                      "Temporary common settings, independent of mode. "
                       "Voltage is measured, not commanded. Current increase is refused. "
                       "Fixed regression profiles for Modes 1, 3 and 7.")
         note.setWordWrap(True)
         form.addRow(note)
         body.addWidget(config)
 
-        test = QGroupBox("Mode Testing")
-        modes = QFormLayout(test)
+        settling = QGroupBox("Settling")
+        modes = QFormLayout(settling)
         self.mode = QComboBox()
         for n, label in ((1, "Mode 1 — Position"), (3, "Mode 3 — Velocity"),
                          (7, "Mode 7 — Interpolated position")):
             self.mode.addItem(label, n)
-        modes.addRow("Mode", self.mode)
         self.profile = QLabel()
         self.profile.setWordWrap(True)
-        modes.addRow("Regression profile", self.profile)
         self.settling_group = QGroupBox("Settling settings")
         settling_form = QFormLayout(self.settling_group)
         self.settling_inputs = {}
@@ -138,16 +140,18 @@ class ModeTestingView(QWidget):
         self.prepare_button.clicked.connect(self.prepare_requested.emit)
         self.start_button.clicked.connect(self.start_requested.emit)
         self.stop_button.clicked.connect(self.stop_requested.emit)
-        modes.addRow(self.prepare_button, self.start_button)
-        modes.addRow(self.stop_button)
         self.test_status = QLabel("Idle")
         self.test_status.setWordWrap(True)
-        modes.addRow("Test status", self.test_status)
         self.profile_note.setWordWrap(True)
-        modes.addRow(self.profile_note)
+        # The Run Test page presses these; this view stays the one owner of
+        # the checks behind them, so they exist here but are not shown twice.
+        for control in (self.mode, self.profile, self.initialize_button, self.prepare_button, self.start_button,
+                        self.stop_button, self.test_status, self.profile_note):
+            control.setParent(self)
+            control.hide()
         self.mode.currentIndexChanged.connect(self._profile_changed)
         self._profile_changed()
-        body.addWidget(test)
+        body.addWidget(settling)
         body.addStretch()
 
     def settings(self):
@@ -207,7 +211,7 @@ class ModeTestingView(QWidget):
         self.profile.setText(PROFILES[self.mode.currentData()])
         if self.mode.currentData() == 3 and self.custom_profile is not None:
             steps = self.custom_profile.steps
-            self.profile.setText(f"Custom speed table from Simple Test: {len(steps)} steps, "
+            self.profile.setText(f"Custom speed table from Run Test: {len(steps)} steps, "
                                  f"{sum(s[1] for s in steps) / 1000:g} s, free rotation.")
         self.settling_group.setVisible(self.mode.currentData() in (1,3))
         self.settling_group.setTitle("Mode 1 settling (moves and final disable)" if self.mode.currentData()==1 else "Mode 3 final settling")

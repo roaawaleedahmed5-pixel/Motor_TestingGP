@@ -6,7 +6,7 @@ from uuid import uuid4
 from PySide6.QtCore import QStandardPaths, QThread, Signal, Qt
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QMessageBox, QTabWidget, QSplitter, QCheckBox,
+    QPushButton, QMessageBox, QTabWidget, QSplitter, QGroupBox,
 )
 
 from .communication.serial_transport import available_ports
@@ -54,33 +54,27 @@ class MainWindow(QMainWindow):
         row.addWidget(self.ports, 1)
         row.addWidget(self.refresh)
         row.addWidget(self.connect_button)
-        self.recover_button = QPushButton("Recover CAN")
-        row.addWidget(self.recover_button)
-        self.fault_disable_button = QPushButton("Fault Disable")
-        row.addWidget(self.fault_disable_button)
+        self.stop_button = QPushButton("STOP")
+        self.stop_button.setStyleSheet("QPushButton:enabled { background: #c0392b; color: white; font-weight: bold; }")
+        row.addWidget(self.stop_button)
         self.activity_button = QPushButton("Activity log")
         self.activity_button.setCheckable(True)
         self.activity_button.setChecked(True)
         row.addWidget(self.activity_button)
-        self.advanced = QCheckBox("Advanced")
-        self.advanced.setToolTip("Show the detailed tabs, CAN recovery and the activity log")
-        self.advanced.setChecked(True)
-        row.addWidget(self.advanced)
         layout.addLayout(row)
         self.status = QLabel("Disconnected")
         layout.addWidget(self.status)
         self.view = MotorTestingView()
         self.mode_view = ModeTestingView()
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.view, "Motor Testing")
-        self.tabs.addTab(self.mode_view, "Mode Testing")
         self.experiments_view = ExperimentsView(self.experiments, self.mode_view)
-        self.tabs.addTab(self.experiments_view, "Motor Experiments && Analysis")
         self.simple_view = SimpleView(self.experiments, self.mode_view, self.experiments_view)
-        self.tabs.insertTab(0, self.simple_view, "Simple Test")
-        self.tabs.setCurrentWidget(self.simple_view)
         self.acquisition_view = AcquisitionView()
-        self.tabs.addTab(self.acquisition_view, "Data Acquisition")
+        self.settings_page = self._settings_page()
+        self.tabs.addTab(self.simple_view, "Run Test")
+        self.tabs.addTab(self.experiments_view, "Results")
+        self.tabs.addTab(self.acquisition_view, "Standstill Capture")
+        self.tabs.addTab(self.settings_page, "Motor Settings")
         self.log = ActivityLogView()
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
@@ -88,8 +82,7 @@ class MainWindow(QMainWindow):
         self._activity_hidden = {self.experiments_view}    # pages where the log starts closed
         self.activity_button.toggled.connect(self._set_activity_visibility)
         self.tabs.currentChanged.connect(self._show_activity_for_tab)
-        self.advanced.toggled.connect(self._set_advanced)
-        self._set_advanced(True)
+        self._show_activity_for_tab(0)
         self.simple_view.detect_requested.connect(lambda: self._start("detect"))
         self.simple_view.end_requested.connect(lambda: self._start("mode_end"))
         splitter.setStretchFactor(0, 2)
@@ -105,7 +98,8 @@ class MainWindow(QMainWindow):
         self.observation_token.connect(self.worker.set_observation_token)
         self.worker.experiment_observation.connect(self.experiments.observe)
         self.experiments_view.clear_token.connect(self._clear_capture_token)
-        self.experiments_view.end_session.connect(lambda: self._start("mode_end"))
+        self.experiments_view.setup_copied.connect(self._show_copied_setup)
+        self.stop_button.clicked.connect(self.mode_view.stop_button.click)
         self.worker.completed.connect(self._completed)
         self.worker.failed.connect(self._failed)
         self.worker.log.connect(self.log.capture)
@@ -133,24 +127,38 @@ class MainWindow(QMainWindow):
         self.mode_view.profile_changed.connect(self._controls)
         self._refresh_ports()
 
-    def _set_advanced(self, shown):
-        """All tabs by default; unticking leaves Simple Test alone. Nothing is removed."""
-        for page in (self.view, self.mode_view, self.experiments_view, self.acquisition_view):
-            self.tabs.setTabVisible(self.tabs.indexOf(page), shown)
-        for widget in (self.recover_button, self.fault_disable_button, self.activity_button):
-            widget.setVisible(shown)
-        if not shown:
-            self.tabs.setCurrentWidget(self.simple_view)
-        self._show_activity_for_tab(0)
+    def _settings_page(self):
+        """Node ID, motor settings and recovery: needed rarely, kept together."""
+        page = QWidget()
+        columns = QHBoxLayout(page)
+        left = QVBoxLayout()
+        left.addWidget(self.view)
+        recovery = QGroupBox("Recovery after a CAN or motor fault")
+        buttons = QHBoxLayout(recovery)
+        self.recover_button = QPushButton("Recover CAN")
+        self.fault_disable_button = QPushButton("Fault Disable")
+        buttons.addWidget(self.recover_button)
+        buttons.addWidget(self.fault_disable_button)
+        left.addWidget(recovery)
+        left.addStretch()
+        columns.addLayout(left, 1)
+        columns.addWidget(self.mode_view, 1)
+        return page
+
+    def _show_copied_setup(self):
+        self.tabs.setCurrentWidget(self.simple_view)
+        self.status.setText("Settings copied from the saved run; check them, then Initialize.")
 
     def _set_activity_visibility(self, visible):
         (self._activity_hidden.discard if visible else self._activity_hidden.add)(self.tabs.currentWidget())
-        self.log.setVisible(visible and self.advanced.isChecked())
+        self.log.setVisible(visible)
 
     def _show_activity_for_tab(self, _):
         visible = self.tabs.currentWidget() not in self._activity_hidden
         self.activity_button.setChecked(visible)
-        self.log.setVisible(visible and self.advanced.isChecked())
+        self.log.setVisible(visible)
+        # Run Test has its own large STOP; every other tab gets this one.
+        self.stop_button.setVisible(self.tabs.currentWidget() is not self.simple_view)
 
     def _refresh_ports(self):
         selected = self.ports.currentText()
@@ -186,6 +194,7 @@ class MainWindow(QMainWindow):
                                    self._connected and not self._busy)
         self.experiments_view.set_context(self._mode_node, self._connected, self._busy,
                                           self._motion_state, self._capabilities)
+        self.stop_button.setEnabled(self.mode_view.stop_button.isEnabled())
         self.simple_view.capabilities = self._capabilities
         self.simple_view.set_context(self._mode_node, self._connected, self._busy,
                                      self._motion_state, self._last_mode, self._problem)
@@ -329,7 +338,7 @@ class MainWindow(QMainWindow):
             self.experiments.start_requested = True
             if self.experiments.capturing and self.tabs.currentWidget() is self.experiments_view:
                 self.experiments_view.follow_live()
-                self.experiments_view.tabs.setCurrentIndex(1)
+                self.experiments_view.tabs.setCurrentWidget(self.experiments_view.live_page)
         elif not action.startswith("mode_"):
             self._finish_capture("interrupted", action)
         self.experiments.event("OPERATOR_REQUEST", action=action)

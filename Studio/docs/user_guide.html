@@ -94,8 +94,8 @@ uv sync --python 3.13</pre>
 <h2>4. Run a test</h2>
 <p>Close every other program that uses the Tiva's COM port. Then, in PowerShell, in the <code>Studio</code> folder:</p>
 <pre>uv run robot-studio</pre>
-<img src="images/simple/2-ready.png" alt="Simple Test screen after the motor is detected">
-<p class="caption">The Simple Test screen. The bold line under the buttons always tells you the next step.</p>
+<img src="images/simple/2-ready.png" alt="Run Test screen after the motor is detected">
+<p class="caption">The Run Test screen. The bold line under the buttons always tells you the next step.</p>
 <table>
   <tr><th style="width:4%">#</th><th style="width:30%">Do this</th><th>What happens</th></tr>
   <tr><td>1</td><td>Choose the serial port and click <b>Connect</b></td><td>The status line shows "Connected to Studio firmware v3". If it times out, press RESET on the LaunchPad and try again.</td></tr>
@@ -118,12 +118,12 @@ uv sync --python 3.13</pre>
 </table>
 <p>The firmware stops the test and disables the motor by itself if the speed, travel, voltage or communication goes outside its limits.</p>
 
-<img src="images/simple/3-done.png" alt="Simple Test screen after a finished velocity test">
+<img src="images/simple/3-done.png" alt="Run Test screen after a finished velocity test">
 <p class="caption">After a test. This picture uses simulated data, not a real measurement.</p>
 
 <h3>Custom speed profile</h3>
 <p>Choose <b>Custom speed profile</b> as the test. A speed table appears. Each row is one step: a speed in rpm (negative turns the other way) and how long to hold it, in seconds. The Tiva runs the table exactly as written and the recording shows when each step started.</p>
-<img src="images/simple/5-custom.png" alt="Simple Test screen with the custom speed table">
+<img src="images/simple/5-custom.png" alt="Run Test screen with the custom speed table">
 <p class="caption">The speed table. The plots in this picture are simulated data.</p>
 <ul>
   <li><b>Add</b> and <b>Remove</b> change the rows. Double-click a cell to edit it. The line under the table shows the number of steps and the total time, or what is wrong.</li>
@@ -144,7 +144,7 @@ uv sync --python 3.13</pre>
   <tr><td>Fault: MOTOR_VOLTAGE</td><td>The supply does not match the chosen 24 V or 36 V. Check the choice and the supply.</td></tr>
   <tr><td>Fault: TARGET_TIMEOUT, PROFILE_OVERSPEED or PROFILE_DIRECTION</td><td>The motor did not follow a step of the speed table. The motor has been disabled. Check that it turns freely, then try lower speeds or longer holds.</td></tr>
   <tr><td>"The firmware on this Tiva cannot run a custom speed table"</td><td>The Tiva has the older firmware. See section 8.</td></tr>
-  <tr><td>Fault: any other reason</td><td>The motor has been disabled. Put the inhibition back. Click Detect motor, then Initialize. If that is refused, press RESET on the LaunchPad. Tick Advanced and open the Activity log to see the details.</td></tr>
+  <tr><td>Fault: any other reason</td><td>The motor has been disabled. Put the inhibition back. Click Detect motor, then Initialize. If that is refused, press RESET on the LaunchPad. Open the Activity log to see the details.</td></tr>
   <tr><td>Current and PWM show "Not recorded by this firmware"</td><td>The Tiva has the older firmware. See section 8.</td></tr>
 </table>
 
@@ -232,19 +232,18 @@ params = estimate_motor_parameters(data, Kt=1.2);    % if you know the torque co
 <h3>The Mode 7 shutdown fix</h3>
 <p>In earlier runs all 4800 cycles of the Mode 7 path were sent correctly. The fault came afterwards: about 13 ms after the motor was switched off, it moved briefly (up to 3.2 rpm, less than 20 counts, finished within about 70 ms), and the old firmware treated any speed above 0.5 rpm as a failure. This is the joint relaxing when the holding torque is removed.</p>
 <p>The new firmware accepts that movement only at the normal end of a run, only in the first 150 ms after the verified switch-off and only up to 5 rpm. After that the old limit applies again, and the motor must then be at rest for 7 samples in a row instead of 3. The position limit (32 counts), the status check and the current check are unchanged. Pressing STOP during the path, and all checks before the motor starts, are unchanged too.</p>
-<p>To test it: run Mode 7 once with the new firmware, tick Advanced and open the Activity log. A good run ends with <code>MODE7_STREAM,COMPLETE</code>. The <code>MODE7_FINAL_SAMPLE</code> lines show the speed and position after switch-off. If it still faults, those lines show why.</p>
+<p>To test it: run Mode 7 once with the new firmware and open the Activity log. A good run ends with <code>MODE7_STREAM,COMPLETE</code>. The <code>MODE7_FINAL_SAMPLE</code> lines show the speed and position after switch-off. If it still faults, those lines show why.</p>
 <p>The new firmware makes two more reads from the motor in every sample. If one of them fails, the test stops with a fault and the motor is disabled, the same as for the other reads.</p>
 
-<h2>9. Advanced</h2>
-<p>Tick <b>Advanced</b> at the top right to show everything the program had before. Nothing was removed.</p>
+<h2>9. The four tabs</h2>
 <table>
-  <tr><th style="width:30%">Part</th><th>Use</th></tr>
-  <tr><td>Motor Testing</td><td>Detection details and changing the motor's node number.</td></tr>
-  <tr><td>Mode Testing</td><td>All motor settings (heartbeat, current limit, profile speed and acceleration) and the settling settings.</td></tr>
-  <tr><td>Motor Experiments &amp; Analysis</td><td>History of all recordings, replay, comparison of up to four runs, detailed results and export of complete run folders.</td></tr>
-  <tr><td>Recover CAN, Fault Disable</td><td>Recovery after a CAN or drive fault.</td></tr>
-  <tr><td>Activity log</td><td>Every command and reply, for finding the cause of a problem.</td></tr>
+  <tr><th style="width:30%">Tab</th><th>Use</th></tr>
+  <tr><td>Run Test</td><td>Everything needed to run and record one motor test.</td></tr>
+  <tr><td>Results</td><td>Saved runs, plots, comparison of up to four runs, metrics, export, and an offline preview of planned profiles.</td></tr>
+  <tr><td>Standstill Capture</td><td>Record a motor that does not move, up to 100 Hz, and review these recordings.</td></tr>
+  <tr><td>Motor Settings</td><td>Node number, heartbeat, current limit, profile speed and acceleration, settling, and recovery after a CAN or drive fault. After a change, click Initialize on Run Test.</td></tr>
 </table>
+<p>The <b>Activity log</b> button at the top right shows every command and reply. A red STOP button is at the top of every tab except Run Test, which has its own.</p>
 
 </body>
 </html>

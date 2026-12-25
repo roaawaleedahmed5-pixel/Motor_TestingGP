@@ -75,7 +75,7 @@ def put_rows(widget, rows):
 
 class ExperimentsView(QWidget):
     clear_token = Signal()
-    end_session = Signal()
+    setup_copied = Signal()
 
     def __init__(self, session, mode_view):
         super().__init__()
@@ -105,6 +105,9 @@ class ExperimentsView(QWidget):
         self._live()
         self._results()
         self._history()
+        for page in (self.setup_page, self.results_page, self.live_page, self.history_page):
+            self.tabs.tabBar().moveTab(self.tabs.indexOf(page), 0)
+        self.tabs.setCurrentWidget(self.history_page)
         self.mode_view.mode.currentIndexChanged.connect(self._sync_mode)
         self._change_profile()
         self._sync_mode()
@@ -140,52 +143,11 @@ class ExperimentsView(QWidget):
         for index in range(self.mode_view.mode.count()):
             self.mode.addItem(self.mode_view.mode.itemText(index), self.mode_view.mode.itemData(index))
         self.mode.currentIndexChanged.connect(self.mode_view.mode.setCurrentIndex)
-        self.record = QCheckBox("Record experiments")
+        # Shown on the Run Test page, next to the controls they belong to.
+        self.record = QCheckBox("Save a recording of each test")
         self.record.setChecked(True)
         self.run_name, self.notes = QLineEdit(maxLength=100), QLineEdit(maxLength=1000)
         form.addRow("Mode", self.mode)
-        form.addRow(self.record)
-        form.addRow("Run name", self.run_name)
-        form.addRow("Notes and load", self.notes)
-        self.initialize = button("Initialize motor", self.mode_view.initialize_button.click)
-        self.prepare = button("Prepare", self.mode_view.prepare_button.click)
-        self.start = button("Start", self.mode_view.start_button.click)
-        self.stop = button("Stop", self.mode_view.stop_button.click)
-        self.end = button("End session", self.end_session.emit)
-        action_row = QGridLayout()
-        for index, item in enumerate((self.initialize, self.prepare, self.start, self.stop, self.end)):
-            action_row.addWidget(item, index//3, index%3)
-        form.addRow(action_row)
-        toggle = QCheckBox("Motor and settling settings")
-        form.addRow(toggle)
-        panel = QWidget()
-        self._mirrors, self._settling_widgets = [], []
-        settings = QFormLayout(panel)
-        names = ("Supply profile (V)", "Motor heartbeat (ms)", "Consumer timeout (ms)",
-                 "Current limit (raw)", "Profile velocity (raw)", "Profile acceleration (raw)",
-                 "Settling timeout (ms)", "Settling samples", "Settling interval (ms)")
-        originals = (*self.mode_view.inputs.values(), *self.mode_view.settling_inputs.values())
-        for name, original in zip(names, originals):
-            heading = QLabel(name)
-            if isinstance(original, QComboBox):
-                copy = QComboBox()
-                copy.addItems([original.itemText(i) for i in range(original.count())])
-                copy.setCurrentIndex(original.currentIndex())
-                copy.currentIndexChanged.connect(original.setCurrentIndex)
-                original.currentIndexChanged.connect(copy.setCurrentIndex)
-            else:
-                copy = QSpinBox()
-                copy.setRange(original.minimum(), original.maximum())
-                copy.setValue(original.value())
-                copy.setSingleStep(original.singleStep())
-                copy.valueChanged.connect(original.setValue)
-                original.valueChanged.connect(copy.setValue)
-                self._settling_widgets.extend((heading, copy))
-            settings.addRow(heading, copy)
-            self._mirrors.append((original, copy))
-        form.addRow(panel)
-        panel.hide()
-        toggle.toggled.connect(panel.setVisible)
         self.fixed_profile = label()
         form.addRow(self.fixed_profile)
         options.addWidget(self.fixed)
@@ -230,7 +192,8 @@ class ExperimentsView(QWidget):
                         self.travel_limit.textChanged):
             changed.connect(lambda *_: self._preview_timer.start())
         self.kind.currentIndexChanged.connect(self._change_profile)
-        self.tabs.addTab(page, "Experiment Setup")
+        self.setup_page = page
+        self.tabs.addTab(page, "Profile Preview")
 
     def _change_profile(self, *_):
         if self._setup_mode:
@@ -349,24 +312,11 @@ class ExperimentsView(QWidget):
         if connected and not was_connected and not self._replays:
             self.basis.setCurrentIndex(0 if "MODE_OBSERVE1" in capabilities else 1)
         self.mode.setEnabled(not busy and state not in (3, 4))
-        for primary, twin in ((self.mode_view.initialize_button, self.initialize),
-                              (self.mode_view.prepare_button, self.prepare),
-                              (self.mode_view.start_button, self.start),
-                              (self.mode_view.stop_button, self.stop),
-                              (self.mode_view.stop_button, self.live_stop)):
-            twin.setEnabled(primary.isEnabled())
-            twin.setToolTip(primary.toolTip())
-        self.end.setEnabled(connected and not busy and state in (1, 2, 5, 6, 7))
-        for primary, twin in self._mirrors:
-            twin.setEnabled(primary.isEnabled())
-        for widget in self._settling_widgets:
-            widget.setVisible(self.mode.currentData() != 7)
-
 
     def _live(self):
         live = QWidget()
         layout = QVBoxLayout(live)
-        self.dashboard = label("Start a recorded run or select a dataset in Experiment History.")
+        self.dashboard = label("Start a recorded run or select one in Saved Runs.")
         self.dashboard_details = label()
         layout.addWidget(self.dashboard)
         layout.addWidget(self.dashboard_details)
@@ -382,9 +332,8 @@ class ExperimentsView(QWidget):
         self.pause = QCheckBox("Pause plots")
         self.connect_lines = QCheckBox("Connect observations")
         self.visible_window = QSpinBox(minimum=0, maximum=300, specialValueText="Full run", suffix=" s")
-        self.live_stop = button("Stop motor", self.mode_view.stop_button.click)
         for i, widget in enumerate((self.basis, self.signal, self.visible_window, button("Reset view", self._full_run),
-                                    self.autoscroll, self.pause, self.live_stop, self.connect_lines)):
+                                    self.autoscroll, self.pause, self.connect_lines)):
             bar.addWidget(widget, i//4, i%4)
         bar.setColumnStretch(1, 1)
         layout.addLayout(bar)
@@ -402,7 +351,8 @@ class ExperimentsView(QWidget):
         for change in (self.basis.currentIndexChanged, self.signal.currentIndexChanged,
                        self.visible_window.valueChanged, self.autoscroll.toggled, self.pause.toggled, self.connect_lines.toggled):
             change.connect(self._reset_plot)
-        self.tabs.addTab(live, "Live Analysis && Replay")
+        self.live_page = live
+        self.tabs.addTab(live, "Plots")
 
     def _full_run(self):
         self.autoscroll.setChecked(True)
@@ -434,7 +384,7 @@ class ExperimentsView(QWidget):
     def _refresh_plot(self):
         key = (self.session.changed if not self._replays else 0, self._plot_revision)
         if key == self._drawn:
-            if self.session.capturing and not self._replays and self.isVisible() and self.tabs.currentIndex() == 1:
+            if self.session.capturing and not self._replays and self.isVisible() and self.tabs.currentWidget() is self.live_page:
                 if live := self._live_data():
                     self._update_dashboard(live[0], 1, self._rendered_basis)
             return
@@ -683,7 +633,7 @@ class ExperimentsView(QWidget):
         bar.addWidget(self.window_end, 1, 1)
         bar.addWidget(button("Analyze capture interval", self._analyze_window), 1, 2)
         layout.addLayout(bar)
-        self.result_note = label("Open a run from Experiment History to inspect metrics and diagnostics.")
+        self.result_note = label("Select a run in Saved Runs to inspect metrics and diagnostics.")
         layout.addWidget(self.result_note)
         self.results = table(("Category", "Metric", "Value", "Unit", "Definition / applicability"))
         self.results.setColumnWidth(0, 152)
@@ -710,7 +660,8 @@ class ExperimentsView(QWidget):
         split.addWidget(self.diagnostics)
         split.setSizes([225, 160])
         layout.addWidget(split, 1)
-        self.tabs.addTab(page, "Results && Diagnostics")
+        self.results_page = page
+        self.tabs.addTab(page, "Metrics && Events")
 
     def _history(self):
         panel = QWidget()
@@ -740,14 +691,15 @@ class ExperimentsView(QWidget):
         layout.addWidget(split, 1)
         layout.addWidget(self.history_note)
         bar = QGridLayout()
-        actions = (("Replay / overlay", self._replay), ("Results / compare", self._history_results),
+        actions = (("Show plots", self._replay), ("Show metrics", self._history_results),
                    ("Export", self._export), ("Copy setup", self._copy_setup),
                    ("Add note", self._annotate), ("Import existing log", self._import_log),
                    ("Load demonstrations", self._demos), ("Refresh", self._load_history))
         for i, (name, action) in enumerate(actions):
             bar.addWidget(button(name, action), i//4, i%4)
         layout.addLayout(bar)
-        self.tabs.addTab(panel, "Experiment History")
+        self.history_page = panel
+        self.tabs.addTab(panel, "Saved Runs")
 
     def _load_history(self):
         selected = set(self._selected()) | set(self._open_paths)
@@ -829,12 +781,12 @@ class ExperimentsView(QWidget):
     def _replay(self, paths=None):
         paths = self._selected() if paths is None or isinstance(paths, bool) else paths
         if paths and self._activate_runs(paths):
-            self.tabs.setCurrentIndex(1)
+            self.tabs.setCurrentWidget(self.live_page)
 
     def _history_results(self):
         paths = self._selected()
         if paths and self._activate_runs(paths):
-            self.tabs.setCurrentIndex(2)
+            self.tabs.setCurrentWidget(self.results_page)
 
     def _activate_runs(self, paths):
         paths = list(dict.fromkeys(paths))[:4]
@@ -1007,7 +959,7 @@ class ExperimentsView(QWidget):
             self.run_name.setText(config["name"])
             self.notes.setText(config.get("notes", ""))
             self.record.setChecked(True)
-            self.tabs.setCurrentIndex(0)
+            self.setup_copied.emit()
             self._message("Setup copied. Review settings and prepare again.")
         except (OSError, ValueError, KeyError) as exc:
             self._message(str(exc))
@@ -1078,10 +1030,10 @@ class ExperimentsView(QWidget):
             if not self._replays:
                 try:
                     if self._activate_runs([recorder.path]):
-                        self.tabs.setCurrentIndex(2)
+                        self.tabs.setCurrentWidget(self.results_page)
                 except (OSError, ValueError, KeyError) as exc:
                     self._message(str(exc))
-        elif (recorder and self.session.capturing and self.tabs.currentIndex() == 2
+        elif (recorder and self.session.capturing and self.tabs.currentWidget() is self.results_page
               and self._selection_path in (None, recorder.path)):
             self._show_timeline(self.session.events, recorder.origin_ns)
         self._refresh_plot()
