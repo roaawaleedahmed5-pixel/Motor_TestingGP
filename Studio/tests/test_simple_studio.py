@@ -128,16 +128,25 @@ def test_simple_page_guides_the_operator(tmp_path):
         window.experiments.root = tmp_path
         simple = window.simple_view
         assert window.tabs.currentWidget() is simple
-        assert not window.tabs.isTabVisible(window.tabs.indexOf(window.mode_view))
-        assert window.recover_button.isHidden() and window.log.isHidden()
-        window.advanced.setChecked(True)
-        assert window.tabs.isTabVisible(window.tabs.indexOf(window.mode_view)) and not window.recover_button.isHidden()
+        pages = (window.view, window.mode_view, window.experiments_view, window.acquisition_view)
+        assert all(window.tabs.isTabVisible(window.tabs.indexOf(page)) for page in pages)
+        assert not window.recover_button.isHidden() and not window.log.isHidden()
         window.advanced.setChecked(False)
+        assert not any(window.tabs.isTabVisible(window.tabs.indexOf(page)) for page in pages)
+        assert window.recover_button.isHidden() and window.log.isHidden()
         assert window.tabs.currentWidget() is simple and "Connect" in simple.hint.text()
 
         window._connected = True
         window._controls()
         assert "Detect motor" in simple.hint.text() and simple.detect.isEnabled()
+        assert "current or PWM" in simple.signal_note.text() and not simple.signal_note.isHidden()
+        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1"})
+        window._controls()
+        assert simple.signal_note.isHidden()
+        simple.test.setCurrentIndex(simple.test.findData(7))
+        assert "Mode 7" in simple.signal_note.text()
+        simple.test.setCurrentIndex(simple.test.findData(1))
+        assert simple.signal_note.isHidden()
         window._mode_node = 4
         window._controls()
         assert "nameplate" in simple.hint.text() and not simple.initialize.isEnabled()

@@ -29,6 +29,7 @@ PLOTS = (("velocity_rpm", "Velocity (rpm)", "command_velocity_rpm"),
          ("current_A", "Current (A)", None), ("pwm_percent", "PWM (%)", None))
 CUSTOM = "custom"
 PROFILE_CAPABILITY = "MODE3_PROFILE1"
+AUXILIARY_CAPABILITY = "MODE_OBSERVE_AUX1"
 STOP_STEP = (0, 1000)       # added automatically when the table does not end at 0 rpm
 DEFAULT_TABLE = ((20, 3.0), (40, 3.0), (0, 2.0), (-20, 3.0))
 TABLE_HEADER = ["speed_rpm", "hold_s"]
@@ -164,6 +165,10 @@ class SimpleView(QWidget):
 
         data = QVBoxLayout()
         layout.addLayout(data, 1)
+        self.signal_note = QLabel()
+        self.signal_note.setWordWrap(True)
+        self.signal_note.setStyleSheet("background: #fff3cd; color: #664d03; padding: 6px;")
+        data.addWidget(self.signal_note)
         values = QHBoxLayout()
         self.readouts = {}
         for key, title, unit, _ in READOUTS:
@@ -311,12 +316,27 @@ class SimpleView(QWidget):
                     "Flash the new firmware, or choose another test.")
         return ""
 
+    def _missing_signals(self, connected):
+        """Signals the next recording will not contain, so NaN is no surprise."""
+        if not connected:
+            return ""
+        if self.mode_view.mode.currentData() == 7:
+            return ("Mode 7 does not record current or PWM during motion, and voltage only before and after it. "
+                    "Use Mode 1 or Mode 3 for current, voltage and PWM.")
+        if AUXILIARY_CAPABILITY not in self.capabilities:
+            return ("The firmware on this Tiva does not report current or PWM, so they will be NaN in the "
+                    "MATLAB file. Flash the new firmware to record them.")
+        return ""
+
     def set_context(self, node, connected, busy, state, result, problem):
         self._context = (node, connected, busy, state, result, problem)
         moving = state in (3, 4)
         chosen = self.supply.currentData() is not None
         blocker = self._custom_blocker(connected)
         self.mode_view.set_custom_blocker(blocker)
+        missing = self._missing_signals(connected)
+        self.signal_note.setText(missing)
+        self.signal_note.setVisible(bool(missing))
         self.detect.setEnabled(connected and not busy and not moving)
         self.motor.setText(f"Node {node} detected" if node is not None else "Not detected")
         for primary, twin in self._twins:

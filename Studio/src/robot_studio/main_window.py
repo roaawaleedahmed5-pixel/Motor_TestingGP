@@ -17,6 +17,7 @@ from .modules.activity_log.view import ActivityLogView
 from .modules.experiments.session import ExperimentSession
 from .modules.experiments.view import ExperimentsView
 from .modules.simple.view import SimpleView
+from .modules.acquisition.view import AcquisitionView
 
 
 class MainWindow(QMainWindow):
@@ -63,6 +64,7 @@ class MainWindow(QMainWindow):
         row.addWidget(self.activity_button)
         self.advanced = QCheckBox("Advanced")
         self.advanced.setToolTip("Show the detailed tabs, CAN recovery and the activity log")
+        self.advanced.setChecked(True)
         row.addWidget(self.advanced)
         layout.addLayout(row)
         self.status = QLabel("Disconnected")
@@ -77,15 +79,17 @@ class MainWindow(QMainWindow):
         self.simple_view = SimpleView(self.experiments, self.mode_view, self.experiments_view)
         self.tabs.insertTab(0, self.simple_view, "Simple Test")
         self.tabs.setCurrentWidget(self.simple_view)
+        self.acquisition_view = AcquisitionView()
+        self.tabs.addTab(self.acquisition_view, "Data Acquisition")
         self.log = ActivityLogView()
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
         splitter.addWidget(self.log)
-        self._activity_visibility = {False: True, True: False}
+        self._activity_hidden = {self.experiments_view}    # pages where the log starts closed
         self.activity_button.toggled.connect(self._set_activity_visibility)
         self.tabs.currentChanged.connect(self._show_activity_for_tab)
         self.advanced.toggled.connect(self._set_advanced)
-        self._set_advanced(False)
+        self._set_advanced(True)
         self.simple_view.detect_requested.connect(lambda: self._start("detect"))
         self.simple_view.end_requested.connect(lambda: self._start("mode_end"))
         splitter.setStretchFactor(0, 2)
@@ -111,6 +115,8 @@ class MainWindow(QMainWindow):
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.start()
 
+        self.acquisition_view.running_changed.connect(self._controls)
+        self.ports.currentTextChanged.connect(lambda _: self._controls())
         self.refresh.clicked.connect(self._refresh_ports)
         self.connect_button.clicked.connect(self._toggle_connection)
         self.recover_button.clicked.connect(self._recover_can)
@@ -128,8 +134,8 @@ class MainWindow(QMainWindow):
         self._refresh_ports()
 
     def _set_advanced(self, shown):
-        """Simple Test alone by default; nothing is removed, only hidden."""
-        for page in (self.view, self.mode_view, self.experiments_view):
+        """All tabs by default; unticking leaves Simple Test alone. Nothing is removed."""
+        for page in (self.view, self.mode_view, self.experiments_view, self.acquisition_view):
             self.tabs.setTabVisible(self.tabs.indexOf(page), shown)
         for widget in (self.recover_button, self.fault_disable_button, self.activity_button):
             widget.setVisible(shown)
@@ -138,13 +144,13 @@ class MainWindow(QMainWindow):
         self._show_activity_for_tab(0)
 
     def _set_activity_visibility(self, visible):
-        experiments_tab = self.tabs.currentWidget() in (self.experiments_view, self.simple_view)
-        self._activity_visibility[experiments_tab] = visible
-        self.log.setVisible(visible)
+        (self._activity_hidden.discard if visible else self._activity_hidden.add)(self.tabs.currentWidget())
+        self.log.setVisible(visible and self.advanced.isChecked())
 
     def _show_activity_for_tab(self, _):
-        experiments_tab = self.tabs.currentWidget() in (self.experiments_view, self.simple_view)
-        self.activity_button.setChecked(self._activity_visibility[experiments_tab])
+        visible = self.tabs.currentWidget() not in self._activity_hidden
+        self.activity_button.setChecked(visible)
+        self.log.setVisible(visible and self.advanced.isChecked())
 
     def _refresh_ports(self):
         selected = self.ports.currentText()
@@ -159,10 +165,12 @@ class MainWindow(QMainWindow):
         self._controls()
 
     def _controls(self):
-        self.ports.setEnabled(not self._connected and not self._busy)
-        self.refresh.setEnabled(not self._connected and not self._busy)
+        capturing = self.acquisition_view.running
+        self.acquisition_view.set_context(self.ports.currentText(), self._connected or self._busy)
+        self.ports.setEnabled(not self._connected and not self._busy and not capturing)
+        self.refresh.setEnabled(not self._connected and not self._busy and not capturing)
         moving = self._motion_state in (3,4)
-        self.connect_button.setEnabled(not self._busy and not moving and (
+        self.connect_button.setEnabled(not self._busy and not moving and not capturing and (
             self._connected or self.ports.count() > 0))
         self.connect_button.setText("Disconnect" if self._connected else "Connect")
         self.view.detect_button.setEnabled(self._connected and not self._busy and not moving)
@@ -461,6 +469,10 @@ class MainWindow(QMainWindow):
         self._controls()
 
     def closeEvent(self, event):
+        if self.acquisition_view.running:
+            self.status.setText("A capture is running; wait for it to finish before closing.")
+            event.ignore()
+            return
         if self._busy or self._motion_state in (3,4):
             self.status.setText("Operation in progress; stop the motor before closing.")
             event.ignore()
