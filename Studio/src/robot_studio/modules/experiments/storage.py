@@ -11,6 +11,7 @@ import os
 import shutil
 import time
 
+from ... import matlab_export
 from .analysis import calculate
 from .telemetry import Sample
 
@@ -121,6 +122,10 @@ class Recorder:
                 "complete" if self.result.get("authoritative") or self.result.get("capture_complete") else "incomplete"))
             metrics = analyze(self.path, self.result)
             write_json(self.path / "metrics.json", metrics)
+            try:
+                matlab_export.export(self.path)
+            except ValueError:
+                pass    # no timestamped samples, e.g. stopped before motion
             outcome = self.result["state"]
             reason = self.result["reason"]
             (self.path / "summary.md").write_text(

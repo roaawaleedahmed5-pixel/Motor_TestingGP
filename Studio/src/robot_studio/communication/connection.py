@@ -123,7 +123,7 @@ class Connection:
                     prefix = f"STUDIO_CAP,3,{pending.request_id},"
                     if line.startswith(prefix):
                         capability = line[len(prefix):]
-                        if capability in {"MODE_OBSERVE1", "MODE_OBSERVE20", "AQ1"}:
+                        if capability in {"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1", "AQ1"}:
                             self.capabilities.add(capability)
                 if not line.startswith("STUDIO,"):
                     continue

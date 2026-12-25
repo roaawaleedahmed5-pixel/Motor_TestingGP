@@ -29,6 +29,7 @@ class Worker(QObject):
         self._action = None
         self._mode_session = False
         self._queued = None
+        self._chain = []
         self._next_status = 0.0
 
     def _observe(self, kind, value):
@@ -52,6 +53,7 @@ class Worker(QObject):
 
     def _failure(self, action, exc):
         self._action = None
+        self._chain = []
         queued, self._queued = self._queued, None
         if not isinstance(exc, DeviceError):
             self._mode_session = False
@@ -67,6 +69,10 @@ class Worker(QObject):
     def _poll(self):
         try:
             completion = self._connection.poll()
+            if completion is not None and self._chain:
+                # Loading a custom table: send the next request of the same action.
+                self._chain.pop(0)()
+                return
             if completion is not None:
                 action, self._action = self._action, None
                 if action is None:
@@ -105,7 +111,9 @@ class Worker(QObject):
                          if "MODE_OBSERVE1" in self._connection.capabilities else None)
                 rate = (20 if token is not None and self._observed_mode in (1, 3)
                         and "MODE_OBSERVE20" in self._connection.capabilities else None)
-                self._modes.operation("STATUS", observation_token=token, observation_rate=rate)
+                extra = rate == 20 and "MODE_OBSERVE_AUX1" in self._connection.capabilities
+                self._modes.operation("STATUS", observation_token=token, observation_rate=rate,
+                                      observation_auxiliary=extra)
         except Exception as exc:
             self._failure(self._action or "connection", exc)
 
@@ -115,6 +123,7 @@ class Worker(QObject):
             self._timer.stop()
         self._action = None
         self._queued = None
+        self._chain = []
         self._mode_session = False
         try:
             self._connection.close()
@@ -157,6 +166,9 @@ class Worker(QObject):
                 self._motor.save_node(*args)
             elif action == "initialize_motor":
                 self._modes.initialize(*args)
+            elif action == "mode_prepare" and len(args) > 2 and args[2] is not None:
+                self._chain = self._modes.profile_requests(*args)
+                self._chain.pop(0)()
             elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
                 self._modes.operation(action[5:].upper(), *args)
             elif action == "detect":

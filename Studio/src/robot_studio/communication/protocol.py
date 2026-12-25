@@ -244,25 +244,87 @@ class SettlingSettings:
         return values
 
 
-def mode_command(request_id, operation, mode=None, settling=None, observation_token=None, observation_rate=None):
+PROFILE_MAX_STEPS = 32
+PROFILE_MAX_RPM = 50
+PROFILE_MIN_HOLD_MS = 200
+PROFILE_MAX_TOTAL_MS = 60_000
+
+
+@dataclass(frozen=True)
+class VelocityProfile:
+    """Custom Mode 3 table: ((speed in rpm, hold time in ms), ...).
+
+    The firmware applies the same limits again. The last step must be 0 rpm.
+    """
+    steps: tuple
+
+    def values(self):
+        steps = tuple(self.steps)
+        if not 1 <= len(steps) <= PROFILE_MAX_STEPS:
+            raise ProtocolError(f"Use 1 to {PROFILE_MAX_STEPS} steps")
+        for number, step in enumerate(steps, 1):
+            if len(step) != 2 or type(step[0]) is not int or type(step[1]) is not int:
+                raise ProtocolError(f"Step {number}: speed and time must be whole numbers")
+            if abs(step[0]) > PROFILE_MAX_RPM:
+                raise ProtocolError(f"Step {number}: speed must be between -{PROFILE_MAX_RPM} and {PROFILE_MAX_RPM} rpm")
+            if step[1] < PROFILE_MIN_HOLD_MS:
+                raise ProtocolError(f"Step {number}: hold time must be at least {PROFILE_MIN_HOLD_MS / 1000:g} s")
+        if sum(step[1] for step in steps) > PROFILE_MAX_TOTAL_MS:
+            raise ProtocolError(f"Total time must be at most {PROFILE_MAX_TOTAL_MS // 1000} s")
+        if steps[-1][0]:
+            raise ProtocolError("The last step must be 0 rpm")
+        return steps
+
+
+def profile_command(request_id, index=None, rpm=None, hold_ms=None):
+    """PROFILE_CLEAR when index is None, otherwise one PROFILE_STEP."""
+    if index is None:
+        return _command("PROFILE_CLEAR", request_id)
+    if (type(index) is not int or not 0 <= index < PROFILE_MAX_STEPS or type(rpm) is not int or
+            abs(rpm) > PROFILE_MAX_RPM or type(hold_ms) is not int or
+            not PROFILE_MIN_HOLD_MS <= hold_ms <= PROFILE_MAX_TOTAL_MS):
+        raise ProtocolError("Invalid profile step")
+    return f"{_command('PROFILE_STEP', request_id)},{index},{rpm},{hold_ms}"
+
+
+def parse_profile(line, request_id, expected_count):
+    p = _response_parts(line, request_id)
+    if len(p) != 6 or p[3] != "PROFILE":
+        raise ProtocolError("Invalid profile response")
+    count, total = _uint(p[4], PROFILE_MAX_STEPS), _uint(p[5], PROFILE_MAX_TOTAL_MS)
+    if count != expected_count:
+        raise ProtocolError("Profile step was not stored")
+    return count, total
+
+
+def mode_command(request_id, operation, mode=None, settling=None, observation_token=None, observation_rate=None,
+                 observation_auxiliary=False, profile_steps=None):
     if operation not in ("PREPARE", "START", "STOP", "STATUS", "END"):
         raise ProtocolError("Invalid mode operation")
     command = _command("MODE_" + operation, request_id)
     if observation_rate is not None and (observation_token is None or
                                          operation != "STATUS" or observation_rate != 20):
         raise ProtocolError("Invalid observation rate")
+    if observation_auxiliary and observation_rate != 20:
+        raise ProtocolError("Current/PWM recording requires the 20 Hz observation rate")
     if observation_token is not None:
         if operation != "STATUS" or type(observation_token) is not int or not 1 <= observation_token <= 0xFFFFFFFF:
             raise ProtocolError("Invalid observation request")
-        suffix = ",20" if observation_rate == 20 else ""
+        suffix = ",20,1" if observation_auxiliary else ",20" if observation_rate == 20 else ""
         return f"{command},{observation_token}{suffix}"
+    if profile_steps is not None and (operation != "PREPARE" or mode != 3 or type(profile_steps) is not int or
+                                      not 1 <= profile_steps <= PROFILE_MAX_STEPS):
+        raise ProtocolError("Invalid custom profile request")
     if operation == "PREPARE":
         if mode not in (1, 3, 7):
             raise ProtocolError("Mode executor unavailable")
         if mode in (1, 3):
             if settling is None:
                 raise ProtocolError("Settling settings required")
-            return ",".join((f"{command},{mode}", *(str(v) for v in settling.values())))
+            fields = [f"{command},{mode}", *(str(v) for v in settling.values())]
+            if profile_steps is not None:
+                fields.append(str(profile_steps))
+            return ",".join(fields)
         return f"{command},{mode}"
     return command
 
@@ -274,9 +336,10 @@ def parse_mode_state(line, request_id):
     values = tuple(_uint(v, limit) for v, limit in zip(
         p[4:11], (7, 7, 4800, 4800, 0xFFFFFFFF, 65535, 65535)))
     r = ModeState(*values, p[11])
-    totals = {1:10, 3:16, 7:4800}
+    # Mode 3 is 16 steps for the fixed test, or 1..32 for a custom table.
+    totals = {1: (10,), 3: range(1, PROFILE_MAX_STEPS + 1), 7: (4800,)}
     if r.mode not in (0, 1, 3, 7) or r.step > r.total or (
-        r.state in (2,3,4,5,7) and r.total != totals.get(r.mode)
+        r.state in (2,3,4,5,7) and r.total not in totals.get(r.mode, ())
     ):
         raise ProtocolError("Inconsistent mode status")
     return r

@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Robot Studio User Guide</title>
+<style>
+  @page { size: A4; margin: 16mm 15mm 16mm 15mm; }
+  * { box-sizing: border-box; }
+  body { font-family: "Segoe UI", Arial, sans-serif; font-size: 10.5pt; line-height: 1.45; color: #1c2430; margin: 0; }
+  h1 { font-size: 25pt; margin: 0 0 4px; color: #12355b; }
+  h2 { font-size: 15pt; color: #12355b; border-bottom: 2px solid #12355b; padding-bottom: 3px; margin: 22px 0 8px; break-after: avoid; }
+  h3 { font-size: 11.5pt; margin: 14px 0 4px; break-after: avoid; }
+  p { margin: 5px 0; }
+  .lead { font-size: 12pt; color: #44515f; margin-bottom: 10px; }
+  table { border-collapse: collapse; width: 100%; margin: 6px 0 10px; font-size: 9.5pt; break-inside: avoid; }
+  th, td { border: 1px solid #c3ccd6; padding: 4px 7px; text-align: left; vertical-align: top; }
+  th { background: #e9eef4; }
+  code, pre { font-family: Consolas, "Courier New", monospace; font-size: 9pt; }
+  pre { background: #f3f5f8; border: 1px solid #d5dce4; padding: 7px 9px; margin: 6px 0; white-space: pre-wrap; word-break: break-all; break-inside: avoid; }
+  code { background: #f3f5f8; padding: 0 3px; }
+  .warn { border: 1.5px solid #b3261e; background: #fdf0ef; padding: 7px 11px; margin: 9px 0; break-inside: avoid; }
+  .warn b:first-child { color: #b3261e; }
+  .note { border-left: 4px solid #12355b; background: #eef3f9; padding: 6px 11px; margin: 9px 0; break-inside: avoid; }
+  img { break-inside: avoid; width: 100%; border: 1px solid #c3ccd6; margin: 5px 0 2px; }
+  .caption { font-size: 8.5pt; color: #5a6675; margin: 0 0 8px; }
+  ol, ul { margin: 4px 0 6px; padding-left: 20px; }
+  li { margin: 2px 0; }
+  .page { break-before: page; }
+  .contents td { border: 0; padding: 1px 6px 1px 0; }
+  svg text { font-family: "Segoe UI", Arial, sans-serif; font-size: 11px; fill: #1c2430; }
+</style>
+</head>
+<body>
+
+<h1>Robot Studio User Guide</h1>
+<p class="lead">Testing one AVATAR M series joint motor, recording its data and using the data in MATLAB.</p>
+<p>Version of 25 December 2026, for the branch <code>feature/simple-studio-matlab</code>.</p>
+
+<h2>1. What the program does</h2>
+<p>Robot Studio runs on the laptop. It talks over USB to a Tiva C LaunchPad, and the Tiva talks over CAN to one motor. With it you can:</p>
+<ul>
+  <li>check that the motor answers and is healthy,</li>
+  <li>run a fixed movement test and watch position, velocity, current, voltage and PWM,</li>
+  <li>get one simple CSV file for each test, ready for MATLAB,</li>
+  <li>estimate motor parameters from that file in MATLAB.</li>
+</ul>
+<svg viewBox="0 0 700 86" width="100%" role="img" aria-label="Laptop connects by USB to the Tiva C, which connects by CAN to the motor">
+  <g fill="#eef3f9" stroke="#12355b" stroke-width="1.5">
+    <rect x="10" y="14" width="150" height="56" rx="5"/><rect x="275" y="14" width="150" height="56" rx="5"/><rect x="540" y="14" width="150" height="56" rx="5"/>
+  </g>
+  <g stroke="#12355b" stroke-width="1.5"><line x1="160" y1="42" x2="275" y2="42"/><line x1="425" y1="42" x2="540" y2="42"/></g>
+  <text x="85" y="38" text-anchor="middle">Laptop</text><text x="85" y="54" text-anchor="middle">Robot Studio</text>
+  <text x="350" y="38" text-anchor="middle">Tiva C LaunchPad</text><text x="350" y="54" text-anchor="middle">+ SN65HVD230</text>
+  <text x="615" y="38" text-anchor="middle">Joint motor</text><text x="615" y="54" text-anchor="middle">24 V or 36 V supply</text>
+  <text x="217" y="34" text-anchor="middle">USB (DEBUG)</text><text x="482" y="34" text-anchor="middle">CANH, CANL, COM</text>
+</svg>
+
+<div class="warn"><b>Safety.</b> This program can make the motor turn.
+  <ul>
+    <li>Use one motor, bolted down, with nothing attached to its output. It may turn several full turns.</li>
+    <li>Keep a switch within reach that cuts the motor supply. <b>The STOP button is only a software request.</b> If anything looks, sounds or smells wrong, cut the power.</li>
+    <li>Keep the torque physically inhibited while you connect, detect and initialize. Remove the inhibition only just before you click Start.</li>
+    <li>Change wiring only with everything switched off.</li>
+  </ul>
+</div>
+
+<h2>2. Wiring</h2>
+<table>
+  <tr><th>From</th><th>To</th><th>Note</th></tr>
+  <tr><td>Tiva PB5</td><td>SN65HVD230 D (TXD)</td><td></td></tr>
+  <tr><td>Tiva PB4</td><td>SN65HVD230 R (RXD)</td><td></td></tr>
+  <tr><td>Tiva 3.3 V and GND</td><td>SN65HVD230 VCC and GND</td><td></td></tr>
+  <tr><td>SN65HVD230 CANH</td><td>Motor DB9 pin 9 (white)</td><td>Keep CANH and CANL together</td></tr>
+  <tr><td>SN65HVD230 CANL</td><td>Motor DB9 pin 8 (brown)</td><td></td></tr>
+  <tr><td><b>Tiva / SN65HVD230 GND</b></td><td><b>Motor DB9 pin 7, COM (black-white)</b></td><td><b>Needed. See below.</b></td></tr>
+  <tr><td>Motor power connector</td><td>24 V or 36 V supply</td><td>Do not connect the supply negative to COM or to the Tiva</td></tr>
+</table>
+<p>Termination: one 120 &Omega; resistor at each end of the bus. With power off you should measure about 60 &Omega; between CANH and CANL. The motor has no resistor inside.</p>
+<div class="note"><b>Why the COM wire matters.</b> On 25 December 2026, motor node 4 was tested at standstill, 3016 messages per test.
+  Without the COM wire: 182 ACK errors (6.03 per 100 messages). With COM connected to the Tiva GND: 0 errors in three tests in a row.
+  Before connecting COM on another motor, check with a multimeter (power off) that COM is open circuit to the motor supply + and &minus;.</div>
+
+<h2>3. Install on a new laptop</h2>
+<ol>
+  <li>Install <b>git</b> and <b>uv</b>. Check in PowerShell: <code>git --version</code> and <code>uv --version</code>.</li>
+  <li>Get the project and its packages:
+<pre>git clone --branch feature/studio-motor-experiments-analysis https://github.com/sara-eng963/GPRobotControl_Simulation
+cd GPRobotControl_Simulation\Studio
+uv sync --python 3.13</pre>
+    The simple screen described here is on the branch <code>feature/simple-studio-matlab</code>. Until that branch is pushed to GitHub it exists only on the laptop where it was made.</li>
+  <li>Plug the Tiva's <b>DEBUG</b> USB port into the laptop. Windows should show a new COM port. If none appears, install the TI ICDI driver.</li>
+</ol>
+
+<h2>4. Run a test</h2>
+<p>Close every other program that uses the Tiva's COM port. Then, in PowerShell, in the <code>Studio</code> folder:</p>
+<pre>uv run robot-studio</pre>
+<img src="images/simple/2-ready.png" alt="Simple Test screen after the motor is detected">
+<p class="caption">The Simple Test screen. The bold line under the buttons always tells you the next step.</p>
+<table>
+  <tr><th style="width:4%">#</th><th style="width:30%">Do this</th><th>What happens</th></tr>
+  <tr><td>1</td><td>Choose the serial port and click <b>Connect</b></td><td>The status line shows "Connected to Studio firmware v3". If it times out, press RESET on the LaunchPad and try again.</td></tr>
+  <tr><td>2</td><td>Click <b>Detect motor</b></td><td>Shows the node number, for example "Node 4 detected". Only reads from the motor.</td></tr>
+  <tr><td>3</td><td>Choose <b>Motor supply</b></td><td>24 V or 36 V, as printed on the motor nameplate. Initialize stays grey until you choose.</td></tr>
+  <tr><td>4</td><td>Click <b>Initialize</b> and confirm</td><td>Writes temporary settings (heartbeat, current limit, profile speed) and checks the motor is disabled. Nothing is saved in the motor.</td></tr>
+  <tr><td>5</td><td>Choose the <b>Test</b>, type a name, click <b>Prepare</b></td><td>Sets the mode and checks the motor is still. Start with Mode 3.</td></tr>
+  <tr><td>6</td><td>Clear the area, remove the torque inhibition, click <b>Start</b></td><td>The motor runs the fixed test. The plots and numbers update live.</td></tr>
+  <tr><td>7</td><td>Wait for "Test complete"</td><td>The motor is disabled and the data is saved. Put the inhibition back.</td></tr>
+  <tr><td>8</td><td>Click <b>End session</b>, then <b>Disconnect</b></td><td>Do this before unplugging the USB cable or closing the program.</td></tr>
+</table>
+
+<h3>The tests</h3>
+<table>
+  <tr><th style="width:22%">Test</th><th>What the motor does</th></tr>
+  <tr><td>Mode 3, Velocity</td><td>16 steps: 30 rpm forward, stop, 30 rpm back, stop, three times, then 30, 50, 30 rpm and stop. Under a minute. The gentlest test, and the best one for parameter estimation.</td></tr>
+  <tr><td>Mode 1, Position</td><td>10 moves of 131072 counts forward and back. It travels further than Mode 3.</td></tr>
+  <tr><td>Custom speed profile</td><td>Your own table of speeds and hold times, in Mode 3. See "Custom speed profile" below. Needs the new firmware (section 8).</td></tr>
+  <tr><td>Mode 7, Interpolated position</td><td>A 9.6 second smooth path. With the firmware now on the Tiva it ends with the fault MODE7_STATIONARY_VELOCITY after the motor is switched off. The new firmware has a fix for this that has not been tried on a motor yet (section 8). It is recorded at only about 5 samples per second.</td></tr>
+</table>
+<p>The firmware stops the test and disables the motor by itself if the speed, travel, voltage or communication goes outside its limits.</p>
+
+<img src="images/simple/3-done.png" alt="Simple Test screen after a finished velocity test">
+<p class="caption">After a test. This picture uses simulated data, not a real measurement.</p>
+
+<h3>Custom speed profile</h3>
+<p>Choose <b>Custom speed profile</b> as the test. A speed table appears. Each row is one step: a speed in rpm (negative turns the other way) and how long to hold it, in seconds. The Tiva runs the table exactly as written and the recording shows when each step started.</p>
+<img src="images/simple/5-custom.png" alt="Simple Test screen with the custom speed table">
+<p class="caption">The speed table. The plots in this picture are simulated data.</p>
+<ul>
+  <li><b>Add</b> and <b>Remove</b> change the rows. Double-click a cell to edit it. The line under the table shows the number of steps and the total time, or what is wrong.</li>
+  <li><b>Save&hellip;</b> and <b>Load&hellip;</b> keep tables as small CSV files, so you can have many profiles. The file has the header <code>speed_rpm,hold_s</code> and one line for each step.</li>
+  <li>Limits, checked by the program and again by the Tiva: speed between &minus;50 and +50 rpm in whole numbers, each hold at least 0.2 s, at most 32 steps and 60 s in total.</li>
+  <li>The test always ends at 0 rpm. If your last row is not 0, a stop step is added.</li>
+  <li>After changing the table, click <b>Prepare</b> again.</li>
+</ul>
+<div class="warn"><b>The motor turns freely in a custom profile.</b> The fixed tests stop after about 0.75 turn; a custom profile has no travel limit and can turn the motor many times. Use it only on a motor that is bolted down with nothing attached to its output. The Tiva still stops the test and disables the motor if the speed goes above 60 rpm, if the speed is not reached within 2 seconds, if the motor turns the wrong way, or if the laptop stops answering for 3 seconds.</div>
+
+<h3>If something goes wrong</h3>
+<table>
+  <tr><th style="width:36%">Message</th><th>What to do</th></tr>
+  <tr><td>Timed out waiting for a controller response</td><td>The Tiva did not answer. Press RESET on the LaunchPad, then Connect again. Check that no other program has the port open.</td></tr>
+  <tr><td>No COM port in the list</td><td>Plug the cable into the DEBUG port, click Refresh. Install the TI ICDI driver if needed.</td></tr>
+  <tr><td>Detect fails or finds no motor</td><td>Check that motor power is on, and the CANH, CANL and COM wires and the 60 &Omega; termination.</td></tr>
+  <tr><td>INIT_DISABLE_READBACK at Initialize</td><td>The motor did not confirm it was disabled and still. Keep the bench still, press RESET on the LaunchPad, then Connect, Detect and Initialize once more.</td></tr>
+  <tr><td>Fault: MOTOR_VOLTAGE</td><td>The supply does not match the chosen 24 V or 36 V. Check the choice and the supply.</td></tr>
+  <tr><td>Fault: TARGET_TIMEOUT, PROFILE_OVERSPEED or PROFILE_DIRECTION</td><td>The motor did not follow a step of the speed table. The motor has been disabled. Check that it turns freely, then try lower speeds or longer holds.</td></tr>
+  <tr><td>"The firmware on this Tiva cannot run a custom speed table"</td><td>The Tiva has the older firmware. See section 8.</td></tr>
+  <tr><td>Fault: any other reason</td><td>The motor has been disabled. Put the inhibition back. Click Detect motor, then Initialize. If that is refused, press RESET on the LaunchPad. Tick Advanced and open the Activity log to see the details.</td></tr>
+  <tr><td>Current and PWM show "Not recorded by this firmware"</td><td>The Tiva has the older firmware. See section 8.</td></tr>
+</table>
+
+<h2>5. The data file</h2>
+<p>Every recorded test is saved automatically. The file for MATLAB is called <code>matlab_data.csv</code>. <b>Open data folder</b> opens its folder, and <b>Save CSV as&hellip;</b> copies it to a place and name you choose. The folders are in:</p>
+<pre>C:\Users\&lt;you&gt;\AppData\Local\GP Robot Studio\experiments\&lt;run id&gt;\</pre>
+<p>The file has one row for each sample and always the same columns. A value that was not measured is written as <code>NaN</code>. Nothing is filled in or interpolated.</p>
+<table>
+  <tr><th style="width:27%">Column</th><th style="width:13%">Unit</th><th>Meaning</th></tr>
+  <tr><td>timestamp</td><td>date and time</td><td>Laptop date and clock time of the sample, for example <code>2026-12-25 21:39:40.888</code>. It is the laptop clock matched to the Tiva's sample time, so the spacing is exactly that of time_s. Empty for standstill recordings (section 6).</td></tr>
+  <tr><td>time_s</td><td>s</td><td>Time of the position sample, counted from the first sample. Measured by the Tiva.</td></tr>
+  <tr><td>position_counts</td><td>counts</td><td>Encoder position (object 0x6064).</td></tr>
+  <tr><td>velocity_rpm</td><td>rpm</td><td>Speed (0x606C divided by 10).</td></tr>
+  <tr><td>current_A</td><td>A</td><td>Motor current (0x6078 divided by 2000).</td></tr>
+  <tr><td>voltage_V</td><td>V</td><td>Supply voltage seen by the drive (0x6079 divided by 327). Not the phase voltage.</td></tr>
+  <tr><td>pwm_percent</td><td>%</td><td>Drive output, &minus;100 to +100 (0x2613 divided by 327.68).</td></tr>
+  <tr><td>command_velocity_rpm</td><td>rpm</td><td>The speed asked for, in Mode 3.</td></tr>
+  <tr><td>command_position_counts</td><td>counts</td><td>The position asked for, in Mode 1 and Mode 7.</td></tr>
+  <tr><td>step</td><td></td><td>Which step of the test was running.</td></tr>
+  <tr><td>statusword</td><td></td><td>Drive status (0x6041) as a number.</td></tr>
+  <tr><td>velocity_time_s, current_time_s, voltage_time_s, pwm_time_s</td><td>s</td><td>When each of these signals was really read. They are read one after another, a fraction of a millisecond apart.</td></tr>
+</table>
+<p>Movement tests are sampled about 20 times per second. The scales come from the motor manual. Three things are still not confirmed by the manufacturer: which shaft the speed refers to (motor or output), whether the current has a sign, and the gear ratio.</p>
+<p>The same folder also holds the full records for checking a result: <code>telemetry.csv</code>, <code>events.jsonl</code>, <code>raw_traffic.jsonl</code>, <code>manifest.json</code> and <code>metrics.json</code>.</p>
+
+<h2>6. Standstill recording at 100 Hz</h2>
+<p>This separate tool records a motor that is <b>not moving</b>, 100 times per second for 10 seconds. It is used to check the CAN link and the sensor noise. It sends no movement command. Close Robot Studio first, keep the motor secured and its torque inhibited, and replace <code>COM3</code> and the node number with yours:</p>
+<pre>$out = "aq-j4-$(Get-Date -Format yyyyMMdd-HHmmss)"
+uv run python -m robot_studio.acquisition --port COM3 --node 4 --output $out --capture --hybrid --stream --aligned --torque-inhibited --rate 100 --duration-ms 10000 --test-timer 3 10
+uv run python -m robot_studio.matlab_export $out</pre>
+<p>The last line writes <code>matlab_data.csv</code> with the same columns as above. A good run ends with <code>terminal_reason: COMPLETE</code> in <code>acquisition_quality.json</code>. In that file, <code>controller_diagnostics.delta</code> gives the CAN errors; <code>ack</code> should be 0.</p>
+<ul>
+  <li>After the motor is switched on, its controlword is usually 2 and the tool refuses to start (<code>AQ_DISABLE_READBACK</code>). Add <code>--prepare-disable</code> once. It writes controlword 0 (disable) to the motor, so the joint must be supported.</li>
+  <li>If it stops with <code>AQ_NOT_STATIONARY</code>, the motor was not still enough. Press RESET on the LaunchPad and run the command again without <code>--prepare-disable</code>.</li>
+</ul>
+
+<h2>7. MATLAB</h2>
+<p>Add the <code>Studio</code> folder to the MATLAB path. Two functions are provided. They need no toolbox.</p>
+<pre>data = load_motor_data("C:\path\to\run folder");     % or the path of the .csv file
+plot(data.time_s, data.velocity_rpm, data.time_s, data.command_velocity_rpm)
+
+params = estimate_motor_parameters("C:\path\to\run folder");
+params = estimate_motor_parameters(data, Kt=1.2);    % if you know the torque constant</pre>
+<p><code>load_motor_data</code> returns a table with the columns of section 5 (<code>timestamp</code> as a MATLAB datetime), plus <code>velocity_rad_s</code> and <code>applied_voltage_V</code> (PWM &times; supply voltage).</p>
+<p><code>estimate_motor_parameters</code> needs a movement recording that contains current and PWM. It makes two straight-line fits and draws both, so you can see how well the model matches:</p>
+<table>
+  <tr><th style="width:18%">Fit</th><th style="width:38%">Equation</th><th>Result</th></tr>
+  <tr><td>Electrical</td><td>V = R&middot;i + Ke&middot;&omega;</td><td>R (ohm), Ke (V&middot;s/rad)</td></tr>
+  <tr><td>Mechanical</td><td>Kt&middot;i = J&middot;d&omega;/dt + B&middot;&omega; + Tc&middot;sign(&omega;)</td><td>J/Kt, B/Kt, Tc/Kt, and J, B, Tc when Kt is given</td></tr>
+</table>
+<p>&omega; is the speed in rad/s, i the current, V the applied voltage, J the inertia, B the viscous friction and Tc the Coulomb friction. If you do not give Kt, the function uses Kt = Ke and says so in its output. That is only an assumption.</p>
+
+<h3>Check the scripts first</h3>
+<p>The file <code>docs\example_matlab_data.csv</code> is a <b>simulated</b> test made from known values. Run:</p>
+<pre>params = estimate_motor_parameters("docs\example_matlab_data.csv");</pre>
+<table>
+  <tr><th>Parameter</th><th>Value used to make the example</th><th>Found by the same method (Python check)</th></tr>
+  <tr><td>R</td><td>1.5 ohm</td><td>1.4999</td></tr>
+  <tr><td>Ke</td><td>1.2 V&middot;s/rad</td><td>1.1999</td></tr>
+  <tr><td>J</td><td>0.02 kg&middot;m&sup2;</td><td>0.0200</td></tr>
+  <tr><td>B</td><td>0.05 N&middot;m&middot;s/rad</td><td>0.0491</td></tr>
+  <tr><td>Tc</td><td>0.15 N&middot;m</td><td>0.1500</td></tr>
+</table>
+<p>MATLAB should give almost the same numbers. These values are invented for the check. They are not the parameters of the real motor.</p>
+<div class="note"><b>How far to trust the results.</b>
+  <ul>
+    <li>The two MATLAB files were written without MATLAB on the laptop, so they have not been run yet. The method itself was checked in Python on the example file. Run the example first.</li>
+    <li>With 20 samples per second the fits use slow changes only. They cannot give the winding inductance.</li>
+    <li>J, B and Tc in real units need the real Kt, and the shaft that the speed refers to. Ask the manufacturer.</li>
+    <li>Use several recordings and compare. A negative or zero result means the data or the current sign is wrong.</li>
+  </ul>
+</div>
+
+<h2>8. New firmware: current, PWM and custom speed tables</h2>
+<p>The firmware on the Tiva today records position, velocity, voltage and status during a movement test. It does not record current or PWM, so those two columns are <code>NaN</code> for movement tests, and it cannot run a custom speed table. The standstill tool of section 6 already records current and PWM.</p>
+<p>This branch adds both to the firmware source. Robot Studio uses them automatically when the firmware offers them. <b>The new firmware has not been compiled, flashed or tried on a motor yet.</b> To use it:</p>
+<ol>
+  <li>On a laptop with the Arm GNU Toolchain, TivaWare 2.2.0.295 and LM Flash Programmer, build from the repository root:
+<pre>powershell -NoProfile -ExecutionPolicy Bypass -File .\Firmware\TivaC\build.ps1 -Studio</pre></li>
+  <li>If a C compiler (gcc) is installed, run <code>uv run pytest</code> in <code>Studio</code>. It then also compiles and runs the firmware message test.</li>
+  <li>With the motor's torque inhibited, flash. The script makes a backup of the old firmware first:
+<pre>powershell -NoProfile -ExecutionPolicy Bypass -File .\Firmware\TivaC\flash.ps1 -Action Program -Inhibited -Studio</pre></li>
+  <li>Do one standstill recording and one supervised Mode 3 test, and check that nothing else changed. Then try a short, slow custom table, for example 10 rpm for 2 s.</li>
+</ol>
+<h3>The Mode 7 shutdown fix</h3>
+<p>In earlier runs all 4800 cycles of the Mode 7 path were sent correctly. The fault came afterwards: about 13 ms after the motor was switched off, it moved briefly (up to 3.2 rpm, less than 20 counts, finished within about 70 ms), and the old firmware treated any speed above 0.5 rpm as a failure. This is the joint relaxing when the holding torque is removed.</p>
+<p>The new firmware accepts that movement only at the normal end of a run, only in the first 150 ms after the verified switch-off and only up to 5 rpm. After that the old limit applies again, and the motor must then be at rest for 7 samples in a row instead of 3. The position limit (32 counts), the status check and the current check are unchanged. Pressing STOP during the path, and all checks before the motor starts, are unchanged too.</p>
+<p>To test it: run Mode 7 once with the new firmware, tick Advanced and open the Activity log. A good run ends with <code>MODE7_STREAM,COMPLETE</code>. The <code>MODE7_FINAL_SAMPLE</code> lines show the speed and position after switch-off. If it still faults, those lines show why.</p>
+<p>The new firmware makes two more reads from the motor in every sample. If one of them fails, the test stops with a fault and the motor is disabled, the same as for the other reads.</p>
+
+<h2>9. Advanced</h2>
+<p>Tick <b>Advanced</b> at the top right to show everything the program had before. Nothing was removed.</p>
+<table>
+  <tr><th style="width:30%">Part</th><th>Use</th></tr>
+  <tr><td>Motor Testing</td><td>Detection details and changing the motor's node number.</td></tr>
+  <tr><td>Mode Testing</td><td>All motor settings (heartbeat, current limit, profile speed and acceleration) and the settling settings.</td></tr>
+  <tr><td>Motor Experiments &amp; Analysis</td><td>History of all recordings, replay, comparison of up to four runs, detailed results and export of complete run folders.</td></tr>
+  <tr><td>Recover CAN, Fault Disable</td><td>Recovery after a CAN or drive fault.</td></tr>
+  <tr><td>Activity log</td><td>Every command and reply, for finding the cause of a problem.</td></tr>
+</table>
+
+</body>
+</html>

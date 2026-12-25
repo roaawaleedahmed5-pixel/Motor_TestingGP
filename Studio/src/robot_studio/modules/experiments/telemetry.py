@@ -49,6 +49,9 @@ class Sample:
     voltage_raw: int | None = None
     nmt: int | None = None
     validity: str = "unknown"
+    pwm_raw: int | None = None
+    current_time_us: int | None = None
+    pwm_time_us: int | None = None
 
     def identified(self, sequence):
         return replace(self, capture_sequence=sequence)
@@ -107,6 +110,32 @@ def shutdown_sample(run_id, node, mode, event):
         return None
 
 
+AUXILIARY_PREFIX = "STUDIO_AUX,1,"
+AUXILIARY_WIDTHS = (8, 8, 2, 2, 16, 8, 8, 4, 4)
+
+
+def auxiliary_sample(run_id, node, mode, token, line, monotonic_ns, wall_ns):
+    """Current and PWM read with the STUDIO_TEL group of the same sequence."""
+    payload = line[len(AUXILIARY_PREFIX):]
+    if not line.startswith(AUXILIARY_PREFIX) or not re.fullmatch(
+            "[0-9a-f]{%d}" % sum(AUXILIARY_WIDTHS), payload):
+        raise ValueError("Malformed current/PWM telemetry")
+    values = []
+    offset = 0
+    for width in AUXILIARY_WIDTHS:
+        values.append(int(payload[offset:offset + width], 16))
+        offset += width
+    wire_token, seq, wire_node, wire_mode, stamp, current_age, pwm_age, current, pwm = values
+    if (wire_token, wire_node, wire_mode) != (token, node, mode):
+        raise ValueError("Current/PWM telemetry does not match this experiment")
+    if max(current_age, pwm_age) == 0xFFFFFFFF or max(current_age, pwm_age) > stamp:
+        raise ValueError("Invalid current/PWM timestamp")
+    return Sample(run_id, node, mode, "MODE_OBSERVE_AUX1", "auxiliary", monotonic_ns, wall_ns,
+                  firmware_sequence=seq, firmware_time_us=stamp, current_raw=signed(current, 16),
+                  pwm_raw=signed(pwm, 16), current_time_us=stamp - current_age,
+                  pwm_time_us=stamp - pwm_age, validity="fresh")
+
+
 OBSERVATION_PREFIX = "STUDIO_TEL,1,"
 OBSERVATION_WIDTHS = (8, 8, 2, 2, 2, 4, 16, 8, 8, 8, 8, 8, 8, 4, 4, 4, 8, 4)
 
@@ -126,7 +155,7 @@ def firmware_sample(run_id, node, mode, token, line, monotonic_ns, wall_ns):
      vel_age, status_age, voltage_age, ref_age, pos, vel, sw, voltage, ref, drops) = values
     if (wire_token, wire_node, wire_mode) != (token, node, mode):
         raise ValueError("Telemetry does not match this experiment")
-    max_step = {0: 0, 1: 10, 3: 16, 7: 4800}.get(mode)
+    max_step = {0: 0, 1: 10, 3: 32, 7: 4800}.get(mode)   # Mode 3: fixed 16 or custom up to 32
     if (max_step is None or state not in range(1, 8) or step > max_step or
             (mode == 0 and state not in (1, 6))):
         raise ValueError("Invalid telemetry state or step")

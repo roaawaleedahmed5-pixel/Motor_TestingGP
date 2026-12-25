@@ -32,6 +32,7 @@ class ModeTestingView(QWidget):
     def __init__(self):
         super().__init__()
         self._node = None
+        self.custom_profile = None
         self._session = ModeSession()
         self._available = False
         layout = QVBoxLayout(self)
@@ -165,9 +166,17 @@ class ModeTestingView(QWidget):
 
     def prepare_args(self):
         mode = self.mode.currentData()
+        if mode == 3 and self.custom_profile is not None:
+            return (mode, self.settling_settings(), self.custom_profile)
         if mode in (1, 3):
             return (mode, self.settling_settings())
         return (mode,)
+
+    def set_custom_profile(self, profile):
+        """A VelocityProfile replaces the fixed Mode 3 test; None restores it."""
+        if profile != self.custom_profile:
+            self.custom_profile = profile
+            self._profile_changed()
 
     def mark_prepared(self, result, submitted_args):
         self._session.prepared(result, submitted_args)
@@ -189,6 +198,10 @@ class ModeTestingView(QWidget):
     def _profile_changed(self, *_):
         self._session.invalidate_preparation()
         self.profile.setText(PROFILES[self.mode.currentData()])
+        if self.mode.currentData() == 3 and self.custom_profile is not None:
+            steps = self.custom_profile.steps
+            self.profile.setText(f"Custom speed table from Simple Test: {len(steps)} steps, "
+                                 f"{sum(s[1] for s in steps) / 1000:g} s, free rotation.")
         self.settling_group.setVisible(self.mode.currentData() in (1,3))
         self.settling_group.setTitle("Mode 1 settling (moves and final disable)" if self.mode.currentData()==1 else "Mode 3 final settling")
         m7=self.mode.currentData()==7

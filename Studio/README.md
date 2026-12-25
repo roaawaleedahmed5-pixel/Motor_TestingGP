@@ -6,6 +6,7 @@ Engineering workstation for testing AVATAR M-series robot joints. Python/PySide6
 
 | Document | Use |
 | --- | --- |
+| [User guide (PDF)](docs/Robot_Studio_User_Guide.pdf) | Start here: wiring, the Simple Test screen, the MATLAB CSV and parameter estimation. Source: `docs/user_guide.html` |
 | [Product specification](docs/PRODUCT_SPEC.md) | Features and operator workflow |
 | [Motor Experiments & Analysis](docs/MOTOR_EXPERIMENTS.md) | Capture, replay, metrics and bench qualification |
 | [Architecture](docs/ARCHITECTURE.md) | Modules, lifecycle, timing and portability |

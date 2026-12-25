@@ -1,0 +1,320 @@
+"""Simple Test page, current/PWM recording and the MATLAB CSV. No hardware."""
+from datetime import datetime
+import csv
+import math
+
+import pytest
+from PySide6.QtWidgets import QApplication
+
+from robot_studio import matlab_export
+from robot_studio.communication.protocol import (
+    ModeState, ProtocolError, SettlingSettings, mode_command, parse_mode_state)
+from robot_studio.modules.experiments.session import ExperimentSession
+from robot_studio.modules.experiments.storage import json_file
+from robot_studio.modules.experiments.telemetry import (
+    AUXILIARY_WIDTHS, OBSERVATION_WIDTHS, auxiliary_sample)
+
+DEMANDS = (30, 0, -30, 0)
+WALL_NS = 1_798_227_578_000_000_000     # laptop clock when the Tiva clock read 5 s
+
+
+def hex_line(prefix, values, widths):
+    return prefix + "".join(f"{value & (16**width - 1):0{width}x}" for value, width in zip(values, widths))
+
+
+def velocity_run(session, *, auxiliary=True, samples=80):
+    """Feed a simulated Mode 3 recording at 20 Hz, as the firmware would send it."""
+    token = session.begin({"node": 4, "mode": 3, "name": "Simulated velocity test", "type": "fixed regression",
+                           "native_observation_target_hz": 20}, "MODE_START")
+    session.observe("raw", "> MODE_START,1", 0, 0)
+    position = 1000
+    for k in range(samples):
+        stamp = 5_000_000 + k * 50_000
+        step = min(k // 20, len(DEMANDS) - 1)
+        demand = DEMANDS[step]
+        velocity = demand * 10
+        position += velocity
+        host = WALL_NS + k * 50_000_000 + 3_000_000     # arrives 3 ms after the Tiva stamp
+        session.observe("raw", hex_line("STUDIO_TEL,1,", (
+            token, k, 4, 3, 3, step, stamp, 900, 600, 300, 0, 2000,
+            position, velocity, 0x437, 7972, demand, 0), OBSERVATION_WIDTHS), host, host)
+        if auxiliary:
+            session.observe("raw", hex_line("STUDIO_AUX,1,", (
+                token, k, 4, 3, stamp + 700, 400, 100, velocity * 2, velocity * 20), AUXILIARY_WIDTHS), host, host)
+    session.observe("raw", f"STUDIO_TEL_END,token={token},attempted={samples},dropped=0", host, host)
+    session.observe("status", ModeState(5, 3, 16, 16, position, 0, 0x414, "NONE"), host, host)
+    recorder = session.recorder
+    session.finish("completed", "NONE")
+    assert recorder.done.wait(5) and not recorder.error
+    return recorder.path
+
+
+def test_status_request_can_ask_for_current_and_pwm():
+    assert mode_command(7, "STATUS", observation_token=9, observation_rate=20,
+                        observation_auxiliary=True) == "MODE_STATUS,7,9,20,1"
+    assert mode_command(7, "STATUS", observation_token=9, observation_rate=20) == "MODE_STATUS,7,9,20"
+    with pytest.raises(ProtocolError):
+        mode_command(7, "STATUS", observation_token=9, observation_auxiliary=True)
+
+
+def test_current_and_pwm_line_is_checked():
+    good = hex_line("STUDIO_AUX,1,", (9, 2, 4, 3, 1_000_000, 400, 100, -6, 3277), AUXILIARY_WIDTHS)
+    row = auxiliary_sample("run", 4, 3, 9, good, 0, 0).row()
+    assert (row["current_raw"], row["pwm_raw"], row["firmware_sequence"]) == (-6, 3277, 2)
+    assert (row["current_time_us"], row["pwm_time_us"]) == (999_600, 999_900)
+    for bad in (good[:-1], good.replace("STUDIO_AUX,1,00000009", "STUDIO_AUX,1,00000008"),
+                hex_line("STUDIO_AUX,1,", (9, 2, 4, 3, 1_000_000, 0xFFFFFFFF, 100, 0, 0), AUXILIARY_WIDTHS)):
+        with pytest.raises(ValueError):
+            auxiliary_sample("run", 4, 3, 9, bad, 0, 0)
+
+
+def test_recording_writes_one_matlab_csv(tmp_path):
+    path = velocity_run(ExperimentSession(tmp_path))
+    with (path / matlab_export.FILE_NAME).open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert list(rows[0]) == list(matlab_export.COLUMNS) and len(rows) == 80
+    first, moving = rows[0], rows[5]
+    assert float(first["time_s"]) == 0 and float(rows[1]["time_s"]) == pytest.approx(0.05)
+    # Date and clock time: the laptop clock matched to the Tiva's own sample time.
+    stamps = [datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S.%f") for r in rows]
+    assert stamps[0] == datetime.fromtimestamp((WALL_NS + 3_000_000 - 900_000) / 1e9).replace(
+        microsecond=round(((WALL_NS + 2_100_000) % 10**9) / 1e6) * 1000)
+    assert (stamps[20] - stamps[0]).total_seconds() == pytest.approx(1.0)
+    assert float(moving["velocity_rpm"]) == 30 and float(moving["command_velocity_rpm"]) == 30
+    assert float(moving["current_A"]) == pytest.approx(0.3) and float(moving["voltage_V"]) == pytest.approx(7972 / 327)
+    assert float(moving["pwm_percent"]) == pytest.approx(6000 / 327.68, abs=1e-5)
+    assert float(rows[45]["velocity_rpm"]) == -30 and float(rows[45]["pwm_percent"]) < 0
+    assert float(moving["current_time_s"]) > float(moving["velocity_time_s"]) > 0
+    quality = json_file(path / "metrics.json")["dynamic_capture_quality"]
+    assert quality["all_groups_received"] and quality["current_available"] and quality["current_pwm_groups"] == 80
+
+
+def test_old_firmware_leaves_current_and_pwm_empty(tmp_path):
+    path = velocity_run(ExperimentSession(tmp_path), auxiliary=False)
+    with (path / matlab_export.FILE_NAME).open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 80 and {row["current_A"] for row in rows} == {"NaN"}
+    assert {row["pwm_percent"] for row in rows} == {"NaN"} and rows[5]["velocity_rpm"] == "30"
+    assert not json_file(path / "metrics.json")["dynamic_capture_quality"]["current_available"]
+
+
+def test_standstill_capture_uses_the_same_columns(tmp_path):
+    names = ("position", "velocity", "current", "voltage", "pwm")
+    header = [f"{name}_{part}" for name in names for part in ("raw", "time_us", "valid")]
+    values = {"position": 2665413, "velocity": -5, "current": 8, "voltage": 7972, "pwm": 0}
+    with (tmp_path / "hybrid_samples.csv").open("w", newline="") as stream:
+        writer = csv.writer(stream)
+        writer.writerow(header)
+        for k in range(3):
+            row = []
+            for offset, name in enumerate(names):
+                row += [values[name], 1000 + k * 10_000 + offset * 300, 0 if (k, name) == (1, "pwm") else 1]
+            writer.writerow(row)
+    target = matlab_export.export(tmp_path)
+    with target.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert list(rows[0]) == list(matlab_export.COLUMNS) and len(rows) == 3
+    assert (rows[2]["time_s"], rows[0]["velocity_rpm"], rows[0]["current_A"]) == ("0.02", "-0.5", "0.004")
+    assert rows[1]["pwm_percent"] == "NaN" and rows[1]["pwm_time_s"] == "NaN" and rows[0]["step"] == "NaN"
+    with pytest.raises(ValueError):
+        matlab_export.export(tmp_path / "missing")
+
+
+def test_simple_page_guides_the_operator(tmp_path):
+    app = QApplication.instance() or QApplication([])
+    from robot_studio.main_window import MainWindow
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        simple = window.simple_view
+        assert window.tabs.currentWidget() is simple
+        assert not window.tabs.isTabVisible(window.tabs.indexOf(window.mode_view))
+        assert window.recover_button.isHidden() and window.log.isHidden()
+        window.advanced.setChecked(True)
+        assert window.tabs.isTabVisible(window.tabs.indexOf(window.mode_view)) and not window.recover_button.isHidden()
+        window.advanced.setChecked(False)
+        assert window.tabs.currentWidget() is simple and "Connect" in simple.hint.text()
+
+        window._connected = True
+        window._controls()
+        assert "Detect motor" in simple.hint.text() and simple.detect.isEnabled()
+        window._mode_node = 4
+        window._controls()
+        assert "nameplate" in simple.hint.text() and not simple.initialize.isEnabled()
+        simple.supply.setCurrentIndex(simple.supply.findData(24))
+        assert window.mode_view.settings().nominal_voltage == 24
+        assert "Initialize" in simple.hint.text() and simple.initialize.isEnabled()
+        assert not simple.start.isEnabled() and not simple.prepare.isEnabled()
+        simple.test.setCurrentIndex(simple.test.findData(3))
+        assert window.mode_view.mode.currentData() == 3
+        simple.name.setText("J4 velocity")
+        assert window.experiments_view.run_name.text() == "J4 velocity"
+
+        window._mode_status(ModeState(3, 3, 2, 16, 0, 0, 0x437, "NONE"))
+        assert "Step 2 of 16" in simple.hint.text() and simple.stop.isEnabled() and not simple.detect.isEnabled()
+        window._mode_status(ModeState(6, 3, 2, 16, 0, 0, 0x414, "MOTOR_VOLTAGE"))
+        assert "MOTOR_VOLTAGE" in simple.hint.text()
+        window._failed("detect", "Timed out waiting for a controller response", True)
+        assert "Timed out" in simple.hint.text()
+
+        window.show()
+        path = velocity_run(window.experiments)
+        simple.refresh()
+        assert simple.readouts["velocity_rpm"].text() == "0.0" and simple.readouts["current_A"].text() == "0.000"
+        assert str(path / matlab_export.FILE_NAME) in simple.saved.text() and simple.save_as.isEnabled()
+        assert not math.isnan(float(simple.readouts["voltage_V"].text()))
+    finally:
+        window.close()
+        app.processEvents()
+
+
+# ---- Custom speed table -------------------------------------------------
+
+class FakeTiva:
+    """Stands in for the serial link and answers like the new firmware."""
+    connected = True
+
+    def __init__(self):
+        self.capabilities = {"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE3_PROFILE1"}
+        self.sent, self.steps, self.prepared = [], [], None
+        self._waiting = None
+
+    @property
+    def pending(self):
+        return self._waiting is not None
+
+    def request(self, command, parser, timeout):
+        assert self._waiting is None
+        line = command(7)
+        self.sent.append(line)
+        self._waiting = (line, parser)
+
+    def poll(self):
+        from robot_studio.communication.connection import Completion
+        if self._waiting is None:
+            return None
+        (line, parser), self._waiting = self._waiting, None
+        fields = line.split(",")
+        if fields[0] == "PROFILE_CLEAR":
+            self.steps = []
+        elif fields[0] == "PROFILE_STEP":
+            assert int(fields[2]) == len(self.steps)
+            self.steps.append((int(fields[3]), int(fields[4])))
+        if fields[0].startswith("PROFILE"):
+            return Completion(parser(f"STUDIO,3,7,PROFILE,{len(self.steps)},{sum(s[1] for s in self.steps)}", 7))
+        if fields[0] == "MODE_PREPARE":
+            self.prepared = fields
+        total = len(self.steps) if self.prepared and len(self.prepared) > 6 else 16
+        return Completion(parser(f"STUDIO,3,7,MODE_STATE,2,3,0,{total},1000,0,1076,NONE", 7))
+
+    def close(self):
+        pass
+
+
+def test_custom_table_rules():
+    from robot_studio.communication.protocol import ProtocolError, VelocityProfile, profile_command
+    from robot_studio.modules.simple.view import profile_from_rows
+    assert profile_from_rows([("20", "3"), ("-40", "2.5")]).steps == ((20, 3000), (-40, 2500), (0, 1000))
+    assert profile_from_rows([("20", "3"), ("0", "2")]).steps == ((20, 3000), (0, 2000))
+    for rows, message in (([("51", "1")], "between -50 and 50"), ([("20", "0.1")], "at least 0.2"),
+                          ([("20.5", "1")], "whole number"), ([("x", "1")], "type a number"),
+                          ([("20", "30"), ("20", "30")], "at most 60"), ([], "at least one step"),
+                          ([("10", "1")] * 32, "1 to 32")):
+        with pytest.raises(ValueError, match=message):
+            profile_from_rows(rows)
+    with pytest.raises(ProtocolError, match="last step"):
+        VelocityProfile(((20, 1000),)).values()
+    assert profile_command(9) == "PROFILE_CLEAR,9"
+    assert profile_command(9, 2, -30, 1500) == "PROFILE_STEP,9,2,-30,1500"
+    assert len("PROFILE_STEP,4294967295,31,-50,60000") < 64      # Tiva line buffer
+    with pytest.raises(ProtocolError):
+        profile_command(9, 0, 60, 1000)
+    assert mode_command(9, "PREPARE", 3, SettlingSettings(), profile_steps=3) == "MODE_PREPARE,9,3,1200,3,20,3"
+    assert mode_command(9, "PREPARE", 3, SettlingSettings()) == "MODE_PREPARE,9,3,1200,3,20"
+    with pytest.raises(ProtocolError):
+        mode_command(9, "PREPARE", 1, SettlingSettings(), profile_steps=3)
+    assert parse_mode_state("STUDIO,3,9,MODE_STATE,3,3,1,5,0,0,1079,NONE", 9).total == 5
+    with pytest.raises(ProtocolError):
+        parse_mode_state("STUDIO,3,9,MODE_STATE,3,3,1,33,0,0,1079,NONE", 9)
+    with pytest.raises(ProtocolError):
+        parse_mode_state("STUDIO,3,9,MODE_STATE,3,1,1,5,0,0,1079,NONE", 9)
+
+
+def test_worker_loads_the_table_then_prepares():
+    from robot_studio.communication.protocol import VelocityProfile
+    from robot_studio.modules.mode_testing.service import ModeTestingService
+    from robot_studio.worker import Worker
+    app = QApplication.instance() or QApplication([])
+    worker, tiva = Worker(), FakeTiva()
+    worker._connection, worker._modes = tiva, ModeTestingService(tiva)
+    done, failed = [], []
+    worker.completed.connect(lambda action, value: done.append((action, value)))
+    worker.failed.connect(lambda action, message, connected: failed.append(message))
+    profile = VelocityProfile(((20, 3000), (-40, 2500), (0, 1000)))
+    worker.execute("mode_prepare", "COM3", (3, SettlingSettings(), profile))
+    for _ in range(10):
+        worker._poll()
+    assert not failed and [action for action, _ in done] == ["mode_prepare"]
+    assert done[0][1].total == 3 and tiva.steps == list(profile.steps)
+    assert [line.split(",")[0] for line in tiva.sent[:5]] == [
+        "PROFILE_CLEAR", "PROFILE_STEP", "PROFILE_STEP", "PROFILE_STEP", "MODE_PREPARE"]
+    assert tiva.prepared[-1] == "3"
+    # The fixed test still sends one plain Prepare.
+    worker._mode_session = False            # stop the background status requests
+    worker._poll()
+    tiva.sent.clear()
+    worker.execute("mode_prepare", "COM3", (3, SettlingSettings()))
+    worker._poll()
+    assert tiva.sent == ["MODE_PREPARE,7,3,1200,3,20"] and len(done) == 2
+    app.processEvents()
+
+
+def test_simple_page_custom_speed_table(tmp_path):
+    from robot_studio.modules.simple.view import CUSTOM
+    app = QApplication.instance() or QApplication([])
+    from robot_studio.main_window import MainWindow
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        simple, modes = window.simple_view, window.mode_view
+        window.show()
+        assert simple.table_group.isHidden() and modes.custom_profile is None
+        simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
+        assert not simple.table_group.isHidden() and modes.mode.currentData() == 3
+        assert modes.custom_profile.steps == ((20, 3000), (40, 3000), (0, 2000), (-20, 3000), (0, 1000))
+        assert len(modes.prepare_args()) == 3 and "stop step" in simple.table_note.text()
+
+        window._connected, window._mode_node = True, 4
+        window._capabilities = frozenset({"MODE_OBSERVE1"})
+        simple.supply.setCurrentIndex(simple.supply.findData(24))
+        modes._session.initialized(modes.settings())
+        window._motion_state = 1
+        window._controls()
+        assert modes.prepare_button.isEnabled() and not simple.prepare.isEnabled()
+        assert "cannot run a custom speed table" in simple.hint.text()
+        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
+        window._controls()
+        assert simple.prepare.isEnabled() and "Prepare" in simple.hint.text()
+
+        simple.table.item(1, 0).setText("80")
+        assert modes.custom_profile is None and not simple.prepare.isEnabled()
+        assert "between -50 and 50" in simple.hint.text()
+        simple.table.item(1, 0).setText("45")
+        assert modes.custom_profile.steps[1] == (45, 3000) and simple.prepare.isEnabled()
+
+        # A recording keeps the table that was run.
+        token = window.experiments.begin({"node": 4, "mode": 3, "name": "custom", "type": "custom velocity profile",
+                                          "profile": [{"speed_rpm": 20, "hold_ms": 3000},
+                                                      {"speed_rpm": 0, "hold_ms": 1000}]}, "MODE_START")
+        assert token
+        recorder = window.experiments.recorder
+        window.experiments.finish("interrupted", "test")
+        assert recorder.done.wait(5)
+        assert (recorder.path / "profile.csv").read_text().splitlines()[1:] == ["1,20,3000", "2,0,1000"]
+
+        simple.test.setCurrentIndex(simple.test.findData(1))
+        assert simple.table_group.isHidden() and modes.custom_profile is None and modes.mode.currentData() == 1
+        assert len(modes.prepare_args()) == 2
+    finally:
+        window.close()
+        app.processEvents()

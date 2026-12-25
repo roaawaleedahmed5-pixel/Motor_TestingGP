@@ -55,7 +55,17 @@ static struct {
     bool m7_configured, m7_disable_attempted;
     uint32_t m7_previous_type;
     MotionStream m7;
+    /* Custom Mode 3 table copied at Prepare; unused by fixed regressions. */
+    bool custom, tracked;
+    int64_t step_start;
+    struct { int8_t rpm; uint16_t hold_ms; } profile[MOTOR_PROFILE_MAX_STEPS];
 } test;
+/* Table being loaded by the host. Never read by a running test. */
+static struct {
+    unsigned count;
+    uint32_t total_ms;
+    struct { int8_t rpm; uint16_t hold_ms; } steps[MOTOR_PROFILE_MAX_STEPS];
+} staged_profile;
 /* Mode 7 terminal evidence: no formatting or extra SDO traffic inside the
  * 2 ms stream. Count distinct, spaced TPDO3 observations during the existing
  * final hold. Missing evidence can only prevent COMPLETE, never delay disable. */
@@ -68,7 +78,7 @@ static const MotionProfile studio_mode7_profile = {
 #define M7_HOLD_GOOD_REQUIRED 7U
 #define M7_HOLD_SAMPLE_US 20000LL
 #define M7_HOLD_MAX_GAP_US 100000LL
-#define M7_POST_TRACE_CAP 10U
+#define M7_POST_TRACE_CAP 16U
 typedef struct {
     int64_t last_frame_us, last_count_us, min_gap_us, max_gap_us;
     int32_t position, velocity;
@@ -183,6 +193,7 @@ static int64_t now(void) { return platform.now_us(); }
 static MotorObservation mode_observation;
 static MotorObservation dynamic_observation;
 static uint32_t dynamic_count;
+static bool dynamic_auxiliary;
 static bool capture_initialization;
 static int32_t signed32(uint32_t value);
 static int32_t signed16(uint32_t value);
@@ -1896,6 +1907,11 @@ bool motor_service_observation(MotorObservation *out)
     return true;
 }
 
+void motor_service_dynamic_auxiliary(bool enabled)
+{
+    dynamic_auxiliary=enabled;
+}
+
 bool motor_service_dynamic_observation(MotorObservation *out, uint32_t *count)
 {
     if (test.status.mode!=1 && test.status.mode!=3) return false;
@@ -1935,7 +1951,21 @@ static const char *mode_sample(void)
      * or the executor advances the step. Partial/failed reads never publish. */
     if ((test.status.mode==1 || test.status.mode==3) &&
         (test.status.state==MODE_RUNNING || test.status.state==MODE_STOPPING)) {
+        /* Optional recording reads. Same SDO path and fault handling as the
+         * reads above; never issued unless the host asked for them. */
+        uint32_t current=0, pwm=0;
+        int64_t current_us=0, pwm_us=0;
+        if (dynamic_auxiliary) {
+            if ((e=mode_read(0x6078,0,2,&current))) return e;
+            current_us=now();
+            if ((e=mode_read(0x2613,0,2,&pwm))) return e;
+            pwm_us=now();
+        }
         dynamic_observation=mode_observation;
+        dynamic_observation.current=signed16(current);
+        dynamic_observation.pwm=signed16(pwm);
+        dynamic_observation.current_us=current_us;
+        dynamic_observation.pwm_us=pwm_us;
         dynamic_observation.node=test.obs.node;
         dynamic_observation.mode=test.status.mode;
         dynamic_observation.state=test.status.state;
@@ -2073,6 +2103,7 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
         mode_fault("PREPARE_POSITION"); return "PREPARE_POSITION";
     }
     test.settling=*settling;
+    test.custom=false;
     test.status.mode=mode;
     test.status.step=0;
     test.status.total=mode==1 ? 10 : 16;
@@ -2081,6 +2112,53 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
     test.status.reason="NONE";
     test.lease=now()+3000000;
     test.next_poll=now();
+    return NULL;
+}
+
+static bool profile_busy(void)
+{
+    return test.status.state==MODE_RUNNING || test.status.state==MODE_STOPPING || test.finalizing;
+}
+const char *motor_service_profile_clear(void)
+{
+    if (profile_busy()) return "MODE_RUNNING";
+    staged_profile.count=0;
+    staged_profile.total_ms=0;
+    return NULL;
+}
+const char *motor_service_profile_step(unsigned index, int32_t rpm, uint32_t hold_ms)
+{
+    if (profile_busy()) return "MODE_RUNNING";
+    if (index!=staged_profile.count || index>=MOTOR_PROFILE_MAX_STEPS) return "PROFILE_INDEX";
+    if (rpm< -MOTOR_PROFILE_MAX_RPM || rpm>MOTOR_PROFILE_MAX_RPM) return "PROFILE_SPEED_RANGE";
+    if (hold_ms<MOTOR_PROFILE_MIN_HOLD_MS ||
+        hold_ms>MOTOR_PROFILE_MAX_TOTAL_MS-staged_profile.total_ms) return "PROFILE_TIME_RANGE";
+    staged_profile.steps[index].rpm=(int8_t)rpm;
+    staged_profile.steps[index].hold_ms=(uint16_t)hold_ms;
+    staged_profile.total_ms+=hold_ms;
+    ++staged_profile.count;
+    return NULL;
+}
+void motor_service_profile_status(unsigned *count, uint32_t *total_ms)
+{
+    *count=staged_profile.count;
+    *total_ms=staged_profile.total_ms;
+}
+/* Same preparation as the fixed Mode 3 regression, then the staged table
+ * replaces the fixed one for this run only. */
+const char *motor_service_mode_prepare_profile(const MotorSettling *settling, unsigned count)
+{
+    if (!count || count!=staged_profile.count) return "PROFILE_COUNT";
+    if (staged_profile.steps[count-1].rpm) return "PROFILE_END_NOT_ZERO";
+    const char *e=motor_service_mode_prepare(3,settling);
+    if (e) return e;
+    if (test.reference< -(INT32_MAX/2) || test.reference>INT32_MAX/2) {
+        (void)motor_service_mode_stop();
+        return "POSITION_RANGE";
+    }
+    memcpy(test.profile,staged_profile.steps,sizeof test.profile);
+    test.custom=true;
+    test.status.total=count;
     return NULL;
 }
 
@@ -2204,10 +2282,12 @@ static const char *mode_issue(void)
         }
         test.deadline=now()+20000000;
     } else {
-        test.target=velocity_demands[k];
-        if (distance(actual,test.reference)>(test.target?98304:131072))
+        test.target=test.custom ? test.profile[k].rpm : velocity_demands[k];
+        if (!test.custom && distance(actual,test.reference)>(test.target?98304:131072))
             return "VELOCITY_TRAVEL";
         if ((e=mode_wr(0x60ff,4,(uint32_t)test.target))) return e;
+        test.step_start=now();
+        test.tracked=false;
         test.deadline=now()+(test.target?2000000:4000000);
         mode_observation.reference=test.target;
         mode_observation.reference_us=test.deadline-(test.target?2000000:4000000);
@@ -2260,7 +2340,7 @@ static const char *mode_finish_tick(void)
         if(distance(actual,test.reference)>135168) return "POSITION_TRAVEL";
         if(!test.final_stopped && distance(actual,test.reference)>64)
             return "FINAL_POSITION";
-    } else if(distance(actual,test.reference)>131072 ||
+    } else if((!test.custom && distance(actual,test.reference)>131072) ||
               distance(signed16(test.status.velocity),0)>600)
         return "VELOCITY_TRAVEL_OR_DIRECTION";
     MotorSettleResult r=motor_settling_observe(&test.settle_window,&test.settling,now(),speed_idle());
@@ -2268,6 +2348,38 @@ static const char *mode_finish_tick(void)
     if(r==SETTLE_PASS) mode_finish_verified(test.final_stopped);
     else test.settle_window.next_sample=now()+(int64_t)test.settling.interval_ms*1000;
     return NULL;
+}
+
+/* One sample of a custom Mode 3 step. Steps end on time, not on travel.
+ * Overspeed, reaching the speed and direction are still supervised, and the
+ * last step (0 rpm) must come to rest before the normal verified disable. */
+static const char *profile_tick(void)
+{
+    int32_t velocity=signed16(test.status.velocity);
+    int32_t magnitude=test.target<0 ? -test.target : test.target;
+    int32_t tolerance=test.target ? (magnitude>20 ? magnitude : 20) : 3;
+    bool reached=distance(velocity,test.target*10)<=tolerance;
+    int64_t elapsed=now()-test.step_start;
+    int64_t hold=(int64_t)test.profile[test.status.step].hold_ms*1000;
+    if (distance(velocity,0)>600) return "PROFILE_OVERSPEED";
+    if (reached) test.tracked=true;
+    else if (!test.tracked && elapsed>(test.target?2000000:4000000)) return "TARGET_TIMEOUT";
+    if (test.tracked && ((test.target>0 && velocity< -10) || (test.target<0 && velocity>10)))
+        return "PROFILE_DIRECTION";
+    if (elapsed<hold) return NULL;
+    if (test.status.step+1<test.status.total) {
+        ++test.status.step;
+        return mode_issue();
+    }
+    if (reached && speed_idle()) {
+        if (!test.samples) test.steady=now();
+        ++test.samples;
+    } else test.samples=0;
+    if (test.samples>=3 && now()-test.steady>=400000) {
+        ++test.status.step;
+        return mode_finish(false);
+    }
+    return elapsed>hold+4000000 ? "TARGET_TIMEOUT" : NULL;
 }
 
 /* Cooperative steps, with UART dispatch between steps. */
@@ -2408,6 +2520,9 @@ static void mode_tick(void)
             motor_settling_begin(&test.settle_window,&test.settling,now());
         }
         return;
+    } else if (test.custom) {
+        if ((e=profile_tick())) mode_fault(e);
+        return;
     } else {
         int32_t velocity=signed16(test.status.velocity);
         if (distance(velocity,0)>600 || distance(actual,test.reference)>(test.target?98304:131072) ||
@@ -2530,6 +2645,31 @@ static const char *mode7_stationary(int32_t anchor,bool active)
                 return "MODE7_STATIONARY_VELOCITY";
             good=0;
         }
+        if((e=init_pause(&test.obs))) return e;
+    }
+    return "MODE7_STATIONARY_TIMEOUT";
+}
+/* Normal end of a run only: the drive is already verified disabled. Same
+ * sampling, position, statusword and current limits as mode7_stationary();
+ * the velocity rule is motor_lifecycle_post_disable_rest(). Start-up checks
+ * and operator Stop keep the strict mode7_stationary(). */
+static const char *mode7_settle_disabled(int32_t anchor)
+{
+    int64_t deadline=now()+1200000;
+    MotorRestWindow window={0};
+    while(now()<deadline) {
+        uint32_t current=0;
+        int64_t since=m7_terminal.disable_verified_us ? now()-m7_terminal.disable_verified_us : -1;
+        const char *e=mode_sample();
+        if(e) return e;
+        if((e=mode_read(0x6078,0,2,&current))) return e;
+        mode7_record_post(current,true);
+        if(!motor_lifecycle_disabled_status(test.status.statusword) ||
+            distance(signed32(test.status.position),anchor)>32 ||
+            current>test.settings.current_limit) return "MODE7_STATIONARY_STATE";
+        MotorRest rest=motor_lifecycle_post_disable_rest(&window,test.status.velocity,since);
+        if(rest==REST_PASS) return NULL;
+        if(rest==REST_MOVING) return "MODE7_STATIONARY_VELOCITY";
         if((e=init_pause(&test.obs))) return e;
     }
     return "MODE7_STATIONARY_TIMEOUT";
@@ -2793,7 +2933,7 @@ static const char *mode7_quiesce(bool stopped)
         m7_terminal.capture_post=false;
         return "MODE7_TRAVEL";
     }
-    e=mode7_stationary(anchor,false);
+    e=stopped ? mode7_stationary(anchor,false) : mode7_settle_disabled(anchor);
     m7_terminal.capture_post=false;
     if(e) return e;
     if(test.m7.sync_count) {

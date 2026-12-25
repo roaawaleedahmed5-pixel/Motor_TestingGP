@@ -25,6 +25,9 @@ static uint16_t observation_drops, slot_waits, superseded, uart_rejected;
 static int64_t next_observation_us;
 static bool summary_pending;
 static bool dynamic_enabled, dynamic_terminal;
+/* Optional second line with current and PWM for the frame just sent. */
+static bool auxiliary_pending;
+static char auxiliary_line[80];
 static const uint8_t observation_widths[]={8,8,2,2,2,4,8,8,8,8,8,8,8,8,4,4,4,8,4};
 static struct {
     MotorObservation sample;
@@ -117,6 +120,7 @@ static void send_observation(uint32_t token, bool terminal, bool dynamic)
         observation_drops=slot_waits=superseded=uart_rejected=0;
         next_observation_us=0;
         pending_observation.active=false;
+        auxiliary_pending=false;
         summary_pending=false;
         dynamic_enabled=dynamic_terminal=false;
         observation_token=token;
@@ -153,8 +157,35 @@ static void start_observation_frame(void)
     pending_observation.offset=sizeof("STUDIO_TEL,1,")-1U;
 }
 
+static void queue_auxiliary(void)
+{
+    const MotorObservation *s=&pending_observation.sample;
+    if (s->current_us<=0 || s->pwm_us<=0) return;
+    char *out=auxiliary_line;
+    memcpy(out,"STUDIO_AUX,1,",sizeof("STUDIO_AUX,1,")-1U);
+    out+=sizeof("STUDIO_AUX,1,")-1U;
+    hex_field(&out,observation_token,8);
+    hex_field(&out,pending_observation.sequence,8);
+    hex_field(&out,s->node,2);
+    hex_field(&out,s->mode,2);
+    hex_field(&out,(uint32_t)((uint64_t)s->now_us>>32),8);
+    hex_field(&out,(uint32_t)s->now_us,8);
+    hex_field(&out,age_us(s->now_us,s->current_us),8);
+    hex_field(&out,age_us(s->now_us,s->pwm_us),8);
+    hex_field(&out,(uint16_t)s->current,4);
+    hex_field(&out,(uint16_t)s->pwm,4);
+    *out=0;
+    auxiliary_pending=true;
+}
+
 void studio_observation_poll(void)
 {
+    if (auxiliary_pending) {
+        /* One attempt only; a rejected optional line is never retried. */
+        auxiliary_pending=false;
+        (void)observation_output(auxiliary_line);
+        return;
+    }
     poll_dynamic_observation();
     if (pending_observation.active) {
         if (!motor_service_observation_slot()) {
@@ -167,7 +198,10 @@ void studio_observation_poll(void)
         }
         unsigned i=pending_observation.field;
         if (i==sizeof observation_widths) {
-            if (observation_output(pending_observation.line)) pending_observation.active=false;
+            if (observation_output(pending_observation.line)) {
+                pending_observation.active=false;
+                queue_auxiliary();
+            }
             else drop_observation(&uart_rejected);
             return;
         }
@@ -226,15 +260,24 @@ void studio_dispatch(const char *line)
     bool stop = len == 9 && !memcmp(line,"MODE_STOP",len);
     bool status = len == 11 && !memcmp(line,"MODE_STATUS",len);
     bool end = len == 8 && !memcmp(line,"MODE_END",len);
+    bool profile_clear = len == 13 && !memcmp(line,"PROFILE_CLEAR",len);
+    bool profile_step = len == 12 && !memcmp(line,"PROFILE_STEP",len);
     uint32_t token=0;
-    bool dynamic=false;
+    bool dynamic=false, auxiliary=false;
     if (status && observation_output && *p==',') {
         ++p;
         if (!decimal(&p,&token) || !token) return;
         if (*p==',') {
             uint32_t rate=0;
             ++p;
-            if (!decimal(&p,&rate) || rate!=20 || *p) return;
+            if (!decimal(&p,&rate) || rate!=20) return;
+            if (*p==',') {
+                uint32_t extra=0;
+                ++p;
+                if (!decimal(&p,&extra) || extra!=1) return;
+                auxiliary=true;
+            }
+            if (*p) return;
             dynamic=true;
         }
     }
@@ -257,6 +300,26 @@ void studio_dispatch(const char *line)
         return;
     }
     if (acquisition_handler && acquisition_handler(line, (unsigned)len, id, p)) return;
+    if (profile_clear || profile_step) {
+        /* Loads the custom Mode 3 table; does not end the motor session. */
+        uint32_t index=0, speed=0, hold=0;
+        bool reverse=false;
+        if (profile_step) {
+            if (*p++ != ',' || !decimal(&p,&index) || *p++ != ',') return;
+            if (*p=='-') { reverse=true; ++p; }
+            if (!decimal(&p,&speed) || speed>1000 || *p++ != ',' || !decimal(&p,&hold)) return;
+        }
+        if (*p) return;
+        const char *e=profile_clear ? motor_service_profile_clear() :
+            motor_service_profile_step((unsigned)index,reverse ? -(int32_t)speed : (int32_t)speed,hold);
+        unsigned count=0;
+        uint32_t total=0;
+        motor_service_profile_status(&count,&total);
+        if (e) printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e);
+        else printf("STUDIO,3,%" PRIu32 ",PROFILE,%u,%" PRIu32 "\n",id,count,total);
+        fflush(stdout);
+        return;
+    }
     if (apply || save || init || prepare || fault_disable) {
         if (*p++ != ',' || !decimal(&p, &a) || a < 1 || a > 126) return;
         if (apply && (*p++ != ',' || !decimal(&p, &b) || b < 1 || b > 126)) return;
@@ -270,6 +333,12 @@ void studio_dispatch(const char *line)
             fflush(stdout);
             return;
         }
+    }
+    /* Optional step count selects the staged custom Mode 3 table. */
+    uint32_t profile_count=0;
+    if (prepare && a==3 && *p==',') {
+        ++p;
+        if (!decimal(&p,&profile_count) || !profile_count) return;
     }
     MotorInitSettings settings = {0};
     if (init) {
@@ -302,9 +371,15 @@ void studio_dispatch(const char *line)
     if (prepare || end) {
         if (dynamic_enabled) pending_observation.active=false;
         dynamic_enabled=dynamic_terminal=false;
+        auxiliary_pending=false;
+        motor_service_dynamic_auxiliary(false);
     }
+    /* Follows the host's latest status request; off when it is not recording. */
+    if (status) motor_service_dynamic_auxiliary(auxiliary);
     if (prepare || start || stop || status || end) {
-        const char *e=prepare?motor_service_mode_prepare((uint8_t)a,(a==1 || a==3)?&settling:NULL):
+        const char *e=prepare?(profile_count?
+                motor_service_mode_prepare_profile(&settling,(unsigned)profile_count):
+                motor_service_mode_prepare((uint8_t)a,(a==1 || a==3)?&settling:NULL)):
             start?motor_service_mode_start():stop?motor_service_mode_stop():
             end?motor_service_mode_end():NULL;
         MotorModeStatus s={0};
@@ -330,7 +405,9 @@ void studio_dispatch(const char *line)
         if(observation_output) {
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE1\n",id);
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE20\n",id);
+            printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE_AUX1\n",id);
         }
+        printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);
         return;

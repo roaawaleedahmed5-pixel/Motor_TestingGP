@@ -6,7 +6,7 @@ from uuid import uuid4
 from PySide6.QtCore import QStandardPaths, QThread, Signal, Qt
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-    QPushButton, QMessageBox, QTabWidget, QSplitter,
+    QPushButton, QMessageBox, QTabWidget, QSplitter, QCheckBox,
 )
 
 from .communication.serial_transport import available_ports
@@ -16,6 +16,7 @@ from .modules.mode_testing.view import ModeTestingView
 from .modules.activity_log.view import ActivityLogView
 from .modules.experiments.session import ExperimentSession
 from .modules.experiments.view import ExperimentsView
+from .modules.simple.view import SimpleView
 
 
 class MainWindow(QMainWindow):
@@ -25,7 +26,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("GP Robot Studio")
-        self.resize(900, 620)
+        self.resize(1100, 760)
         self._connected = False
         self._busy = False
         self._active_action = None
@@ -38,6 +39,8 @@ class MainWindow(QMainWindow):
         self._initialized_report = None
         self._detection_report = None
         self._prepared_args = ()
+        self._last_mode = None
+        self._problem = ""
         root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
         self.experiments = ExperimentSession(Path(root) / "experiments")
         central = QWidget()
@@ -58,6 +61,9 @@ class MainWindow(QMainWindow):
         self.activity_button.setCheckable(True)
         self.activity_button.setChecked(True)
         row.addWidget(self.activity_button)
+        self.advanced = QCheckBox("Advanced")
+        self.advanced.setToolTip("Show the detailed tabs, CAN recovery and the activity log")
+        row.addWidget(self.advanced)
         layout.addLayout(row)
         self.status = QLabel("Disconnected")
         layout.addWidget(self.status)
@@ -68,6 +74,9 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.mode_view, "Mode Testing")
         self.experiments_view = ExperimentsView(self.experiments, self.mode_view)
         self.tabs.addTab(self.experiments_view, "Motor Experiments && Analysis")
+        self.simple_view = SimpleView(self.experiments, self.mode_view, self.experiments_view)
+        self.tabs.insertTab(0, self.simple_view, "Simple Test")
+        self.tabs.setCurrentWidget(self.simple_view)
         self.log = ActivityLogView()
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
@@ -75,6 +84,10 @@ class MainWindow(QMainWindow):
         self._activity_visibility = {False: True, True: False}
         self.activity_button.toggled.connect(self._set_activity_visibility)
         self.tabs.currentChanged.connect(self._show_activity_for_tab)
+        self.advanced.toggled.connect(self._set_advanced)
+        self._set_advanced(False)
+        self.simple_view.detect_requested.connect(lambda: self._start("detect"))
+        self.simple_view.end_requested.connect(lambda: self._start("mode_end"))
         splitter.setStretchFactor(0, 2)
         splitter.setStretchFactor(1, 1)
         splitter.setChildrenCollapsible(False)
@@ -114,13 +127,23 @@ class MainWindow(QMainWindow):
         self.mode_view.profile_changed.connect(self._controls)
         self._refresh_ports()
 
+    def _set_advanced(self, shown):
+        """Simple Test alone by default; nothing is removed, only hidden."""
+        for page in (self.view, self.mode_view, self.experiments_view):
+            self.tabs.setTabVisible(self.tabs.indexOf(page), shown)
+        for widget in (self.recover_button, self.fault_disable_button, self.activity_button):
+            widget.setVisible(shown)
+        if not shown:
+            self.tabs.setCurrentWidget(self.simple_view)
+        self._show_activity_for_tab(0)
+
     def _set_activity_visibility(self, visible):
-        experiments_tab = self.tabs.currentWidget() is self.experiments_view
+        experiments_tab = self.tabs.currentWidget() in (self.experiments_view, self.simple_view)
         self._activity_visibility[experiments_tab] = visible
         self.log.setVisible(visible)
 
     def _show_activity_for_tab(self, _):
-        experiments_tab = self.tabs.currentWidget() is self.experiments_view
+        experiments_tab = self.tabs.currentWidget() in (self.experiments_view, self.simple_view)
         self.activity_button.setChecked(self._activity_visibility[experiments_tab])
 
     def _refresh_ports(self):
@@ -155,6 +178,9 @@ class MainWindow(QMainWindow):
                                    self._connected and not self._busy)
         self.experiments_view.set_context(self._mode_node, self._connected, self._busy,
                                           self._motion_state, self._capabilities)
+        self.simple_view.capabilities = self._capabilities
+        self.simple_view.set_context(self._mode_node, self._connected, self._busy,
+                                     self._motion_state, self._last_mode, self._problem)
 
     def _toggle_connection(self):
         self._start("disconnect" if self._connected else "connect")
@@ -233,6 +259,7 @@ class MainWindow(QMainWindow):
         if self._active_action and not self._active_action.startswith("mode_"):
             return
         self._motion_state = result.state
+        self._last_mode = result
         self.mode_view.show_mode_state(result)
         self.log.observe_mode(result, self._mode_node)
         if result.state == 6:
@@ -258,7 +285,9 @@ class MainWindow(QMainWindow):
             return
         token = self.experiments.begin({
             "name": view.run_name.text().strip() or f"Mode {args[0]} regression",
-            "notes": view.notes.text(), "type": "fixed regression",
+            "notes": view.notes.text(),
+            "type": "custom velocity profile" if len(args) > 2 else "fixed regression",
+            "profile": [{"speed_rpm": rpm, "hold_ms": hold} for rpm, hold in args[2].steps] if len(args) > 2 else None,
             "node": self._mode_node, "mode": args[0],
             "settling": asdict(args[1]) if len(args) > 1 else None,
             "initialization": asdict(self._initialized_report) if self._initialized_report else None,
@@ -297,6 +326,7 @@ class MainWindow(QMainWindow):
             self._finish_capture("interrupted", action)
         self.experiments.event("OPERATOR_REQUEST", action=action)
         self._busy = True
+        self._problem = ""
         self._active_action, self._active_args = action, tuple(args)
         if action == "mode_prepare" or not action.startswith("mode_"):
             self.log.history.reset_mode()
@@ -310,6 +340,7 @@ class MainWindow(QMainWindow):
             self._result = None
             self._mode_node = None
             self._motion_state = 0
+            self._last_mode = None
             self.view.clear()
             self.mode_view.clear()
         self.status.setText({"connect": "Connecting...", "disconnect": "Disconnecting...",
@@ -406,6 +437,7 @@ class MainWindow(QMainWindow):
         self._active_action, self._active_args = None, ()
         self._busy = False
         self._connected = connected
+        self._problem = message
         self.experiments.event("FAILURE", action=action, reason=message)
         if not connected or action in ("mode_prepare", "mode_start", "mode_status", "mode_end"):
             self._finish_capture("interrupted", message)
@@ -419,6 +451,7 @@ class MainWindow(QMainWindow):
             self._controls()
             return
         self._motion_state = 0
+        self._last_mode = None
         self._result = None
         self._mode_node = None
         self.view.clear()

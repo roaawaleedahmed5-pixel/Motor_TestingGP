@@ -35,6 +35,14 @@ static bool optional(const char *line)
     return optional_ready;
 }
 
+static unsigned auxiliary_requests;
+static bool auxiliary_enabled;
+void motor_service_dynamic_auxiliary(bool enabled)
+{
+    auxiliary_enabled=enabled;
+    auxiliary_requests+=enabled;
+}
+
 bool motor_service_realtime(void) { return realtime; }
 bool motor_service_observation(MotorObservation *out)
 {
@@ -49,6 +57,20 @@ void motor_service_mode_status(MotorModeStatus *out) { *out=mode; }
 void motor_service_signal_stop(void) { ++stops; }
 void motor_service_report_transport(void) {}
 const char *motor_service_mode_prepare(uint8_t a,const MotorSettling *b) { (void)a; (void)b; return NULL; }
+static unsigned profile_count, profile_prepared;
+static int32_t profile_last_rpm;
+static uint32_t profile_total;
+const char *motor_service_profile_clear(void) { profile_count=0; profile_total=0; return NULL; }
+const char *motor_service_profile_step(unsigned index,int32_t rpm,uint32_t hold_ms)
+{
+    if (index!=profile_count) return "PROFILE_INDEX";
+    if (rpm< -50 || rpm>50) return "PROFILE_SPEED_RANGE";
+    profile_last_rpm=rpm; profile_total+=hold_ms; ++profile_count;
+    return NULL;
+}
+void motor_service_profile_status(unsigned *count,uint32_t *total) { *count=profile_count; *total=profile_total; }
+const char *motor_service_mode_prepare_profile(const MotorSettling *b,unsigned count)
+{ (void)b; profile_prepared=count; return count==profile_count ? NULL : "PROFILE_COUNT"; }
 const char *motor_service_mode_start(void) { return NULL; }
 const char *motor_service_mode_stop(void) { ++stops; return NULL; }
 const char *motor_service_mode_end(void) { return NULL; }
@@ -184,6 +206,47 @@ int main(void)
     assert(!strcmp(optional_line,"STUDIO_TEL_END,token=99,attempted=4,dropped=2,slot_wait=0,superseded=1,uart_rejected=1"));
     service_optional();
     assert(offered==first+4);
+    /* Current and PWM: one extra line after the frame, only on request and
+     * only when the firmware actually read them. */
+    assert(!auxiliary_requests && !auxiliary_enabled);
+    mode.state=3;
+    dynamic_count=0;
+    studio_dispatch("MODE_STATUS,15,77,20,1");
+    assert(auxiliary_enabled && auxiliary_requests==1);
+    unsigned extra=offered;
+    dynamic_count=1;
+    dynamic_sample=(MotorObservation){.node=5,.mode=1,.state=3,.step=1,
+        .now_us=clock_us,.position_us=clock_us-20,.velocity_us=clock_us-10,
+        .voltage_us=clock_us,.current_us=clock_us-6,.pwm_us=clock_us-3,
+        .position=-4,.velocity=2,.current=-2,.pwm=300};
+    service_optional();
+    assert(offered==extra+2 && strlen(optional_line)==73);
+    assert(!strncmp(optional_line,"STUDIO_AUX,1,0000004d000000000501",33));
+    assert(!strcmp(optional_line+strlen(optional_line)-24,"0000000600000003fffe012c"));
+    studio_dispatch("MODE_STATUS,16,77,20");
+    assert(!auxiliary_enabled);
+    studio_dispatch("MODE_STATUS,17,77,20,2");
+    assert(!auxiliary_enabled && auxiliary_requests==1);
+    /* Custom Mode 3 table: loaded step by step, selected by a step count on
+     * Prepare, refused while a 2 ms stream owns the bus. */
+    studio_dispatch("PROFILE_CLEAR,18");
+    studio_dispatch("PROFILE_STEP,19,0,-30,1500");
+    assert(profile_count==1 && profile_last_rpm==-30 && profile_total==1500);
+    studio_dispatch("PROFILE_STEP,20,1,0,1000");
+    assert(profile_count==2 && profile_last_rpm==0 && profile_total==2500);
+    studio_dispatch("PROFILE_STEP,21,1,10,1000");   /* wrong index */
+    studio_dispatch("PROFILE_STEP,22,2,60,1000");   /* too fast */
+    studio_dispatch("PROFILE_STEP,23,2,10");        /* malformed: no reply */
+    assert(profile_count==2);
+    studio_dispatch("MODE_PREPARE,24,3,1200,3,20");
+    assert(!profile_prepared);
+    studio_dispatch("MODE_PREPARE,25,3,1200,3,20,2");
+    assert(profile_prepared==2);
+    realtime=true;
+    before=replies;
+    studio_dispatch("PROFILE_STEP,26,2,10,1000");
+    assert(profile_count==2 && replies==before+1);
+    realtime=false;
     puts("Studio observation framing, deferral, backpressure, Stop and terminal accounting passed");
     return 0;
 }

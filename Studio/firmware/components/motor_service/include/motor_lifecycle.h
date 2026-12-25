@@ -30,6 +30,21 @@ const char *motor_lifecycle_restore_watchdog(const MotorInitIo *, uint8_t,
 const char *motor_lifecycle_normalize_sync(const MotorInitIo *, uint8_t,
     MotorInitReport *, MotorInitReport *, bool);
 
+/* Rest check after a verified disable at the normal end of a Mode 7 run.
+ * With torque removed the joint relaxes briefly: bench runs showed up to 32
+ * raw (3.2 rpm) about 13 ms after the verified disable, gone by about 70 ms,
+ * with less than 20 counts of movement. That relaxation is tolerated only
+ * inside a short window and below a fixed speed. Afterwards the earlier limits
+ * apply again and rest needs more consecutive idle samples than before. The
+ * caller still checks position, statusword and current on every sample. */
+#define MOTOR_REST_RELAX_US 150000LL
+#define MOTOR_REST_RELAX_VELOCITY 50
+#define MOTOR_REST_SAMPLES 7U
+typedef struct { unsigned good, outliers; } MotorRestWindow;
+typedef enum { REST_WAIT, REST_PASS, REST_MOVING } MotorRest;
+MotorRest motor_lifecycle_post_disable_rest(MotorRestWindow *window, uint32_t velocity,
+                                            int64_t since_disable_us);
+
 /* Only an explicitly enumerated local deadline failure can take the clean
  * quiescence path. Transport/protocol faults and uncertain PDOs stay locked. */
 bool motor_lifecycle_clean_timing_fault(const char *reason, uint8_t mode,

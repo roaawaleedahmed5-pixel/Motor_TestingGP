@@ -57,6 +57,17 @@ typedef struct {
     const char *reason;
 } MotorModeStatus;
 const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settling);
+/* Operator-defined Mode 3 velocity table. Steps are staged one by one and
+ * copied at Prepare. Each step holds one speed for a fixed time and the last
+ * step must be 0 rpm. Travel is not limited; speed and total time are. */
+#define MOTOR_PROFILE_MAX_STEPS 32U
+#define MOTOR_PROFILE_MAX_RPM 50
+#define MOTOR_PROFILE_MIN_HOLD_MS 200U
+#define MOTOR_PROFILE_MAX_TOTAL_MS 60000U
+const char *motor_service_profile_clear(void);
+const char *motor_service_profile_step(unsigned index, int32_t rpm, uint32_t hold_ms);
+void motor_service_profile_status(unsigned *count, uint32_t *total_ms);
+const char *motor_service_mode_prepare_profile(const MotorSettling *settling, unsigned count);
 const char *motor_service_mode_start(void);
 const char *motor_service_mode_stop(void);
 const char *motor_service_mode_end(void);
@@ -69,7 +80,12 @@ typedef struct {
     int32_t position, velocity, reference;
     uint16_t statusword, voltage;
     int64_t now_us, position_us, velocity_us, status_us, voltage_us, reference_us;
+    /* Optional Mode 1/3 current (0x6078) and PWM (0x2613); zero time = not read. */
+    int16_t current, pwm;
+    int64_t current_us, pwm_us;
 } MotorObservation;
+/* Host opt-in: also read current and PWM in each running Mode 1/3 sample. */
+void motor_service_dynamic_auxiliary(bool enabled);
 bool motor_service_observation(MotorObservation *out);
 /* Latest complete Mode 1/3 sample, with a per-run acquisition count.
  * Does not read CAN, advance the executor, or renew its lease. */

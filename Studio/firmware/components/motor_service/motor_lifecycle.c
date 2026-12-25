@@ -13,6 +13,17 @@ bool motor_lifecycle_disabled_status(uint32_t sw)
 {
     return sw==0x0414 || sw==0x0434;
 }
+MotorRest motor_lifecycle_post_disable_rest(MotorRestWindow *w, uint32_t velocity, int64_t since_disable_us)
+{
+    if(motor_lifecycle_idle_velocity(velocity))
+        return ++w->good>=MOTOR_REST_SAMPLES ? REST_PASS : REST_WAIT;
+    w->good=0;
+    int32_t speed=velocity<32768U ? (int32_t)velocity : 65536-(int32_t)velocity;
+    if(velocity>65535U) return REST_MOVING;
+    if(since_disable_us>=0 && since_disable_us<=MOTOR_REST_RELAX_US)
+        return speed>MOTOR_REST_RELAX_VELOCITY ? REST_MOVING : REST_WAIT;
+    return speed>5 || ++w->outliers>3 ? REST_MOVING : REST_WAIT;
+}
 
 typedef struct { uint16_t index; uint8_t sub, width; size_t offset; } Field;
 #define FIELD(index, sub, width, member) {index, sub, width, offsetof(MotorInitReport, member)}

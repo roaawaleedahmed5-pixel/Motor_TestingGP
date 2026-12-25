@@ -1,0 +1,66 @@
+function data = load_motor_data(source)
+% LOAD_MOTOR_DATA  Read a Robot Studio "matlab_data.csv" recording.
+%
+%   data = load_motor_data("C:\path\to\run folder")
+%   data = load_motor_data("C:\path\to\matlab_data.csv")
+%
+% Returns a table with one row per sample. Missing values are NaN and are
+% never filled in. Columns written by Robot Studio:
+%   timestamp                 laptop date and clock time of the sample (datetime;
+%                             NaT for standstill captures and older files)
+%   time_s                    time of the position sample, from the first sample
+%   position_counts           0x6064, encoder counts
+%   velocity_rpm              0x606C / 10
+%   current_A                 0x6078 / 2000
+%   voltage_V                 0x6079 / 327   (supply voltage, not phase voltage)
+%   pwm_percent               0x2613 / 327.68 (-100 .. +100)
+%   command_velocity_rpm      Mode 3 velocity request
+%   command_position_counts   Mode 1 or 7 position request
+%   step, statusword          test step and drive statusword
+%   velocity_time_s, current_time_s, voltage_time_s, pwm_time_s
+%                             when each signal was actually read
+% Two columns are added here:
+%   velocity_rad_s            velocity_rpm * 2*pi/60
+%   applied_voltage_V         pwm_percent/100 * voltage_V
+%
+% The scales are the ones documented in the AVATAR M series manual. Which
+% shaft the velocity refers to, and the sign of the current, are not yet
+% confirmed by the manufacturer.
+arguments
+    source (1,1) string
+end
+if isfolder(source)
+    source = fullfile(source, "matlab_data.csv");
+end
+if ~isfile(source)
+    error("load_motor_data:notFound", "File not found: %s", char(source));
+end
+names = ["time_s","position_counts","velocity_rpm","current_A","voltage_V", ...
+    "pwm_percent","command_velocity_rpm","command_position_counts","step", ...
+    "statusword","velocity_time_s","current_time_s","voltage_time_s","pwm_time_s"];
+opts = detectImportOptions(source, "FileType", "text", "Delimiter", ",");
+if ~all(ismember(names, string(opts.VariableNames)))
+    error("load_motor_data:columns", "Not a Robot Studio matlab_data.csv file: %s", char(source));
+end
+opts = setvartype(opts, cellstr(names), "double");
+hasClock = ismember("timestamp", string(opts.VariableNames));
+if hasClock
+    opts = setvartype(opts, "timestamp", "char");
+end
+data = readtable(source, opts);
+if hasClock
+    clock = NaT(height(data), 1, "Format", "yyyy-MM-dd HH:mm:ss.SSS");
+    present = strlength(string(data.timestamp)) > 0;
+    clock(present) = datetime(string(data.timestamp(present)), ...
+        "InputFormat", "yyyy-MM-dd HH:mm:ss.SSS", "Format", "yyyy-MM-dd HH:mm:ss.SSS");
+    data.timestamp = clock;
+end
+if height(data) < 2 || any(~isfinite(data.time_s)) || any(diff(data.time_s) <= 0)
+    error("load_motor_data:time", "The time column must be increasing, with at least two samples.");
+end
+data.velocity_rad_s = data.velocity_rpm * 2*pi/60;
+data.applied_voltage_V = data.pwm_percent/100 .* data.voltage_V;
+fprintf("%d samples, %.2f s, about %.1f Hz. Current recorded: %s. PWM recorded: %s.\n", ...
+    height(data), data.time_s(end), 1/median(diff(data.time_s)), ...
+    mat2str(any(isfinite(data.current_A))), mat2str(any(isfinite(data.pwm_percent))));
+end

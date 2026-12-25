@@ -205,7 +205,7 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
     last_snapshot_us = None
     lost = duplicates = reordered = 0
     last_sequence = None
-    native_rows = native_invalid = 0
+    native_rows = native_invalid = auxiliary_rows = 0
     events = sorted(events, key=lambda event: event["host_monotonic_ns"])
     configuration = configuration or {}
     usable = []
@@ -221,6 +221,7 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
             observed_bounds.append(int(row["host_monotonic_ns"]))
             if row.get("validity") not in ("stale", "invalid"):
                 usable.append(row)
+        auxiliary_rows += row["source"] == "MODE_OBSERVE_AUX1"
         if row["source"] == "MODE_STATE":
             observations.append(row)
         if row["source"] not in ("MODE_OBSERVE1", "SYNTHETIC"):
@@ -344,7 +345,9 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
                            "invalid_groups": native_invalid,
                            "footer_received": expected is not None,
                            "all_groups_received": complete,
-                           "current_available": False, "pwm_available": False}
+                           "current_pwm_groups": auxiliary_rows,
+                           "current_available": auxiliary_rows > 0,
+                           "pwm_available": auxiliary_rows > 0}
     return {"firmware_result": result, "status_observations": len(observations),
             "dynamic_capture_quality": dynamic_quality,
             "host_observation_span_s": host_span,

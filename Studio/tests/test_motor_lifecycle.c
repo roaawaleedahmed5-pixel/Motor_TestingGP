@@ -247,6 +247,39 @@ int main(void)
         c.cw=0; c.current_limit=10010;
         assert(motor_lifecycle_classify(&c,n,true)==ENTRY_BLOCKED);
     }
+    {
+        /* Recorded J5/J6 shutdowns: -18, -32 and -14 raw at 13 ms, then rest. */
+        static const struct { uint32_t velocity; int64_t at_us; } recorded[]={
+            {0xffe0,12961},{0xfff9,40387},{0xffff,67635},{0xffff,95264},{0,123000},
+            {0,150000},{1,178000},{0,205000},{0,232000}};
+        MotorRestWindow w={0};
+        MotorRest r=REST_WAIT;
+        for(unsigned i=0;i<sizeof recorded/sizeof recorded[0];++i) {
+            assert(r==REST_WAIT);
+            r=motor_lifecycle_post_disable_rest(&w,recorded[i].velocity,recorded[i].at_us);
+        }
+        assert(r==REST_PASS);                      /* seven idle samples in a row */
+        w=(MotorRestWindow){0};
+        assert(motor_lifecycle_post_disable_rest(&w,50,13000)==REST_WAIT);
+        assert(motor_lifecycle_post_disable_rest(&w,51,13000)==REST_MOVING);       /* too fast */
+        assert(motor_lifecycle_post_disable_rest(&w,0xffcd,13000)==REST_MOVING);   /* -51 */
+        assert(motor_lifecycle_post_disable_rest(&w,0x8000,13000)==REST_MOVING);
+        assert(motor_lifecycle_post_disable_rest(&w,0x10000,13000)==REST_MOVING);  /* not a 16-bit value */
+        w=(MotorRestWindow){0};
+        assert(motor_lifecycle_post_disable_rest(&w,6,150000)==REST_WAIT);         /* last instant of the window */
+        assert(motor_lifecycle_post_disable_rest(&w,6,150001)==REST_MOVING);       /* strict again afterwards */
+        assert(motor_lifecycle_post_disable_rest(&w,0xfffa,300000)==REST_MOVING);
+        assert(motor_lifecycle_post_disable_rest(&w,18,-1)==REST_MOVING);          /* no verified disable time */
+        w=(MotorRestWindow){0};
+        for(unsigned i=0;i<3;++i)                  /* small outliers after the window: three allowed */
+            assert(motor_lifecycle_post_disable_rest(&w,5,400000)==REST_WAIT);
+        assert(motor_lifecycle_post_disable_rest(&w,5,400000)==REST_MOVING);
+        w=(MotorRestWindow){0};
+        for(unsigned i=0;i<6;++i) assert(motor_lifecycle_post_disable_rest(&w,0,200000)==REST_WAIT);
+        assert(motor_lifecycle_post_disable_rest(&w,2,200000)==REST_WAIT);         /* a blip restarts the count */
+        for(unsigned i=0;i<6;++i) assert(motor_lifecycle_post_disable_rest(&w,1,200000)==REST_WAIT);
+        assert(motor_lifecycle_post_disable_rest(&w,0xffff,200000)==REST_PASS);
+    }
     puts("MOTOR_LIFECYCLE_POLICY PASS");
     return 0;
 }

@@ -4,7 +4,7 @@ from time import monotonic, monotonic_ns, time_ns
 
 from .profiles import regression_profile
 from .storage import Recorder
-from .telemetry import STATES, diagnostic, firmware_sample, shutdown_sample, signed, status_sample
+from .telemetry import STATES, auxiliary_sample, diagnostic, firmware_sample, shutdown_sample, signed, status_sample
 
 
 class ExperimentSession:
@@ -31,6 +31,10 @@ class ExperimentSession:
         label, points = regression_profile(mode)
         x_label = "time_ms" if mode == 7 else "step"
         profile = [(x_label, label), *((p.time_ms, p.value) for p in points)]
+        if configuration.get("profile"):
+            profile = [("step", "velocity request (rpm)", "hold_ms"),
+                       *((index, step["speed_rpm"], step["hold_ms"])
+                         for index, step in enumerate(configuration["profile"], 1))]
         self.recorder = Recorder(self.root, configuration, profile)
         self.token = int(self.recorder.run_id[:8], 16) or 1
         self._boundary = f"> {boundary},"
@@ -99,9 +103,10 @@ class ExperimentSession:
         if event:
             self._event(event)
             self._sample(shutdown_sample(run_id, node, mode, event))
-        if value.startswith("STUDIO_TEL,"):
+        if value.startswith(("STUDIO_TEL,", "STUDIO_AUX,")):
+            decode = firmware_sample if value.startswith("STUDIO_TEL,") else auxiliary_sample
             try:
-                self._sample(firmware_sample(run_id, node, mode, self.token, value, mono, wall))
+                self._sample(decode(run_id, node, mode, self.token, value, mono, wall))
             except ValueError as exc:
                 self.event("TELEMETRY_REJECTED", reason=str(exc))
 
