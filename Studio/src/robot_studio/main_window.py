@@ -16,6 +16,7 @@ from .modules.mode_testing.view import ModeTestingView
 from .modules.activity_log.view import ActivityLogView
 from .modules.experiments.session import ExperimentSession
 from .modules.experiments.view import ExperimentsView
+from .modules.acquisition.view import AcquisitionView
 
 
 class MainWindow(QMainWindow):
@@ -68,6 +69,8 @@ class MainWindow(QMainWindow):
         self.tabs.addTab(self.mode_view, "Mode Testing")
         self.experiments_view = ExperimentsView(self.experiments, self.mode_view)
         self.tabs.addTab(self.experiments_view, "Motor Experiments && Analysis")
+        self.acquisition_view = AcquisitionView()
+        self.tabs.addTab(self.acquisition_view, "Data Acquisition")
         self.log = ActivityLogView()
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
@@ -98,6 +101,8 @@ class MainWindow(QMainWindow):
         self.thread.finished.connect(self.worker.deleteLater)
         self.thread.start()
 
+        self.acquisition_view.running_changed.connect(self._controls)
+        self.ports.currentTextChanged.connect(lambda _: self._controls())
         self.refresh.clicked.connect(self._refresh_ports)
         self.connect_button.clicked.connect(self._toggle_connection)
         self.recover_button.clicked.connect(self._recover_can)
@@ -136,10 +141,12 @@ class MainWindow(QMainWindow):
         self._controls()
 
     def _controls(self):
-        self.ports.setEnabled(not self._connected and not self._busy)
-        self.refresh.setEnabled(not self._connected and not self._busy)
+        capturing = self.acquisition_view.running
+        self.acquisition_view.set_context(self.ports.currentText(), self._connected or self._busy)
+        self.ports.setEnabled(not self._connected and not self._busy and not capturing)
+        self.refresh.setEnabled(not self._connected and not self._busy and not capturing)
         moving = self._motion_state in (3,4)
-        self.connect_button.setEnabled(not self._busy and not moving and (
+        self.connect_button.setEnabled(not self._busy and not moving and not capturing and (
             self._connected or self.ports.count() > 0))
         self.connect_button.setText("Disconnect" if self._connected else "Connect")
         self.view.detect_button.setEnabled(self._connected and not self._busy and not moving)
@@ -428,6 +435,10 @@ class MainWindow(QMainWindow):
         self._controls()
 
     def closeEvent(self, event):
+        if self.acquisition_view.running:
+            self.status.setText("A capture is running; wait for it to finish before closing.")
+            event.ignore()
+            return
         if self._busy or self._motion_state in (3,4):
             self.status.setText("Operation in progress; stop the motor before closing.")
             event.ignore()
