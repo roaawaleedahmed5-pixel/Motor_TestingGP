@@ -298,10 +298,10 @@ static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
     else {
         MotorSyncStatus r={0};
         motor_service_sync_status(status?a:0,&r);
-        snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",SYNC_STATE,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%u,%" PRId32 ",%" PRId32 ",%u,%u,%u,%s",
+        snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",SYNC_STATE,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%u,%" PRId32 ",%" PRId32 ",%u,%u,%u,%s,%" PRId32,
             id,(unsigned)r.state,r.count,r.prepared,r.cycles,r.total,(unsigned)r.node,
             r.target,r.actual,(unsigned)r.statusword,(unsigned)r.feedback_valid,
-            (unsigned)r.disable_verified,r.reason);
+            (unsigned)r.disable_verified,r.reason,r.reference);
     }
     if(motor_service_realtime()) {
         if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
@@ -508,7 +508,7 @@ void studio_dispatch(const char *line)
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_CONFIG_LIMIT1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
-        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP1\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP2\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);
         return;

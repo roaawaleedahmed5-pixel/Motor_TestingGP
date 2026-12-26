@@ -31,6 +31,16 @@ int main(void)
     assert(!motion_profile_valid(&p));
     p.leg_ms=2000; p.amplitude=16385;
     assert(!motion_profile_valid(&p));
+    /* Group range and duration no longer depend on single-axis amplitude. */
+    assert(motion_group_duration_valid(303000,800));
+    assert(!motion_group_duration_valid(4001,800));
+    assert(!motion_group_duration_valid(UINT32_MAX,800));
+    assert(motion_group_offset(3309568,motion_group_fraction(303000,800,400))==0);
+    assert(motion_group_offset(3309568,motion_group_fraction(303000,800,400+75750))==3309568);
+    assert(motion_group_offset(-3309568,motion_group_fraction(303000,800,400+75750))==-3309568);
+    assert(motion_group_offset(3309568,motion_group_fraction(303000,800,400+151500))==0);
+    assert(motion_group_travel_limit(3309568)>3309568);
+    assert(motion_group_travel_limit(-3309568)==motion_group_travel_limit(3309568));
     puts("MOTION_PROFILE PASS");
     return 0;
 }

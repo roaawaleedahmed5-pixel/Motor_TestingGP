@@ -2952,7 +2952,9 @@ static const char *mode7_prepare(void)
         mode_fault(e); return e;
     }
     test.reference=signed32(test.status.position);
-    if(test.reference<INT32_MIN+MOTION_TRAVEL_COUNTS || test.reference>INT32_MAX-MOTION_TRAVEL_COUNTS)
+    int64_t travel=sync_run.active ? motion_group_travel_limit(sync_run.offsets[sync_run.index]) :
+        MOTION_TRAVEL_COUNTS;
+    if((int64_t)test.reference-travel<INT32_MIN || (int64_t)test.reference+travel>INT32_MAX)
         return "POSITION_RANGE";
     uint32_t type=0;
     if((e=mode_read(0x1403,2,1,&type))) { mode_fault(e); return e; }

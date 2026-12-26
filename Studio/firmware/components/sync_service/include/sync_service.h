@@ -35,6 +35,14 @@ typedef struct {
     uint64_t last_sync_us;
     bool faulted;
     bool pending; /* May be retained by drives after an uncertain transaction. */
+    /* Failure-only correlation diagnostics. No extra traffic or UART work
+     * in successful real-time cycles. */
+    uint8_t fault_node;
+    const char *fault_detail;
+    uint64_t fault_tx_done_us, fault_time_us, fault_deadline_us, fault_rx_us;
+    uint16_t fault_rx_id;
+    int fault_rx_result;
+    unsigned fault_rx_remaining;
 } StudioSyncGroup;
 
 /* Prepare a fresh software group only, using previously qualified references.

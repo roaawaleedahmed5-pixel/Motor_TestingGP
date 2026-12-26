@@ -34,3 +34,38 @@ int32_t motion_profile_offset(const MotionProfile *p, uint32_t cycle)
     int32_t a=(int32_t)p->amplitude;
     return leg==0?step:leg==1?a-step:leg==2?-step:-a+step;
 }
+
+/* Q30 smoothstep: compute once per cycle for every selected axis. The
+ * intermediate products fit uint64 even for long durations/large offsets. */
+#define GROUP_ONE (UINT32_C(1)<<30)
+bool motion_group_duration_valid(uint32_t duration_ms, uint32_t hold_ms)
+{
+    return duration_ms>=MOTION_GROUP_MIN_DURATION_MS && !(duration_ms%4) &&
+        !(hold_ms%2) && hold_ms<=UINT32_MAX/2 &&
+        duration_ms<=UINT32_MAX-2*hold_ms;
+}
+
+uint32_t motion_group_fraction(uint32_t duration_ms,uint32_t hold_ms,uint32_t cycle)
+{
+    if(!motion_group_duration_valid(duration_ms,hold_ms)) return 0;
+    uint32_t leg=duration_ms/4,hold=hold_ms/2;
+    if(cycle<hold || cycle>=hold+2*leg) return 0;
+    uint32_t x=cycle-hold;
+    if(x>leg) x=2*leg-x;
+    uint64_t u=(uint64_t)x*GROUP_ONE/leg;
+    uint64_t u2=(u*u)>>30;
+    return (uint32_t)((u2*(3ULL*GROUP_ONE-2*u))>>30);
+}
+
+int32_t motion_group_offset(int32_t amplitude,uint32_t fraction)
+{
+    int64_t value=(int64_t)amplitude*fraction;
+    return (int32_t)(value/(int64_t)GROUP_ONE);
+}
+
+int64_t motion_group_travel_limit(int32_t offset)
+{
+    int64_t magnitude=offset<0?-(int64_t)offset:offset;
+    int64_t limit=magnitude+MOTION_TRAVEL_COUNTS-MOTION_REGRESSION_MODE7.amplitude;
+    return limit>MOTION_TRAVEL_COUNTS?limit:MOTION_TRAVEL_COUNTS;
+}

@@ -72,11 +72,9 @@ const char *motor_service_sync_clear(uint32_t duration)
     if(sync_run.active || test.heartbeat || test.armed || aq.open || configuration.phase)
         return "MODE_RUNNING";
     if(lock_reason) return locked_response;
-    /* Reuse the existing Mode 7 profile envelope. Duration is the two
-     * movement legs; the existing fixed holds are additional. */
-    MotionProfile p=studio_mode7_profile;
-    p.leg_ms=duration/2;
-    if(duration%4 || !motion_profile_valid(&p)) return "MOTION_PROFILE_RANGE";
+    /* Duration is the two movement legs; the existing holds are additional. */
+    if(!motion_group_duration_valid(duration,studio_mode7_profile.hold_ms))
+        return "MOTION_PROFILE_RANGE";
     memset(&sync_run,0,sizeof sync_run);
     sync_run.duration=duration;
     return NULL;
@@ -86,12 +84,9 @@ const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitS
     if(sync_run.active) return "MODE_RUNNING";
     if(!sync_run.duration || !settings || sync_run.count>=MOTOR_BUS_MAX_NODES ||
        sync_index(node)>=0) return "SYNC_ARGUMENT";
-    MotionProfile p=studio_mode7_profile;
-    p.leg_ms=sync_run.duration/2;
-    int64_t amplitude=distance(offset,0);
-    if(amplitude>UINT32_MAX) return "MOTION_PROFILE_RANGE";
-    p.amplitude=amplitude?(uint32_t)amplitude:1;
-    if(!motion_profile_valid(&p)) return "MOTION_PROFILE_RANGE";
+    /* Signed position arithmetic must fit even with the tracking reserve.
+     * The actual reference is checked during preparation. */
+    if(motion_group_travel_limit(offset)>INT32_MAX) return "POSITION_RANGE";
     if(!motor_supply_profile(settings->nominal_voltage).regression_motion_qualified)
         return "MOTOR_PROFILE_MOTION_UNQUALIFIED";
     unsigned b=0;
@@ -154,6 +149,7 @@ void motor_service_sync_status(unsigned i,MotorSyncStatus *out)
     MotorTest *a=&sync_run.axes[i];
     StudioSyncAxis *f=&sync_run.stream.axes[i];
     out->node=a->obs.node;
+    out->reference=a->reference;
     out->feedback_valid=f->feedback_us!=0;
     out->target=out->feedback_valid?f->feedback_target:a->reference;
     out->actual=out->feedback_valid?f->actual_position:signed32(a->status.position);
@@ -187,7 +183,7 @@ static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
     MotorTest *a=&sync_run.axes[i];
     uint16_t base=f->id&0x780U;
     if(base==0x180U || base==0x280U || base==0x380U) {
-        if(distance(signed32(mode7_le32(f->data)),a->reference)>MOTION_TRAVEL_COUNTS) return false;
+        if(distance(signed32(mode7_le32(f->data)),a->reference)>motion_group_travel_limit(sync_run.offsets[i])) return false;
         if(base==0x380U) {
             if(f->dlc!=8) return false;
             uint32_t raw=mode7_le32(f->data+4);
@@ -209,7 +205,7 @@ static bool sync_feedback(void *ctx,unsigned i,int32_t actual,uint16_t sw,uint64
     int64_t travel=distance(actual,sync_run.axes[i].reference);
     bool hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/2 ||
               sync_run.stream.cycles>=sync_run.total-MOTION_HOLD_FINAL_CYCLES;
-    return travel<=MOTION_TRAVEL_COUNTS && (!hold || travel<=MOTION_HOLD_COUNTS) &&
+    return travel<=motion_group_travel_limit(sync_run.offsets[i]) && (!hold || travel<=MOTION_HOLD_COUNTS) &&
         distance(actual,sync_run.stream.axes[i].applied_target)<=MOTION_TRACKING_COUNTS;
 }
 static uint64_t sync_now(void *ctx) { (void)ctx; return (uint64_t)now(); }
@@ -252,6 +248,7 @@ static CanBackendResult sync_send(void *ctx,const CanFrame *f,uint64_t deadline,
 
 static void sync_finish(const char *reason,bool stopped)
 {
+    const int64_t terminal_us=now();
     sync_run.state=MODE_STOPPING;
     sync_run.cleanup=true;
     /* First disable every armed axis. Never spend settling time on one
@@ -272,6 +269,31 @@ static void sync_finish(const char *reason,bool stopped)
         printf("SYNC_DISABLE,node=%u,result=%s\n",(unsigned)test.obs.node,e?e:"REGISTER_VERIFIED");
         fflush(stdout);
     }
+    /* Diagnostics are emitted only after every disable has been attempted.
+     * Do not add UART output or CAN requests to live interpolation. */
+    if(sync_run.stream.fault_detail) {
+        const StudioSyncGroup *g=&sync_run.stream;
+        printf("SYNC_TPDO_DIAG,node=%u,cycle=%lu,detail=%s,wait_us=%lld,deadline_delta_us=%lld,rx_result=%d,rx_id=%03X,rx_us=%llu,rx_remaining=%u,peer=%s,transport_clean=%u\n",
+            (unsigned)g->fault_node,(unsigned long)g->cycles,g->fault_detail,
+            (long long)((int64_t)g->fault_time_us-(int64_t)g->fault_tx_done_us),
+            (long long)((int64_t)g->fault_time_us-(int64_t)g->fault_deadline_us),
+            g->fault_rx_result,(unsigned)g->fault_rx_id,(unsigned long long)g->fault_rx_us,
+            g->fault_rx_remaining,sync_run.peer_error?sync_run.peer_error:"NONE",
+            (unsigned)platform.transport_clean());
+        fflush(stdout);
+    }
+    if(reason && !strcmp(reason,"MODE7_PRE_DISABLE_STATIONARY")) {
+        for(unsigned i=0;i<sync_run.count;++i) {
+            const Mode7HoldEvidence *h=&sync_hold[i];
+            printf("SYNC_HOLD_DIAG,node=%u,frames=%u,good=%u,velocity_raw=%ld,position_error=%lld,age_us=%lld,max_gap_us=%lld,ready=%u\n",
+                (unsigned)sync_run.axes[i].obs.node,h->frames,h->good,(long)h->velocity,
+                (long long)((int64_t)h->position-sync_run.axes[i].reference),
+                (long long)(h->frames?terminal_us-h->last_frame_us:-1),
+                (long long)h->max_gap_us,(unsigned)mode7_hold_ready(h,terminal_us));
+        }
+        fflush(stdout);
+    }
+    if(sync_run.stream.faulted) platform.report_transport();
     /* Preserve the existing pending-target rule: never restore a PDO mapping
      * or re-arm if a group cycle was interrupted before confirmed SYNC. */
     if(sync_run.stream.pending && !reason) reason="MODE7_PENDING_TARGET";
@@ -282,7 +304,7 @@ static void sync_finish(const char *reason,bool stopped)
             const char *e=mode_sample();
             if(!e) {
                 int32_t anchor=stopped?signed32(test.status.position):test.reference;
-                if(distance(anchor,test.reference)>MOTION_TRAVEL_COUNTS) e="MODE7_TRAVEL";
+                if(distance(anchor,test.reference)>motion_group_travel_limit(sync_run.offsets[i])) e="MODE7_TRAVEL";
                 else if(stopped || !sync_run.disabled_at[i])
                     e=mode7_stationary(anchor,false,false);
                 else {
@@ -432,17 +454,10 @@ static void sync_tick(void)
         sync_run.heartbeat_due=done+100000;
     }
     int32_t targets[MOTOR_BUS_MAX_NODES];
-    for(unsigned i=0;i<sync_run.count;++i) {
-        MotionProfile p=studio_mode7_profile;
-        p.leg_ms=sync_run.duration/2;
-        p.amplitude=(uint32_t)distance(sync_run.offsets[i],0);
-        int32_t offset=0;
-        unsigned hold=p.hold_ms/2;
-        if(p.amplitude && sync_run.stream.cycles<hold+2*(p.leg_ms/2))
-            offset=motion_profile_offset(&p,sync_run.stream.cycles);
-        if(sync_run.offsets[i]<0) offset=-offset;
-        targets[i]=sync_run.axes[i].reference+offset;
-    }
+    uint32_t fraction=motion_group_fraction(sync_run.duration,studio_mode7_profile.hold_ms,
+                                            sync_run.stream.cycles);
+    for(unsigned i=0;i<sync_run.count;++i)
+        targets[i]=sync_run.axes[i].reference+motion_group_offset(sync_run.offsets[i],fraction);
     const CanBackendConfirmedCycle transport={.now_us=sync_now,.send_confirmed=sync_send,.receive_until=sync_receive};
     StudioSyncIo io={.transport=&transport,.guard=sync_guard,.observe=sync_observe,.feedback=sync_feedback};
     e=studio_sync_group_cycle(&sync_run.stream,&io,targets,sync_run.count,(uint64_t)(sync_run.release+MOTION_CYCLE_US));

@@ -2,11 +2,12 @@
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
-    QTableWidgetItem, QCheckBox, QSpinBox, QHeaderView, QAbstractItemView,
+    QTableWidgetItem, QCheckBox, QSpinBox, QDoubleSpinBox, QHeaderView, QAbstractItemView,
 )
 from ...motor_config import MOTOR_CONFIG
-from .service import (SyncProfile, MODE7_MAX_OFFSET, MODE7_MIN_ROUND_TRIP_MS,
-                      MODE7_MAX_ROUND_TRIP_MS, MODE7_DURATION_STEP_MS, MODE7_HOLD_MS)
+from .service import (SyncProfile, counts_to_degrees, MODE7_MIN_ROUND_TRIP_MS,
+                      MODE7_MAX_ROUND_TRIP_MS, MODE7_DURATION_STEP_MS, MODE7_HOLD_MS,
+                      MODE7_MOTOR_RPM)
 
 
 class SyncTestingView(QWidget):
@@ -26,8 +27,17 @@ class SyncTestingView(QWidget):
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
         self.table = QTableWidget(0, 8)
-        self.table.setHorizontalHeaderLabels(["Select", "Node", "NMT", "Configured supply", "Relative offset (counts)", "Target (counts)", "Actual (counts)", "Drive status"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setHorizontalHeaderLabels(["Select", "Node", "NMT at scan", "Supply", "Joint offset (°)", "Target (°)", "Actual (°)", "Drive status"])
+        # Keep signed angle inputs readable even when the window is narrow.
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for col, width in enumerate((55, 52, 94, 75, 145, 126, 126, 178)):
+            header.resizeSection(col, width)
+        header.setStretchLastSection(True)
+        self.table.horizontalHeaderItem(2).setToolTip(
+            "NMT state at the last bus scan, not live drive enable status.")
+        self.table.horizontalHeaderItem(7).setToolTip(
+            "Latest reported drive enable state. Register-verified disable takes precedence over older feedback.")
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         layout.addWidget(self.table, 1)
         row = QHBoxLayout()
@@ -37,11 +47,14 @@ class SyncTestingView(QWidget):
         self.duration.setSingleStep(MODE7_DURATION_STEP_MS)
         self.duration.setValue(MODE7_MIN_ROUND_TRIP_MS)
         row.addWidget(self.duration)
+        self.fit_duration = QPushButton("Fit duration")
+        self.fit_duration.clicked.connect(self._fit_duration)
+        row.addWidget(self.fit_duration)
         self.preview = QPushButton("Preview profile")
         self.preview.clicked.connect(self._preview)
         row.addWidget(self.preview)
         layout.addLayout(row)
-        self.status_note=QLabel(f"Mode 7: existing profile envelope, {MODE7_HOLD_MS} ms hold before and after movement.")
+        self.status_note=QLabel(f"Joint angle from starting position; returns to start. Existing Mode 7 {MODE7_MOTOR_RPM} motor RPM supervision; {MODE7_HOLD_MS} ms holds. Fit duration for larger moves.")
         self.status_note.setWordWrap(True)
         layout.addWidget(self.status_note)
         actions=QHBoxLayout()
@@ -77,8 +90,16 @@ class SyncTestingView(QWidget):
             self.table.insertRow(row)
             selected = QCheckBox()
             selected.setEnabled(config is not None)
-            offset = QSpinBox()
-            offset.setRange(-MODE7_MAX_OFFSET, MODE7_MAX_OFFSET)
+            offset = QDoubleSpinBox()
+            limit = config["max_test_angle_deg"] if config else 0
+            offset.setRange(-limit, limit)
+            offset.setDecimals(2)
+            offset.setSingleStep(1)
+            offset.setSuffix("°")
+            offset.setMinimumWidth(115)
+            if config:
+                offset.setToolTip(f"Nominal gearbox output; {config['gear_ratio']}:1 reducer. "
+                                  "Relative to the captured starting position.")
             offset.setEnabled(config is not None)
             self.table.setCellWidget(row, 0, selected)
             for col, value in ((1, node), (2, nmt), (3, f"{config['voltage']} V" if config else "Not configured")):
@@ -112,17 +133,30 @@ class SyncTestingView(QWidget):
             box.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
             offset.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
         self.duration.setEnabled(not self.active and not self._busy)
+        self.fit_duration.setEnabled(not self.active and not self._busy and len(self._rows)>=2)
         self.preview.setEnabled(not self.active and not self._busy and len([r for r in self._rows if r[0] in MOTOR_CONFIG])>=2)
 
     def _profile(self):
         chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
-        return SyncProfile(tuple(n for n, _ in chosen), tuple(v for _, v in chosen), self.duration.value())
+        return SyncProfile.from_degrees(tuple(n for n, _ in chosen), tuple(v for _, v in chosen),
+                                        self.duration.value())
+
+    def _fit_duration(self):
+        try:
+            chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
+            profile = SyncProfile.from_degrees(tuple(n for n,_ in chosen), tuple(v for _,v in chosen),
+                                               MODE7_MIN_ROUND_TRIP_MS)
+            self.duration.setValue(profile.minimum_duration)
+            self._preview()
+        except ValueError as exc:
+            self.status.setText(str(exc))
 
     def _prepare(self):
         try:
             profile=self._profile()
-            if profile.duration_ms%MODE7_DURATION_STEP_MS:
-                raise ValueError(f"Duration must be a multiple of {MODE7_DURATION_STEP_MS} ms")
+            if profile.duration_ms < profile.minimum_duration:
+                raise ValueError(f"Use at least {profile.minimum_duration} ms for the selected angles "
+                                 "with existing Mode 7 speed supervision, or click Fit duration.")
         except ValueError as exc:
             self.status.setText(str(exc))
             return
@@ -140,12 +174,32 @@ class SyncTestingView(QWidget):
         for row, (node, _, _) in enumerate(self._rows):
             if node!=result.node:
                 continue
-            values=(str(result.target) if result.feedback_valid else "—",
-                    str(result.actual) if result.feedback_valid else "—",
-                    "Disabled (verified)" if result.disable_verified else
-                    f"0x{result.statusword:04X}" if result.feedback_valid else "—")
+            # The group status includes the sampled statusword during arming,
+            # before interpolation feedback exists. A disable readback is
+            # newer than the last TPDO on an interrupted cycle.
+            if result.disable_verified:
+                drive = "Disabled (verified)"
+                detail = "Controlword and PWM disable verified; last sampled statusword may predate disable."
+            elif result.statusword in (0x0037, 0x0437):
+                drive = f"Enabled (0x{result.statusword:04X})"
+                detail = "Last reported operation-enabled statusword."
+            elif result.statusword:
+                drive = f"0x{result.statusword:04X}"
+                detail = "Last sampled statusword; disable not independently verified."
+            else:
+                drive, detail = "—", "No drive status sampled."
+            def angle(raw):
+                if not result.feedback_valid or result.reference is None or node not in MOTOR_CONFIG:
+                    return "—"
+                return f"{counts_to_degrees(node, raw-result.reference):.3f}"
+            values = (angle(result.target), angle(result.actual), drive)
             for col,value in enumerate(values,5):
-                self.table.setItem(row,col,QTableWidgetItem(value))
+                item = QTableWidgetItem(value)
+                if col == 7:
+                    item.setToolTip(detail)
+                elif result.feedback_valid:
+                    item.setToolTip(f"Raw position: {result.target if col == 5 else result.actual}")
+                self.table.setItem(row,col,item)
         self._controls()
 
     def _preview(self):
@@ -157,10 +211,14 @@ class SyncTestingView(QWidget):
             self.samples.setRowCount(0)
             return
         self.samples.setColumnCount(1 + len(chosen))
-        self.samples.setHorizontalHeaderLabels(["Time (ms)", *(f"J{n} offset (counts)" for n, _ in chosen)])
+        self.samples.setHorizontalHeaderLabels(["Time (ms)", *(f"J{n} offset (°)" for n, _ in chosen)])
         self.samples.setRowCount(9)
         for i in range(9):
             ms = round(i * profile.duration_ms / 8)
-            for j, value in enumerate((ms, *profile.at(ms))):
-                self.samples.setItem(i, j, QTableWidgetItem(str(value)))
-        self.status.setText(f"Movement-leg preview; excludes the existing {MODE7_HOLD_MS} ms initial and final holds.")
+            angles = [counts_to_degrees(n, v) for n,v in zip(profile.nodes,profile.at(ms))]
+            for j, value in enumerate((str(ms), *(f"{a:.2f}" for a in angles))):
+                self.samples.setItem(i, j, QTableWidgetItem(value))
+        note = f"Preview: output degrees; minimum duration {profile.minimum_duration} ms at existing velocity limit."
+        if profile.duration_ms < profile.minimum_duration:
+            note += " Click Fit duration."
+        self.status.setText(note)

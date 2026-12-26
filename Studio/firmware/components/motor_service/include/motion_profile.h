@@ -24,3 +24,11 @@ bool motion_profile_valid(const MotionProfile *p);
 uint32_t motion_profile_block_cycles(const MotionProfile *p);
 uint32_t motion_profile_total_cycles(const MotionProfile *p);
 int32_t motion_profile_offset(const MotionProfile *p, uint32_t cycle);
+
+/* Configurable group out-and-back trajectory; does not change regression. */
+#define MOTION_GROUP_MIN_DURATION_MS 4000U
+bool motion_group_duration_valid(uint32_t duration_ms, uint32_t hold_ms);
+uint32_t motion_group_fraction(uint32_t duration_ms, uint32_t hold_ms, uint32_t cycle);
+int32_t motion_group_offset(int32_t amplitude, uint32_t fraction);
+/* Existing regression travel reserve, expanded with selected excursion. */
+int64_t motion_group_travel_limit(int32_t offset);

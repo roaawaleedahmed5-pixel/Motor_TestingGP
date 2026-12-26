@@ -4,7 +4,7 @@ import shutil
 import subprocess
 
 import pytest
-from robot_studio.modules.sync_testing.service import SyncProfile
+from robot_studio.modules.sync_testing.service import SyncProfile, degrees_to_counts, counts_to_degrees
 
 
 def test_profile_common_timeline():
@@ -53,8 +53,8 @@ def test_sync_tab_preview():
             view.table.cellWidget(row, 4).setValue(offset)
         view.preview.click()
         assert view.samples.rowCount() == 9
-        assert view.samples.item(4, 1).text() == "100"
-        assert view.samples.item(4, 2).text() == "-200"
+        assert view.samples.item(4, 1).text() == "100.00"
+        assert view.samples.item(4, 2).text() == "-200.00"
         view.set_context(False, False)
         assert not view.scan.isEnabled()
         assert view.table.rowCount() == 0
@@ -100,12 +100,33 @@ def test_live_group_controls():
         view.show_status(SyncStatus(2,2,2,0,2800,3,0,0,1044,False,True,"NONE"))
         assert view.start.isEnabled() and view.stop.isEnabled()
         assert not view.prepare.isEnabled() and not view.scan.isEnabled()
-        view.show_status(SyncStatus(3,2,2,100,2800,3,100,99,1079,True,False,"NONE"))
+        assert view.table.horizontalHeaderItem(2).text() == "NMT at scan"
+        view.table.cellWidget(0,4).setValue(360)
+        assert view.table.cellWidget(0,4).value() == 360
+        view.show_status(SyncStatus(3,2,2,0,2800,3,0,0,1079,False,False,"ARMING"))
+        assert view.table.item(0,7).text() == "Enabled (0x0437)"
+        view.show_status(SyncStatus(3,2,2,100,2800,3,3309568,3309567,55,True,False,"NONE",0))
+        assert view.table.item(0,7).text() == "Enabled (0x0037)"
         assert not view.start.isEnabled() and view.stop.isEnabled()
-        assert view.table.item(0,5).text()=="100" and view.table.item(0,6).text()=="99"
-        view.show_status(SyncStatus(7,2,2,101,2800,3,100,99,1044,True,True,"STOPPED"))
+        assert view.table.item(0,5).text()=="360.000" and view.table.item(0,6).text()=="360.000"
+        view.show_status(SyncStatus(7,2,2,101,2800,3,100,99,1079,True,True,"STOPPED"))
         assert not view.stop.isEnabled() and view.prepare.isEnabled()
         assert view.table.item(0,7).text()=="Disabled (verified)"
     finally:
         view.close()
         app.processEvents()
+
+def test_angle_conversion_and_duration():
+    p = SyncProfile.from_degrees((2, 3, 4), (360, -360, 90), 4000)
+    assert p.offsets == (32768*101, -32768*101, 32768*9//4)
+    assert p.minimum_duration == 303000
+    assert p.at(2000) == p.offsets
+    assert counts_to_degrees(2, p.offsets[0]) == 360
+    assert degrees_to_counts(4, -360) == -32768*9
+    with pytest.raises(ValueError):
+        SyncProfile.from_degrees((2,3), (361,0), 4000)
+
+def test_large_angle_wire_and_reference():
+    from robot_studio.modules.sync_testing.service import parse_sync_status
+    r = parse_sync_status("STUDIO,3,9,SYNC_STATE,3,2,2,100,152300,2,183836500,183836499,1079,1,0,NONE,183836400", 9)
+    assert r.reference == 183836400 and r.target-r.reference == 100

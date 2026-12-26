@@ -28,6 +28,24 @@ static const char *fail(StudioSyncGroup *g, const char *reason)
     return reason;
 }
 
+/* Preserve the original terminal reason while exposing exactly where
+ * correlation stopped. The owner reports the record after group disable. */
+static const char *tpdo_timeout(StudioSyncGroup *g,const StudioSyncIo *io,
+    unsigned axis,const char *detail,uint64_t done,uint64_t deadline,
+    unsigned remaining,int rc,uint64_t rx,uint16_t id)
+{
+    g->fault_node=g->axes[axis].node;
+    g->fault_detail=detail;
+    g->fault_tx_done_us=done;
+    g->fault_time_us=io->transport->now_us(io->context);
+    g->fault_deadline_us=deadline;
+    g->fault_rx_us=rx;
+    g->fault_rx_id=id;
+    g->fault_rx_result=rc;
+    g->fault_rx_remaining=remaining;
+    return fail(g,"SYNC_TPDO_TIMEOUT");
+}
+
 static bool tpdo4(uint16_t id) { return id > 0x480U && id <= 0x4ffU; }
 static bool foreign_command(uint16_t id)
 {
@@ -81,12 +99,21 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
 
         for (;;) {
             uint64_t rx = 0;
-            if (!remaining || t->now_us(io->context) >= deadline || !io->guard(io->context))
-                return fail(g, "SYNC_TPDO_TIMEOUT");
+            const char *detail = !remaining ? "RX_BUDGET" :
+                t->now_us(io->context)>=deadline ? "DEADLINE" :
+                !io->guard(io->context) ? "GUARD" : NULL;
+            if(detail)
+                return tpdo_timeout(g,io,i,detail,done,deadline,remaining,-1,0,0);
             --remaining;
-            if (t->receive_until(io->context, &f, deadline, &rx) != CAN_BACKEND_OK ||
-                rx >= deadline || rx > t->now_us(io->context))
-                return fail(g, "SYNC_TPDO_TIMEOUT");
+            CanBackendResult rc=t->receive_until(io->context,&f,deadline,&rx);
+            if(rc!=CAN_BACKEND_OK) {
+                detail=rc==CAN_BACKEND_ERROR ? "RX_BACKEND" :
+                    !io->guard(io->context) ? "GUARD" : "NO_REPLY";
+                return tpdo_timeout(g,io,i,detail,done,deadline,remaining,(int)rc,rx,0);
+            }
+            if(rx>=deadline || rx>t->now_us(io->context))
+                return tpdo_timeout(g,io,i,rx>=deadline?"LATE_REPLY":"TIMESTAMP",
+                    done,deadline,remaining,(int)rc,rx,f.id);
             if (tpdo4(f.id)) {
                 if (rx <= done || !avatar_m_parse_tpdo4(g->axes[i].node, &f, &feedback[i]) ||
                     (feedback[i].statusword != 0x0037U && feedback[i].statusword != 0x0437U))

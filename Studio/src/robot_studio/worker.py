@@ -213,7 +213,7 @@ class Worker(QObject):
             elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
                 self._modes.operation(action[5:].upper(), *args)
             elif action in ("sync_prepare", "sync_start", "sync_stop"):
-                if "SYNC_GROUP1" not in self._connection.capabilities:
+                if "SYNC_GROUP2" not in self._connection.capabilities:
                     raise DeviceError("SYNC_GROUP_UNSUPPORTED")
                 if action == "sync_prepare":
                     self._chain = self._sync.prepare_requests(*args)

@@ -1,13 +1,37 @@
 """Offline group profile planning; no serial or GUI dependencies."""
 from dataclasses import dataclass
-from ...motor_config import MOTOR_CONFIG
+import math
+from ...motor_config import MOTOR_CONFIG, ENCODER_COUNTS_PER_MOTOR_REV
 
-# Desktop mirror of the existing firmware motion_profile_valid() envelope.
-MODE7_MAX_OFFSET = 16384
+# Group duration is independent of the fixed single-axis regression.
 MODE7_MIN_ROUND_TRIP_MS = 4000
-MODE7_MAX_ROUND_TRIP_MS = 8000
+MODE7_MAX_ROUND_TRIP_MS = (2**31 - 1) // 4 * 4
 MODE7_DURATION_STEP_MS = 4
 MODE7_HOLD_MS = 800
+# Existing Mode 7 velocity supervision, expressed in motor-shaft RPM.
+MODE7_MOTOR_RPM = 60
+
+def counts_per_output_rev(node):
+    config = MOTOR_CONFIG[node]
+    return config.get("counts_per_output_rev",
+                      ENCODER_COUNTS_PER_MOTOR_REV * config["gear_ratio"])
+
+
+def degrees_to_counts(node, degrees):
+    return round(degrees * counts_per_output_rev(node) * MOTOR_CONFIG[node]["direction"] / 360)
+
+
+def counts_to_degrees(node, counts):
+    return counts * 360 * MOTOR_CONFIG[node]["direction"] / counts_per_output_rev(node)
+
+
+def minimum_duration_ms(nodes, offsets):
+    # Cubic smoothstep has 1.5x average peak velocity; there are two legs.
+    # Include the existing group speed supervision, not the fixed amplitude.
+    duration = max((abs(offset) * 180000 / counts_per_output_rev(node)
+                    * MOTOR_CONFIG[node]["gear_ratio"] / MODE7_MOTOR_RPM
+                    for node, offset in zip(nodes, offsets)), default=0)
+    return max(MODE7_MIN_ROUND_TRIP_MS, math.ceil(duration / 4) * 4)
 
 
 @dataclass(frozen=True)
@@ -22,10 +46,25 @@ class SyncProfile:
             raise ValueError("Select at least two configured motors")
         if len(set(self.nodes)) != len(self.nodes) or any(n not in MOTOR_CONFIG for n in self.nodes):
             raise ValueError("Motor IDs must be unique and configured")
-        if len(self.offsets) != len(self.nodes) or any(type(v) is not int or not -(2**31) <= v < 2**31 for v in self.offsets):
+        if len(self.offsets) != len(self.nodes) or any(type(v) is not int or not -(2**31-1) <= v < 2**31 for v in self.offsets):
             raise ValueError("Provide one signed encoder-count offset per motor")
-        if type(self.duration_ms) is not int or self.duration_ms <= 0:
-            raise ValueError("Duration must be positive")
+        if (type(self.duration_ms) is not int or not MODE7_MIN_ROUND_TRIP_MS <= self.duration_ms <= MODE7_MAX_ROUND_TRIP_MS
+                or self.duration_ms % MODE7_DURATION_STEP_MS):
+            raise ValueError("Use a round-trip duration of at least 4000 ms in 4 ms increments")
+
+    @classmethod
+    def from_degrees(cls, nodes, degrees, duration_ms):
+        nodes, degrees = tuple(nodes), tuple(degrees)
+        if len(nodes) != len(degrees) or any(n not in MOTOR_CONFIG for n in nodes):
+            raise ValueError("Select configured motors and supply their output angles")
+        if any(not math.isfinite(a) or abs(a) > MOTOR_CONFIG[n]["max_test_angle_deg"]
+               for n, a in zip(nodes, degrees)):
+            raise ValueError("Angle is outside the configured joint range")
+        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms)
+
+    @property
+    def minimum_duration(self):
+        return minimum_duration_ms(self.nodes, self.offsets)
 
     def at(self, elapsed_ms):
         """Offline smoothstep profile; no motor commands or timing guarantee."""
@@ -49,12 +88,13 @@ class SyncStatus:
     feedback_valid: bool
     disable_verified: bool
     reason: str
+    reference: int | None = None
 
 
 def parse_sync_status(line, request_id):
     from ...communication.protocol import _response_parts, _uint, ProtocolError
     parts = _response_parts(line, request_id)
-    if len(parts) != 16 or parts[3] != "SYNC_STATE":
+    if len(parts) not in (16, 17) or parts[3] != "SYNC_STATE":
         raise ProtocolError("Invalid synchronization response")
     def signed(value):
         try:
@@ -71,7 +111,8 @@ def parse_sync_status(line, request_id):
         raise ProtocolError("Invalid group progress")
     return SyncStatus(state, count, prepared, cycles, total, node,
                       signed(parts[10]), signed(parts[11]), _uint(parts[12], 65535),
-                      bool(_uint(parts[13], 1)), bool(_uint(parts[14], 1)), parts[15])
+                      bool(_uint(parts[13], 1)), bool(_uint(parts[14], 1)), parts[15],
+                      signed(parts[16]) if len(parts) == 17 else None)
 
 
 class SyncTestingService:

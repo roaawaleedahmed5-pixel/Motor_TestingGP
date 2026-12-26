@@ -281,12 +281,16 @@ int main(int argc,char **argv)
             motors[i].nmt=4;motors[i].alarm=0x20;
         }
         same(motor_service_bus_scan(nodes,&count),NULL);assert(count==(six?6:3));
-        same(motor_service_sync_clear(4000),NULL);
+        bool large=!strcmp(scenario,"sync_large");
+        /* 101:1 full-turn nominal displacement; 303 s round trip.
+         * This simulator tests arithmetic and lifecycle, not motor dynamics. */
+        const uint32_t duration=large?303000:4000;
+        same(motor_service_sync_clear(duration),NULL);
         MotorInitSettings settings={.producer=1000,.consumer_timeout=2000,.current_limit=3503,
             .profile_velocity=100,.profile_acceleration=1000,.nominal_voltage=24,.pending_clearance_confirmed=1};
         for(unsigned i=0;i<expected_group;++i) {
             settings.nominal_voltage=motors[i].node<=3?36:24;
-            same(motor_service_sync_axis(motors[i].node,(i%2? -2000:1000),&settings),NULL);
+            same(motor_service_sync_axis(motors[i].node,large?(i%2?-3309568:3309568):(i%2?-2000:1000),&settings),NULL);
         }
         if(!strcmp(scenario,"sync_settle")) motors[1].velocity_noise_case=1;
         if(!strcmp(scenario,"sync_moving")) motors[1].velocity_noise_case=2;
@@ -309,10 +313,11 @@ int main(int argc,char **argv)
         for(unsigned i=0;i<expected_group;++i) assert(!motors[i].cw);
         if(!six) assert(motors[2].writes==0);
         same(motor_service_sync_start(),NULL);
-        bool injected=false;
-        for(unsigned i=0;i<4000;++i) {
+        bool injected=false,peak_seen=false;
+        for(unsigned i=0;i<duration/2+2000;++i) {
             motor_service_idle();motor_service_sync_status(0,&status);
             if(status.state!=3 && status.state!=4) break;
+            if(large && status.target-status.reference==3309568) peak_seen=true;
             if(status.cycles>100 && !injected) {
                 if(!strcmp(scenario,"sync_stop")) same(motor_service_sync_stop(),NULL);
                 if(!strcmp(scenario,"sync_missing")) motors[1].drop_reply=true;
@@ -333,6 +338,7 @@ int main(int argc,char **argv)
         else if(!strcmp(scenario,"sync_peer")) assert(status.state==6);
         else {
             assert(status.state==5 && sync_count==status.total);
+            if(large) assert(peak_seen);
             for(unsigned i=0;i<expected_group;++i) assert(motors[i].position==1000*motors[i].node);
         }
         if(!strcmp(scenario,"sync_missing")) assert(motors[0].pdo_type==1 && motors[1].pdo_type==1);

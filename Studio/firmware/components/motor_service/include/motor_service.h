@@ -196,7 +196,7 @@ typedef struct {
     uint8_t state, node;
     unsigned count, prepared;
     uint32_t cycles, total;
-    int32_t target, actual;
+    int32_t target, actual, reference;
     uint16_t statusword;
     bool feedback_valid, disable_verified;
     const char *reason;

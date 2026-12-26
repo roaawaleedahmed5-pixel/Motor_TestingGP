@@ -74,6 +74,11 @@ int main(void)
         assert(studio_sync_group_init(&g,nodes,refs,2));
         assert(studio_sync_group_cycle(&g,&io,target,2,10000));
         assert(g.faulted && g.pending && !g.cycles);
+        if(fault==1) {
+            assert(g.fault_node==nodes[1] && !strcmp(g.fault_detail,"NO_REPLY"));
+            assert(g.fault_time_us>=g.fault_deadline_us && g.fault_tx_done_us<g.fault_deadline_us);
+            assert(g.fault_rx_result==CAN_BACKEND_WOULD_BLOCK);
+        }
         for (unsigned i=0;i<b.count;++i) assert(b.staged[i].id!=0x080U);
         unsigned before=b.count;
         assert(studio_sync_group_cycle(&g,&io,target,2,20000));
