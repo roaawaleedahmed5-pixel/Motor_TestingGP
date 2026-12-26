@@ -9,7 +9,7 @@ import pytest
 STUDIO = Path(__file__).resolve().parents[1]
 ROOT = STUDIO.parent
 SOURCE = STUDIO / "tests/test_motor_bus.c"
-SCENARIOS = ("speed", "rated", "rated_stop", "rated_overspeed", "too_weak", "short_steps", "overspeed_slow", "overspeed_fast", "stop_fast", "other_joint", "scan",
+SCENARIOS = ("speed", "rated", "rated_stop", "rated_overspeed", "too_weak", "short_steps", "overspeed_slow", "overspeed_fast", "stop_fast", "other_joint", "joint1", "joint2", "joint3", "scan",
              "scan_seven", "scan_conflict", "scan_single", "new_motor", "six_run", "peer_silent", "peer_enabled",
              "peer_emergency", "peer_restart", "peer_stopped")
 
@@ -50,6 +50,9 @@ def test_desktop_and_firmware_limits_agree():
     assert (values["MAX_RPM"], values["COMMON_RPM"], values["MAX_STEPS"], values["MAX_TOTAL_MS"]) == (
         protocol.PROFILE_MAX_RPM, protocol.PROFILE_COMMON_RPM, protocol.PROFILE_MAX_STEPS,
         protocol.PROFILE_MAX_TOTAL_MS)
+    m8010, m8025, m6030 = (int(value) for value in re.findall(r"#define MOTOR_PROFILE_M\d+_RPM (\d+)", header))
+    assert protocol.PROFILE_JOINT_RPM == {1: m8010, 2: m8025, 3: m8010, 4: m6030, 5: m6030, 6: m6030}
+    assert max(protocol.PROFILE_JOINT_RPM.values()) == protocol.PROFILE_MAX_RPM
 
 
 def _run_counters(lines):

@@ -66,6 +66,7 @@ An earlier attempt (wider idle band, 7 samples, same instant fault above 5) did 
 | `MODE_STATUS,<id>,<token>,20,1` | PC to controller | status, 20 Hz samples, also current and PWM |
 | `STUDIO_AUX,1,<hex>` | controller to PC | after a `STUDIO_TEL` line: token 8, sequence 8, node 2, mode 2, time 16, current age 8, PWM age 8, current 4, PWM 4 hex digits |
 | `STUDIO_CAP,3,<id>,MODE3_SPEED166` | controller to PC | custom table up to 166 motor rpm on nodes 4 to 6 |
+| `STUDIO_CAP,3,<id>,JOINT_LIMITS1` | controller to PC | nodes 1 and 3 up to 1500 and node 2 up to 1000 motor rpm |
 | `STUDIO_CAP,3,<id>,MODE3_SPEED1494` | controller to PC | custom table up to 1494 motor rpm (166 output) on nodes 4 to 6 |
 | `STUDIO_CAP,3,<id>,BUS_SCAN1` | controller to PC | can list the motors on the bus and select one |
 | `BUS_SCAN,<id>` | PC to controller | listen 3.5 s. Reply `STUDIO,3,<id>,NODES,<count>,<node>,<nmt>,...` |
@@ -183,6 +184,22 @@ The team asked for the output speed in Studio, with the motor maximum as the lim
 - The time allowed to reach a speed is now 0.5 s plus 1.5 times the drive's own ramp, never less than before (2 s, or 4 s to stop). A full reversal needs 3 s at 1000 rpm/s.
 - The overspeed margin is 10 motor rpm, or 5 % for steps above 200 motor rpm.
 - Verified by simulation: full reversal at 1494, STOP at 1494, overspeed at 1494, and a supply too weak for the speed. The firmware (SHA256 D13F410B...) was flashed on 2026-12-26 at 14:36 and verified by read-back. It has not yet run a motor: its command parser still dropped table speeds above 1000 motor rpm (111 output) without a reply, so Studio timed out on Prepare (runs dfc8dc36 and a84c930f, 165 rpm output). The parser is fixed in the source and tested up to 1494. That build (SHA256 2D780332...) was flashed on 2026-12-26 at 14:58: the first attempt failed at 89 % (programming error 0x1), the retry at 50 kHz was verified by read-back. The Tiva then stored a 1485 and a -1494 rpm step and refused 1495 with PROFILE_SPEED_RANGE; motor power was off. Node 5 then ran on it at up to 165 rpm output, see the next section.
+
+## Joint limits (2026-12-26)
+
+The team asked for the J1 to J3 settings, from commit 1cbfc95 on `fix/motor-initialization` (36 V and 1500 motor rpm for J1 to J3, 24 V and 1500 for J4 to J6). That branch conflicts with this one, so the values were added by hand.
+
+| Joint | Model | Supply | Limit, motor rpm | Source |
+| --- | --- | --- | --- | --- |
+| J1, J3 | M8010 | 36 V | 1500 | branch, catalogue rating |
+| J2 | M8025 | 36 V | 1000 | catalogue rating. The branch has 1500, which the catalogue lists as the maximum |
+| J4 to J6 | M6030G9 | 24 V | 1494 | unchanged, 166 rpm output |
+
+- **Above the bench evidence for J1 to J3, again an exception to rule 1 of the constitution, at the team's request.** This program has never run these joints. Go up in steps: 150, 300, 450, 750, 1125 and 1500 motor rpm (J2: two thirds of these), nothing on the output.
+- The firmware refuses more with `PROFILE_NODE_SPEED`. It reports the capability `JOINT_LIMITS1`; without it Studio keeps 50 motor rpm for J1 to J3. The node number stands for the model, so a wrong node number gives a wrong limit.
+- Studio names the supply of the detected joint and warns when another one is chosen. The operator still chooses it, and the firmware still compares the choice with the measured voltage.
+- **Open: the gear of J1 to J3.** Studio and the MATLAB files use 81:1. The bench records of December name M8010BE17B100L and M8025BE25B100L, which are 101:1 in the catalogue (operator reports, no photo of the label). Until the labels are read, output angles and speeds of J1 to J3 may be 25 % too high. Motor-side values are not affected.
+- Checked by simulation only: 1500 with full reversal on nodes 1 and 3, 1000 on node 2, 1001 refused, other nodes refused above 50.
 
 ## Current reading at high speed (2026-12-26)
 

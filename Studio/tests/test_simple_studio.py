@@ -318,7 +318,9 @@ def test_custom_table_rules():
     assert profile_command(9, 2, -30, 1500) == "PROFILE_STEP,9,2,-30,1500"
     assert len("PROFILE_STEP,4294967295,31,-50,60000") < 64      # Tiva line buffer
     with pytest.raises(ProtocolError):
-        profile_command(9, 0, 1495, 1000)
+        profile_command(9, 0, 1501, 1000)
+    with pytest.raises(ValueError, match="between -166 and 166"):      # J4 to J6: 1495 at the motor
+        profile_from_rows([("166.12", "1")])
     assert profile_from_rows([("166", "1")]).steps[0] == (1494, 1000)
     with pytest.raises(ValueError, match="between -5.5 and 5.5"):
         profile_from_rows([("6", "1")], 50)
@@ -481,12 +483,25 @@ def test_speed_limit_follows_firmware_and_motor(tmp_path):
         middle = old | {"MODE3_SPEED166"}
         new = middle | {"MODE3_SPEED1494"}
         # Shown at the output. The same motor limit is 9 times lower on joint 2 (gear 81).
+        joints = new | {"JOINT_LIMITS1"}
         for node, capabilities, limit in ((4, old, "5.5"), (4, middle, "18.4"), (4, new, "166"),
-                                          (2, new, "0.6"), (6, new, "166")):
+                                          (2, new, "0.6"), (6, new, "166"), (6, joints, "166"),
+                                          (1, joints, "18.5"), (2, joints, "12.3"), (3, joints, "18.5"), (7, joints, "50")):
             window._mode_node, window._capabilities = node, capabilities
             window._controls()
             assert (modes.custom_profile is not None) == (limit == "166"), (node, capabilities)
             assert f"±{limit} rpm" in simple.table.horizontalHeaderItem(0).text()
+        # Each joint says what has been proven for it, and which supply it uses.
+        simple.table.item(0, 0).setText("10")
+        for node, warned, supply in ((5, False, "24 V"), (4, False, "24 V"), (1, True, "36 V"), (2, True, "36 V")):
+            window._mode_node = node
+            window._controls()
+            assert ("not proven on the bench" in simple.table_note.text()) == warned, node
+            assert f"Joint {node} of this robot uses {supply}" in simple.hint.text()
+        simple.supply.setCurrentIndex(simple.supply.findData(24))
+        assert "uses 36 V, but 24 V is chosen" in simple.hint.text()
+        simple.supply.setCurrentIndex(simple.supply.findData(36))
+        assert "but" not in simple.hint.text()
     finally:
         window.close()
         app.processEvents()

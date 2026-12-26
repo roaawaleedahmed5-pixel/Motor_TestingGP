@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
 
 from ... import matlab_export
 from ...communication.protocol import (
-    PROFILE_MAX_RPM, PROFILE_MAX_STEPS, PROFILE_MAX_TOTAL_MS, ProtocolError, VelocityProfile, gear_ratio,
+    JOINT_SUPPLY_V, PROFILE_JOINT_RPM, PROFILE_MAX_STEPS, PROFILE_MAX_TOTAL_MS, ProtocolError, VelocityProfile, gear_ratio,
     profile_speed_limit,
 )
 from ..experiments.plot import MEASURED, REFERENCE, Plot
@@ -30,12 +30,15 @@ PLOTS = (("output_velocity_rpm", "Output speed (rpm)", "output_command_rpm"),
          ("current_A", "Current (A)", None), ("pwm_percent", "PWM (%)", None))
 CUSTOM = "custom"
 PROFILE_CAPABILITY = "MODE3_PROFILE1"
-PROVEN_MOTOR_RPM = 150      # highest motor speed completed on the bench so far, see research.md
+# Highest motor speed completed on the bench with this program, see research.md.
+PROVEN_MOTOR_RPM = {4: 150, 5: 1485}
+UNPROVEN_RPM = 50           # every other joint
 AUXILIARY_CAPABILITY = "MODE_OBSERVE_AUX1"
 STOP_STEP = (0, 1000)       # added automatically when the table does not end at 0 rpm
 DEFAULT_TABLES = {81: ((0.2, 3.0), (0.4, 3.0), (0, 2.0), (-0.2, 3.0))}
 DEFAULT_TABLE = ((2, 3.0), (4, 3.0), (0, 2.0), (-2, 3.0))
 DEFAULT_GEAR = 9            # until a motor is detected
+DEFAULT_GEAR_NODE = 4
 TABLE_HEADER = ["output_rpm", "hold_s"]
 OLD_TABLE_HEADER = ["speed_rpm", "hold_s"]      # saved by older versions, in motor rpm
 
@@ -45,7 +48,7 @@ def limit_text(motor_rpm, gear):
     return f"{math.floor(motor_rpm / gear * 10) / 10:g}"
 
 
-def profile_from_rows(rows, max_motor_rpm=PROFILE_MAX_RPM, gear=DEFAULT_GEAR):
+def profile_from_rows(rows, max_motor_rpm=PROFILE_JOINT_RPM[DEFAULT_GEAR_NODE], gear=DEFAULT_GEAR):
     """Build the table sent to the Tiva from (output rpm, hold s) text pairs.
 
     The drive takes whole motor rpm, so an output speed is rounded to the
@@ -139,8 +142,9 @@ class SimpleView(QWidget):
         mode_view.mode.currentIndexChanged.connect(self._follow_test)
         self.capabilities = frozenset()
         self._profile_error = ""
-        self._speed_limit = PROFILE_MAX_RPM     # motor rpm
+        self._speed_limit = PROFILE_JOINT_RPM[DEFAULT_GEAR_NODE]     # motor rpm
         self._gear = DEFAULT_GEAR
+        self._shown_node = None
         self.name = QLineEdit(maxLength=100, placeholderText="Optional, e.g. J4 velocity test")
         self.name.textChanged.connect(experiments_view.run_name.setText)
         experiments_view.run_name.textChanged.connect(self.name.setText)
@@ -261,7 +265,7 @@ class SimpleView(QWidget):
 
     def _limit_for(self, node, connected):
         """Highest table speed (motor rpm) the connected firmware accepts for this motor."""
-        return profile_speed_limit(node, self.capabilities) if connected else PROFILE_MAX_RPM
+        return profile_speed_limit(node, self.capabilities) if connected else PROFILE_JOINT_RPM[DEFAULT_GEAR_NODE]
 
     def _table_titles(self):
         return [f"Output (±{limit_text(self._speed_limit, self._gear)} rpm)", "Hold (0.2–60 s)"]
@@ -364,9 +368,11 @@ class SimpleView(QWidget):
                 steps = profile.steps
                 added = " A stop step (0 rpm, 1 s) is added at the end." if len(steps) > self.table.rowCount() else ""
                 top = max(abs(s[0]) for s in steps)
-                fast = ("" if top <= PROVEN_MOTOR_RPM else
-                        f" Above {limit_text(PROVEN_MOTOR_RPM, self._gear)} rpm is not proven on the bench yet: "
-                        "go up in steps (30, 50, 80, 120, 166).")
+                proven = PROVEN_MOTOR_RPM.get(self._context[0], UNPROVEN_RPM)
+                ladder = ", ".join(limit_text(self._speed_limit * part, self._gear) for part in (.1, .2, .3, .5, .75, 1))
+                fast = ("" if top <= proven else
+                        f" Above {limit_text(proven, self._gear)} rpm is not proven on the bench yet for this joint: "
+                        f"go up in steps ({ladder}).")
                 self.table_note.setText(
                     f"{len(steps)} steps, {sum(s[1] for s in steps) / 1000:g} s. Limits: "
                     f"±{limit_text(self._speed_limit, self._gear)} rpm at the output, "
@@ -418,7 +424,8 @@ class SimpleView(QWidget):
         self._context = (node, connected, busy, state, result, problem)
         limit = self._limit_for(node, connected)
         gear = DEFAULT_GEAR if node is None else gear_ratio(node) or 1
-        if (limit, gear) != (self._speed_limit, self._gear):
+        new_joint, self._shown_node = node != self._shown_node, node
+        if new_joint or (limit, gear) != (self._speed_limit, self._gear):
             untouched = self._rows() == [(f"{speed:g}", f"{hold:g}")
                                          for speed, hold in DEFAULT_TABLES.get(self._gear, DEFAULT_TABLE)]
             self._speed_limit, self._gear = limit, gear
@@ -455,6 +462,13 @@ class SimpleView(QWidget):
             hint = blocker
         if other and not moving and not busy:
             hint = other
+        needed = JOINT_SUPPLY_V.get(node)
+        if connected and needed and not busy and state == 0:
+            if not chosen:
+                hint += f" Joint {node} of this robot uses {needed} V."
+            elif self.supply.currentData() != needed:
+                hint = (f"Joint {node} of this robot uses {needed} V, but {self.supply.currentData()} V is chosen. "
+                        "Check the supply and the nameplate before you go on.")
         self.hint.setText(hint)
 
     @staticmethod

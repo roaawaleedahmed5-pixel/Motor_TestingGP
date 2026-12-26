@@ -206,8 +206,12 @@ int main(int argc,char **argv)
         same(motor_service_detect(&d),NULL);     /* works without a scan, as before */
         initialize(4);
         same(motor_service_profile_clear(),NULL);
-        same(motor_service_profile_step(0,1495,1000),"PROFILE_SPEED_RANGE");
-        same(motor_service_profile_step(0,-1495,1000),"PROFILE_SPEED_RANGE");
+        same(motor_service_profile_step(0,1501,1000),"PROFILE_SPEED_RANGE");
+        same(motor_service_profile_step(0,-1501,1000),"PROFILE_SPEED_RANGE");
+        static const int32_t above[][2]={{1495,1000},{0,1000}};
+        load(above,2);
+        same(motor_service_mode_prepare_profile(&settling,2),"PROFILE_NODE_SPEED");
+        same(motor_service_profile_clear(),NULL);
         load(fast,5);
         same(motor_service_mode_prepare_profile(&settling,5),NULL);
         MotorModeStatus s=run(0,NULL);
@@ -261,10 +265,29 @@ int main(int argc,char **argv)
         same(motor_service_mode_prepare_profile(&settling,2),NULL);
         assert(run(2000,stop).state==7 && motors[0].cw==0 && motors[0].velocity==0);
     } else if (!strcmp(scenario,"other_joint")) {
-        add(2); initialize(2); load(fast,5);
+        add(7); initialize(7); load(fast,5);     /* not one of the six joints */
         same(motor_service_mode_prepare_profile(&settling,5),"PROFILE_NODE_SPEED");
         load(slow,2);
         same(motor_service_mode_prepare_profile(&settling,2),NULL);
+    } else if (!strcmp(scenario,"joint1") || !strcmp(scenario,"joint3")) {
+        static const int32_t top[][2]={{1500,3000},{-1500,5000},{0,2000}};
+        uint8_t n=(uint8_t)(scenario[5]-'0');
+        add(n); initialize(n); load(top,3);
+        same(motor_service_mode_prepare_profile(&settling,3),NULL);
+        MotorModeStatus s=run(0,NULL);
+        same(s.reason,"NONE");
+        assert(s.state==5 && motors[0].cw==0 && peak==15000);
+    } else if (!strcmp(scenario,"joint2")) {
+        /* The M8025 is rated lower than the others. */
+        static const int32_t above[][2]={{-1001,3000},{0,2000}}, top[][2]={{1000,3000},{-1000,4000},{0,2000}};
+        add(2); initialize(2); load(above,2);
+        same(motor_service_mode_prepare_profile(&settling,2),"PROFILE_NODE_SPEED");
+        assert(motors[0].cw==0);
+        load(top,3);
+        same(motor_service_mode_prepare_profile(&settling,3),NULL);
+        MotorModeStatus s=run(0,NULL);
+        same(s.reason,"NONE");
+        assert(s.state==5 && motors[0].cw==0 && peak==10000);
     } else if (!strcmp(scenario,"scan")) {
         for (uint8_t n=1;n<=6;++n) add(n);
         same(motor_service_detect(&d),"MULTIPLE_NODES");

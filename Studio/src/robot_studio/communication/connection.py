@@ -124,7 +124,8 @@ class Connection:
                     if line.startswith(prefix):
                         capability = line[len(prefix):]
                         if capability in {"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1", "AQ1",
-                                          "MODE3_SPEED166", "MODE3_SPEED1494", "BUS_SCAN1", "RUN_CAN1", "REG_SCAN1"}:
+                                          "MODE3_SPEED166", "MODE3_SPEED1494", "BUS_SCAN1", "RUN_CAN1", "REG_SCAN1",
+                                          "JOINT_LIMITS1"}:
                             self.capabilities.add(capability)
                 if not line.startswith("STUDIO,"):
                     continue

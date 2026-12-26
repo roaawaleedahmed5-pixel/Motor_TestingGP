@@ -276,9 +276,14 @@ PROFILE_MAX_STEPS = 32
 # Reductions from the AVATAR datasheets: M6030G9 9:1, M8010 and M8025 81:1.
 GEAR_RATIOS = {1: 81, 2: 81, 3: 81, 4: 9, 5: 9, 6: 9}
 COUNTS_PER_MOTOR_TURN = 32768
-PROFILE_MAX_RPM = 1494          # motor side: 166 rpm at the output of the M6030G9 (J4, J5, J6)
-PROFILE_COMMON_RPM = 50         # motor side: every other joint, and older firmware
-PROFILE_FAST_NODES = (4, 5, 6)
+PROFILE_MAX_RPM = 1500          # motor side: highest limit of any joint
+PROFILE_COMMON_RPM = 50         # motor side: any other node, and older firmware
+# Motor side, per joint: the rated speed of its model (catalogue). J1 and J3 are
+# M8010, J2 is M8025, J4 to J6 are M6030G9 (1494 = 166 rpm output times 9).
+PROFILE_JOINT_RPM = {1: 1500, 2: 1000, 3: 1500, 4: 1494, 5: 1494, 6: 1494}
+PROFILE_FAST_NODES = (4, 5, 6)  # the joints that firmware without JOINT_LIMITS1 lets go faster
+# Supply of each joint in this robot. Catalogue: 36 V +/-10 % for M8010 and M8025, 24 to 36 V for M6030G9.
+JOINT_SUPPLY_V = {1: 36, 2: 36, 3: 36, 4: 24, 5: 24, 6: 24}
 PROFILE_MIN_HOLD_MS = 200
 PROFILE_MAX_TOTAL_MS = 60_000
 
@@ -291,9 +296,9 @@ def gear_ratio(node):
 def profile_speed_limit(node, capabilities):
     """Highest custom table speed in motor rpm for this motor and firmware."""
     if node is not None and node not in PROFILE_FAST_NODES:
-        return PROFILE_COMMON_RPM
+        return PROFILE_JOINT_RPM.get(node, PROFILE_COMMON_RPM) if "JOINT_LIMITS1" in capabilities else PROFILE_COMMON_RPM
     if "MODE3_SPEED1494" in capabilities:
-        return PROFILE_MAX_RPM
+        return PROFILE_JOINT_RPM[node or 4]
     return 166 if "MODE3_SPEED166" in capabilities else PROFILE_COMMON_RPM
 
 

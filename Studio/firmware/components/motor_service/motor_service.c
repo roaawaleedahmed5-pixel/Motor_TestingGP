@@ -2310,16 +2310,24 @@ void motor_service_profile_status(unsigned *count, uint32_t *total_ms)
     *count=staged_profile.count;
     *total_ms=staged_profile.total_ms;
 }
+static uint32_t profile_node_limit(uint8_t node)
+{
+    switch (node) {
+    case 1: case 3: return MOTOR_PROFILE_M8010_RPM;
+    case 2: return MOTOR_PROFILE_M8025_RPM;
+    case 4: case 5: case 6: return MOTOR_PROFILE_M6030_RPM;
+    default: return MOTOR_PROFILE_COMMON_RPM;
+    }
+}
 /* Same preparation as the fixed Mode 3 regression, then the staged table
  * replaces the fixed one for this run only. */
 const char *motor_service_mode_prepare_profile(const MotorSettling *settling, unsigned count)
 {
     if (!count || count!=staged_profile.count) return "PROFILE_COUNT";
     if (staged_profile.steps[count-1].rpm) return "PROFILE_END_NOT_ZERO";
-    if (test.obs.node<4 || test.obs.node>6)
-        for (unsigned i=0;i<count;++i)
-            if (distance(staged_profile.steps[i].rpm,0)>MOTOR_PROFILE_COMMON_RPM)
-                return "PROFILE_NODE_SPEED";
+    for (unsigned i=0;i<count;++i)
+        if (distance(staged_profile.steps[i].rpm,0)>profile_node_limit(test.obs.node))
+            return "PROFILE_NODE_SPEED";
     const char *e=motor_service_mode_prepare(3,settling);
     if (e) return e;
     if (test.reference< -(INT32_MAX/2) || test.reference>INT32_MAX/2) {
