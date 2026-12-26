@@ -304,7 +304,7 @@ class MainWindow(QMainWindow):
 
     def _begin_capture(self, args, boundary):
         view = self.experiments_view
-        if not view.record.isChecked() or not args or self._mode_node is None:
+        if not args or self._mode_node is None:
             return
         gear = gear_ratio(self._mode_node)
         token = self.experiments.begin({
@@ -326,7 +326,7 @@ class MainWindow(QMainWindow):
                                              "MODE_OBSERVE20" in self._capabilities else 5),
             "encoder_resolution": COUNTS_PER_MOTOR_TURN, "gear_ratio": gear,
             "units": {"position": "counts", "velocity": "raw", "current": "raw", "voltage": "raw"},
-        }, boundary)
+        }, boundary, save=view.record.isChecked())
         self.observation_token.emit(token)
         view.follow_live()
 
@@ -341,7 +341,10 @@ class MainWindow(QMainWindow):
             self._finish_capture("interrupted", "New preparation requested")
             self._begin_capture(args, "MODE_PREPARE")
         elif action == "mode_start":
-            if not self.experiments.capturing:
+            # Recording switched on after Prepare: start again as a saved run.
+            if not self.experiments.capturing or (
+                    self.experiments_view.record.isChecked() and not self.experiments.recorder.saves):
+                self._finish_capture("interrupted", "Recording switched on")
                 self._begin_capture(self._prepared_args, "MODE_START")
             self.experiments.start_requested = True
             if self.experiments.capturing and self.tabs.currentWidget() is self.experiments_view:

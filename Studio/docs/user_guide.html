@@ -131,6 +131,7 @@ uv sync --python 3.13</pre>
   <li>Limits, checked by the program and again by the Tiva: output speed up to &plusmn;166 rpm for nodes 4, 5 and 6 with firmware that reports MODE3_SPEED1494, &plusmn;18.4 rpm with the firmware before it, and &plusmn;0.6 rpm for joints 1 to 3. The drive takes whole motor rpm, so the output speed is rounded to the nearest 0.11 rpm (joints 4 to 6), each hold at least 0.2 s, at most 32 steps and 60 s in total.</li>
   <li>The test always ends at 0 rpm. If your last row is not 0, a stop step is added.</li>
   <li>After changing the table, click <b>Prepare</b> again.</li>
+  <li>With <b>Save a recording of each test</b> switched off, the plots still show the test but no CSV is saved. A yellow line above the plots says so.</li>
 </ul>
 <div class="warn"><b>The motor turns freely in a custom profile.</b> The fixed tests stop after about 0.75 turn; a custom profile has no travel limit and can turn the motor many times. Use it only on a motor that is bolted down with nothing attached to its output. The Tiva still stops the test and disables the motor if the motor goes more than 10 rpm (or 5 %) above the step, if the speed is not reached in time (2 seconds, longer for large changes), if the motor turns the wrong way, or if the laptop stops answering for 3 seconds.</div>
 

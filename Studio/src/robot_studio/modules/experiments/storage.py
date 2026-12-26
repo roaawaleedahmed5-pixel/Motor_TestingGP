@@ -32,6 +32,8 @@ def json_file(path):
 class Recorder:
     """Single producer. Closing signals the writer independently of queue capacity."""
 
+    saves = True
+
     def __init__(self, root, configuration, nominal_profile, queue_size=2048,
                  *, origin_ns=None, created_at=None):
         self.run_id = uuid4().hex
@@ -139,6 +141,28 @@ class Recorder:
             self.error = str(exc)
         finally:
             self.done.set()
+
+
+class LiveOnly:
+    """Stands in for Recorder when recording is off: feeds the plots, writes nothing."""
+
+    saves = False
+    path = error = None
+
+    def __init__(self, configuration):
+        self.run_id = uuid4().hex
+        self.origin_ns = time.monotonic_ns()
+        self.configuration = configuration
+        self.drops = dict.fromkeys(("raw", "sample", "event"), 0)
+        self.sequence = 0
+        self.done = Event()
+
+    def offer(self, kind, value):
+        self.sequence += kind == "sample"
+        return True
+
+    def finish(self, result):
+        self.done.set()
 
 
 def iter_samples(path):

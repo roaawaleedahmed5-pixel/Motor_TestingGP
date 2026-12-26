@@ -1034,7 +1034,7 @@ class ExperimentsView(QWidget):
                 self.session.finish("interrupted", recorder.error)
                 self.clear_token.emit()
             self._message("Recording error · " + recorder.error)
-        elif recorder and recorder.done.is_set() and recorder is not self._last_recorder:
+        elif recorder and recorder.saves and recorder.done.is_set() and recorder is not self._last_recorder:
             self._last_recorder = recorder
             self._load_history()
             self.history.scrollToTop()
@@ -1044,7 +1044,7 @@ class ExperimentsView(QWidget):
                         self.tabs.setCurrentWidget(self.results_page)
                 except (OSError, ValueError, KeyError) as exc:
                     self._message(str(exc))
-        elif (recorder and self.session.capturing and self.tabs.currentWidget() is self.results_page
+        elif (recorder and recorder.saves and self.session.capturing and self.tabs.currentWidget() is self.results_page
               and self._selection_path in (None, recorder.path)):
             self._show_timeline(list(self.session.events), recorder.origin_ns)
         self._refresh_plot()

@@ -24,10 +24,10 @@ def hex_line(prefix, values, widths):
     return prefix + "".join(f"{value & (16**width - 1):0{width}x}" for value, width in zip(values, widths))
 
 
-def velocity_run(session, *, auxiliary=True, samples=80, can=False):
+def velocity_run(session, *, auxiliary=True, samples=80, can=False, save=True):
     """Feed a simulated Mode 3 recording at 20 Hz, as the firmware would send it."""
     token = session.begin({"node": 4, "mode": 3, "name": "Simulated velocity test", "type": "fixed regression",
-                           "native_observation_target_hz": 20}, "MODE_START")
+                           "native_observation_target_hz": 20}, "MODE_START", save=save)
     session.observe("raw", "> MODE_START,1", 0, 0)
     counters = "TIVA_CAN_STATUS,tx_ok={},tx_att={},ack={},bit1=0,bit0=0,stuff=0,form=0,crc=0"
     if can:
@@ -487,6 +487,48 @@ def test_speed_limit_follows_firmware_and_motor(tmp_path):
             window._controls()
             assert (modes.custom_profile is not None) == (limit == "166"), (node, capabilities)
             assert f"±{limit} rpm" in simple.table.horizontalHeaderItem(0).text()
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_recording_off_still_plots_and_says_so(tmp_path):
+    from robot_studio.main_window import MainWindow
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        simple, record = window.simple_view, window.experiments_view.record
+        window.show()
+        assert simple.signal_note.isHidden()
+        record.setChecked(False)
+        assert "Recording is off" in simple.signal_note.text() and not simple.signal_note.isHidden()
+        velocity_run(window.experiments, save=False)
+        simple.refresh()
+        assert simple.readouts["voltage_V"].text() == "24.38"
+        assert simple.plots["output_velocity_rpm"].chart().series()
+        assert "Not saved" in simple.saved.text()
+        assert not simple.open_folder.isEnabled() and not simple.save_as.isEnabled()
+        simple.supply.setCurrentIndex(simple.supply.findData(24))
+        window._connected, window._mode_node, window._motion_state = True, 4, 5
+        window._controls()
+        assert "NOT saved" in simple.hint.text()
+        window.experiments_view._refresh()
+        assert list(tmp_path.iterdir()) == []
+        # Prepared with recording off, then switched on before Start: the run is saved.
+        window._motion_state = 2
+        args = (3, SettlingSettings())
+        window._begin_capture(args, "MODE_PREPARE")
+        assert not window.experiments.recorder.saves
+        record.setChecked(True)
+        assert simple.signal_note.text().find("Recording is off") < 0
+        window._prepared_args, window._busy = args, False
+        with patch.object(window.mode_view.start_button, "isEnabled", return_value=True):
+            window._start("mode_start")
+        recorder = window.experiments.recorder
+        assert recorder.saves and window.experiments.capturing
+        window._finish_capture("interrupted", "test")
+        assert recorder.done.wait(5) and (recorder.path / "manifest.json").is_file()
     finally:
         window.close()
         app.processEvents()

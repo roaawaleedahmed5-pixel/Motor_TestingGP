@@ -1,9 +1,9 @@
-"""Desktop acquisition lifecycle for one explicitly recorded fixed regression."""
+"""Desktop acquisition lifecycle for one test, recorded or shown live only."""
 from collections import deque
 from time import monotonic, monotonic_ns, time_ns
 
 from .profiles import regression_profile
-from .storage import Recorder
+from .storage import LiveOnly, Recorder
 from .telemetry import STATES, auxiliary_sample, diagnostic, firmware_sample, shutdown_sample, signed, status_sample
 
 
@@ -24,7 +24,7 @@ class ExperimentSession:
     def capturing(self):
         return self.token is not None
 
-    def begin(self, configuration, boundary):
+    def begin(self, configuration, boundary, save=True):
         if self.capturing:
             self.finish("interrupted", "Capture superseded by new preparation")
         mode = configuration["mode"]
@@ -35,7 +35,7 @@ class ExperimentSession:
             profile = [("step", "motor speed request (rpm)", "output speed request (rpm)", "hold_ms"),
                        *((index, step["speed_rpm"], step.get("output_rpm"), step["hold_ms"])
                          for index, step in enumerate(configuration["profile"], 1))]
-        self.recorder = Recorder(self.root, configuration, profile)
+        self.recorder = Recorder(self.root, configuration, profile) if save else LiveOnly(configuration)
         self.token = int(self.recorder.run_id[:8], 16) or 1
         self._boundary = f"> {boundary},"
         self.samples.clear()

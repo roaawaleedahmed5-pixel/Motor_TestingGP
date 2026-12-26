@@ -150,6 +150,7 @@ class SimpleView(QWidget):
         form.addRow("Recording name", self.name)
         form.addRow("Notes", experiments_view.notes)
         form.addRow(experiments_view.record)
+        experiments_view.record.toggled.connect(lambda *_: self.set_context(*self._context))
         steps.addWidget(settings)
 
         self.table_group = QGroupBox("Speed table")
@@ -228,7 +229,7 @@ class SimpleView(QWidget):
             grid.addWidget(self.plots[key], index // 2, index % 2)
         data.addLayout(grid, 1)
         saved = QHBoxLayout()
-        self.saved = QLabel("No recording yet. Each test is saved automatically.")
+        self.saved = QLabel("No recording yet.")
         self.saved.setWordWrap(True)
         self.open_folder = QPushButton("Open data folder")
         self.save_as = QPushButton("Save CSV as…")
@@ -390,15 +391,28 @@ class SimpleView(QWidget):
 
     def _missing_signals(self, connected):
         """Signals the next recording will not contain, so NaN is no surprise."""
+        off = ""
+        if not self._will_save():
+            off = "Recording is off: the plots are live only and no CSV will be saved. "
+            if self._context[3] not in (3, 4):
+                off += "Tick \"Save a recording of each test\" to keep the data. "
         if not connected:
-            return ""
+            return off
         if self.mode_view.mode.currentData() == 7:
-            return ("Mode 7 does not record current or PWM during motion, and voltage only before and after it. "
+            return off + ("Mode 7 does not record current or PWM during motion, and voltage only before and after it. "
                     "Use Mode 1 or Mode 3 for current, voltage and PWM.")
         if AUXILIARY_CAPABILITY not in self.capabilities:
-            return ("The firmware on this Tiva does not report current or PWM, so they will be NaN in the "
+            return off + ("The firmware on this Tiva does not report current or PWM, so they will be NaN in the "
                     "MATLAB file. Flash the new firmware to record them.")
-        return ""
+        return off
+
+    def _will_save(self):
+        """Whether the current test (or the next one, when none runs) is written to disk."""
+        recorder = self.session.recorder
+        if self._context[3] in (3, 4) and recorder is not None:
+            return recorder.saves
+        # A test prepared with recording on is saved even if the box is cleared before Start.
+        return self.experiments_view.record.isChecked() or bool(self.session.capturing and recorder.saves)
 
     def set_context(self, node, connected, busy, state, result, problem):
         self._context = (node, connected, busy, state, result, problem)
@@ -435,7 +449,8 @@ class SimpleView(QWidget):
         self.test.setEnabled(self.mode_view.mode.isEnabled())
         self.table_group.setEnabled(not busy and not moving)
         self.end.setEnabled(connected and not busy and state in (1, 2, 5, 6, 7))
-        hint = self._next_step(node, connected, busy, state, result, problem, chosen)
+        hint = self._next_step(node, connected, busy, state, result, problem, chosen,
+                               self.session.recorder is not None and self.session.recorder.saves)
         if blocker and not moving and not busy and state in (1, 2, 5, 7):
             hint = blocker
         if other and not moving and not busy:
@@ -443,7 +458,7 @@ class SimpleView(QWidget):
         self.hint.setText(hint)
 
     @staticmethod
-    def _next_step(node, connected, busy, state, result, problem, chosen):
+    def _next_step(node, connected, busy, state, result, problem, chosen, saved=True):
         if state == 3:
             progress = f" Step {result.step} of {result.total}." if result else ""
             return "Running." + progress + " If anything looks wrong, cut the motor power; STOP is only a software request."
@@ -470,7 +485,7 @@ class SimpleView(QWidget):
             return prefix + ("Prepared. Clear the area, remove the torque inhibition, keep a hand on the "
                              "motor power switch, then click Start.")
         if state == 5:
-            return "Test complete. The motor is disabled and the data is saved. Click Prepare to run again, or End session."
+            return f"Test complete. The motor is disabled and the data {'is' if saved else 'was NOT'} saved. Click Prepare to run again, or End session."
         return prefix + "Stopped. The motor is disabled. Click Prepare to run again, or End session."
 
     def refresh(self):
@@ -490,21 +505,24 @@ class SimpleView(QWidget):
             for key, _, _, pattern in READOUTS:
                 value = rows[-1][key] if rows else float("nan")
                 self.readouts[key].setText(pattern.format(value) if value == value else "—")
-        path = recorder.path / matlab_export.FILE_NAME if recorder and recorder.done.is_set() else None
+        saves = recorder is not None and recorder.saves
+        path = recorder.path / matlab_export.FILE_NAME if saves and recorder.done.is_set() else None
         if path is not None and not path.is_file():
             path = None
-        if recorder and not recorder.done.is_set():
+        if recorder and not saves:
+            self.saved.setText("Not saved: recording was off for this test.")
+        elif recorder and not recorder.done.is_set():
             self.saved.setText("Recording…")
         elif path is not None and path != self._saved:
             self.saved.setText(f"Saved for MATLAB: {path}")
         elif recorder and path is None:
             self.saved.setText("Recording closed without motor samples, so no MATLAB file was written.")
         self._saved = path
-        self.open_folder.setEnabled(recorder is not None)
+        self.open_folder.setEnabled(saves)
         self.save_as.setEnabled(path is not None)
 
     def _open_folder(self):
-        if self.session.recorder is not None:
+        if self.session.recorder is not None and self.session.recorder.saves:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.session.recorder.path)))
 
     def _save_as(self):
