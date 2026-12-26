@@ -58,13 +58,16 @@ Without a current the recordings give Ke + R B/Kt: 0.103 (J4, slow runs only) an
 0.092 V s/rad (J5), less than half of the datasheet estimate. The meaning of 100 % PWM is not
 documented, so this is not yet a value for the model.
 
-Ke and Kt are estimated separately. Kt = Ke in the model is only a preliminary assumption (team
-decision, 26 December 2026), so it is not used to derive one from the other:
+**Team decision, 26 December 2026:** only one of Ke and Kt is measured and the other is assumed equal
+(SI units, DC equivalent values, no electrical losses in the conversion). Ke is the one to measure:
 
-- Ke comes from voltage and speed without load (run 2).
-- Kt = T_load / (gear x i). The voltage alone gives only R/Kt, so the ammeter must be in the
-  24 V line during run 3. Motor current: i = line current / PWM fraction (drive losses neglected).
-- R then follows from R/Kt and Kt. Compare the two constants at the end as a check.
+- Ke comes from voltage and speed without load. It needs no current. Load `docs/ke_no_load_profile.csv`
+  (40, 80, 120 and 160 rpm output, both directions, 37 s), motor bolted down, nothing on the output.
+- First value for J5 from six earlier runs: **Ke = 0.0865 V s/rad** (motor side) with 0.59 V of friction
+  and drive losses, all points within 0.09 V. The high speeds were only run in one direction. The slope
+  still contains R B/Kt, so the true Ke may be slightly lower, and 100 % PWM is taken as the full supply voltage.
+- Kt = Ke is an assumption, not a measurement. State it wherever Kt is used.
+- The known load (run 3) is not needed for Ke. With Kt assumed it gives R = Kt x (R/Kt).
 
 ## Recordings to make
 
@@ -82,4 +85,4 @@ each way, so nothing may be attached that could wind up.
 6. **Validation.** One different profile that is not used for fitting.
 
 Without the ammeter, run 3 gives only R/Kt = V_load x gear / T_load. Kt then needs R from
-somewhere else, for example the datasheet 0.86 ohm, whose winding convention is not stated.
+the assumption Kt = Ke. Compare the resulting R with the datasheet 0.86 ohm, whose winding convention is not stated.
