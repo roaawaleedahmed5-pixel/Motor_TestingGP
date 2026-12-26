@@ -200,8 +200,34 @@ The team asked for the J1 to J3 settings, from commit 1cbfc95 on `fix/motor-init
 - Studio names the supply of the detected joint and warns when another one is chosen. The operator still chooses it, and the firmware still compares the choice with the measured voltage.
 - **Gear of J1 to J3: 101:1.** The team confirmed the 100L versions on 2026-12-26, which agrees with the bench records of December (M8010BE17B100L, M8025BE25B100L). Studio used 81 before, so output angles and speeds of J1 to J3 exported until then are 25 % too high; the original CSV files hold motor-side values and are correct. The M8010 and M8025 files of the MATLAB repository still have 81. Not yet checked by counting turns at the output.
 - Labels of the three M6030G9B (photos, 2026-12-26): 100 W, 24 to 36 V, 4.4 A, 166 rpm, 9 N m, 32768 p. The datasheet has 3.5 A and 5.4 N m; 100 W at 166 rpm is 5.8 N m, so 9 N m is not continuous at that speed.
-- Flashed 2026-12-26 15:50, SHA256 50488E38..., verified at 50 kHz after a failed attempt at 100 kHz. The Tiva reports `JOINT_LIMITS1` and `REG_SCAN1`. No motion yet with this image.
+- Flashed 2026-12-26 15:50, SHA256 50488E38..., verified at 50 kHz after a failed attempt at 100 kHz. The Tiva reports `JOINT_LIMITS1` and `REG_SCAN1`. First motion with this image: node 5, see "J5 no-load runs". Nodes 1 to 3 have not run.
 - Checked by simulation only: 1500 with full reversal on nodes 1 and 3, 1000 on node 2, 1001 refused, other nodes refused above 50.
+
+## J5 no-load runs (2026-12-26)
+
+Node 5, M6030G9, nothing attached, 24 V, firmware 50488E38. One run of each table in `Parameter_Runs/M6030G9_J4_J5_J6/No_Load`; the exports there are named `J5_N1` to `J5_N4`.
+
+| Run | Table, output rpm | Steady speed error | Largest overshoot | ACK errors / messages |
+| --- | --- | --- | --- | --- |
+| 56dd8603 | N1, steps 40, 80, 120, 160 both ways | up to 0.3 % | 0.4 % | 2 / 5386 |
+| f4ac69ae | N2, swing 3 | 4.2 % slow | 5 % | 0 / 5766 |
+| e81cf527 | N3, swing 5 | 1.5 % slow | 4 % | 0 / 5251 |
+| bb61055f | N4, reversals 150 | 0.1 % | 0.3 % | 0 / 4089 |
+
+**Measured**
+
+- All completed with reason `NONE`. No undelivered message and no other CAN error. Supply 24.22 to 24.42 V. About 17 samples per second, longest gap 0.08 s, no missing values.
+- Speed error is from the slope of the position. The reported speed is about 0.4 % lower than that slope at 160 rpm.
+- Current stays at 8 raw in all of N2 and N3, and below the cutoff in part of N1 and N4. Not usable.
+
+**Fits, not measurements** (motor side, mean PWM times supply voltage in each steady hold, 26 holds)
+
+- **Ke = 0.0859 V s/rad** (95 % by resampling the holds: 0.0855 to 0.0862), friction 0.63 V, worst hold 0.15 V. N1 alone: 0.0862 forward, 0.0844 reverse. The six earlier runs gave 0.0865.
+- The 0.63 V may include losses in the drive, not only friction.
+- Inertia cannot be taken from N4. J R/Kt changes from 0.0015 to below zero when the PWM is shifted by 0 to 20 ms against the speed, and the delay in the drive is not known. Use the datasheet J.
+- R and Kt need the load runs, which give R/Kt. Kt = Ke is still an assumption: the label (9 N m, 4.4 A) gives 0.23 N m/A at the motor and the datasheet (5.4 N m, 3.5 A) 0.17. The definitions of voltage and current in the drive may explain part of the difference.
+
+Open: repeat N1 once or twice, then the load runs.
 
 ## Current reading at high speed (2026-12-26)
 
@@ -220,7 +246,7 @@ Runs a05a9cc3 (160 rpm output, 3 s), cb723f3f (160, 40 s) and 05bdccd7 (165, 40 
 - It is not the motor current: that must overcome friction at low speed too, and its acceleration part would imply Kt = 0.3 N m/A, three times the voltage constant.
 - It is consistent with supply current minus an offset: J w dw/dt / V predicts 2.8e-6 with the datasheet J, the fit gives 2.1e-6. A delay in the reading would also change this number. An ammeter in the supply line decides (`Studio/docs/PARAMETER_ESTIMATION.md`, run 4).
 - No external current sensor is available (team, 26 December 2026), so the drive's other registers are searched. The manual and the EDS file list one current, 0x6078, and no torque. They leave out 0x2602, 03, 05 to 08, 0D, 0F, 10, 11, 16, 17, 1A and 1B. 0x2610 and 0x2611 lie next to temperature and PWM. Nobody has read them yet.
-- `python -m robot_studio.register_scan` reads them, only when no test runs, and never writes. It needs firmware with the capability `REG_SCAN1` (SHA256 679D1AB8..., built, not flashed). A value found this way counts as motor current only after it has followed a known load.
+- `python -m robot_studio.register_scan` reads them, only when no test runs, and never writes. It needs firmware with the capability `REG_SCAN1` (flashed 2026-12-26 15:50; the scan itself has not been run). A value found this way counts as motor current only after it has followed a known load.
 - Open: 0x2618 "stationary maximum allowable output" has a range up to 60.9 %. Whether it also limits PWM while turning is not known. Read it before the load runs.
 
 Not known: whether 24 V is enough. With the datasheet constant 0.21 V s/rad, 24.3 V gives at most about 1100 motor rpm (123 output). If the speed is not reached the run ends with `TARGET_TIMEOUT` and the motor is disabled. Braking from high speed can raise the supply above 26.4 V, which ends the run with `MOTOR_VOLTAGE`.
