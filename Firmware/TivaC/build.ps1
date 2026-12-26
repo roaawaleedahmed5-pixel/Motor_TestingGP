@@ -29,6 +29,7 @@ $argsGcc = @('-mcpu=cortex-m4','-mthumb','-mfpu=fpv4-sp-d16','-mfloat-abi=hard',
 if ($Studio) {
     $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
     $motor = Join-Path $repo 'Studio\firmware\components\motor_service'
+    $sync = Join-Path $repo 'Studio\firmware\components\sync_service'
     $sources = @(
         (Join-Path $PSScriptRoot 'studio_main.c'),
         (Join-Path $PSScriptRoot 'tiva_platform.c'),
@@ -40,10 +41,10 @@ if ($Studio) {
         (Join-Path $repo 'CANComm\CANopen\canopen_nmt.c'),
         (Join-Path $repo 'CANComm\CANopen\canopen_heartbeat.c'),
         (Join-Path $repo 'ServoDrive\AvatarM\avatar_m_pdo.c')
-    ) + @(Get-ChildItem -LiteralPath $motor -Filter '*.c' -File | ForEach-Object FullName)
+    ) + @(Get-ChildItem -LiteralPath $motor -Filter '*.c' -File | ForEach-Object FullName) + @(Get-ChildItem -LiteralPath $sync -Filter '*.c' -File | ForEach-Object FullName)
     $argsGcc += @(
         "-I$root", "-I$PSScriptRoot",
-        "-I$motor\include",
+        "-I$motor\include", "-I$sync\include",
         "-I$(Join-Path $repo 'Studio\firmware\components\studio_protocol\include')",
         "-I$(Join-Path $repo 'CANComm')",
         "-I$(Join-Path $repo 'CANComm\CANopen')",

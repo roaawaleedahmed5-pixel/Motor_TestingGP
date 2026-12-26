@@ -1,0 +1,63 @@
+"""Portable synchronization transaction and offline planner tests."""
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+from robot_studio.modules.sync_testing.service import SyncProfile
+
+
+def test_profile_common_timeline():
+    p = SyncProfile((3, 4), (100, -200), 4000)
+    assert p.at(0) == (0, 0)
+    assert p.at(1000) == (50, -100)
+    assert p.at(2000) == (100, -200)
+    assert p.at(4000) == (0, 0)
+
+
+@pytest.mark.parametrize("nodes,offsets", [((3,), (0,)), ((3, 3), (0, 0)), ((3, 7), (0, 0)), ((3, 4), (0,))])
+def test_invalid_group(nodes, offsets):
+    with pytest.raises(ValueError):
+        SyncProfile(nodes, offsets, 4000)
+
+
+def test_confirmed_group_transaction(tmp_path):
+    cc = shutil.which("gcc") or shutil.which("cc")
+    if not cc:
+        pytest.skip("C compiler not available")
+    studio = Path(__file__).resolve().parents[1]
+    repo = studio.parent
+    service = studio / "firmware/components/sync_service"
+    avatar = repo / "ServoDrive/AvatarM"
+    executable = tmp_path / "sync_group.exe"
+    subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror",
+                    "-I" + str(service / "include"), "-I" + str(repo / "CANComm"),
+                    "-I" + str(repo / "CANComm/CANopen"), "-I" + str(avatar),
+                    str(studio / "tests/test_sync_group.c"), str(service / "sync_service.c"),
+                    str(avatar / "avatar_m_pdo.c"), "-o", str(executable)], check=True)
+    subprocess.run([str(executable)], check=True, timeout=10)
+
+
+def test_sync_tab_preview():
+    qt = pytest.importorskip("PySide6.QtWidgets")
+    from robot_studio.modules.sync_testing.view import SyncTestingView
+
+    app = qt.QApplication.instance() or qt.QApplication([])
+    view = SyncTestingView()
+    try:
+        view.set_context(True, True)
+        assert view.scan.isEnabled()
+        view.set_motors(((3, 5), (4, 5)))
+        for row, offset in enumerate((100, -200)):
+            view.table.cellWidget(row, 0).setChecked(True)
+            view.table.cellWidget(row, 4).setValue(offset)
+        view.preview.click()
+        assert view.samples.rowCount() == 9
+        assert view.samples.item(4, 1).text() == "100"
+        assert view.samples.item(4, 2).text() == "-200"
+        view.set_context(False, False)
+        assert not view.scan.isEnabled()
+        assert view.table.rowCount() == 0
+    finally:
+        view.close()
+        app.processEvents()

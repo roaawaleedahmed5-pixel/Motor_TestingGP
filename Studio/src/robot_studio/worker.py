@@ -143,6 +143,9 @@ class Worker(QObject):
             # operation. Do not silently leave its busy flag latched.
             self.failed.emit(action, "Another serial operation is pending", self._connection.connected)
             return
+        if action == "sync_scan" and self._mode_session:
+            self.failed.emit(action, "End motor session before scanning", self._connection.connected)
+            return
         self._action = action
         if action not in ("initialize_motor", "mode_prepare", "mode_start", "mode_stop", "mode_end", "disconnect"):
             self._mode_session = False
@@ -174,6 +177,10 @@ class Worker(QObject):
                 self._chain.pop(0)()
             elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
                 self._modes.operation(action[5:].upper(), *args)
+            elif action == "sync_scan":
+                if "BUS_SCAN1" not in self._connection.capabilities:
+                    raise DeviceError("BUS_SCAN_UNSUPPORTED")
+                self._motor.scan()
             elif action == "detect":
                 if "BUS_SCAN1" in self._connection.capabilities:
                     wanted = args[0] if args else None
