@@ -14,7 +14,7 @@ typedef struct {
     double velocity, position;     /* raw rpm*10, counts */
     double overshoot;              /* extra rpm*10 the drive adds on its own */
     unsigned writes, velocity_reads;
-    int velocity_noise_case;
+    int velocity_noise_case, final_noise_case;
     uint32_t pdo_type, sync, pending_target, voltage, alarm;
     bool pending, drop_reply;
     int64_t next_tpdo3;
@@ -26,7 +26,12 @@ static CanFrame queue[256];
 static unsigned head, tail;
 static double peak;
 static bool group_sim;
-static unsigned sync_count, rpdo_count, expected_group;
+static unsigned sync_count, rpdo_count, expected_group, controller_heartbeats;
+static bool final_noise(const Motor *m)
+{
+    return m->final_noise_case && sync_count>=2700 &&
+        (m->final_noise_case==2 || sync_count<2850);
+}
 
 static void push(uint16_t id,uint8_t dlc,const uint8_t *data)
 {
@@ -57,6 +62,7 @@ static void advance(int64_t us)
         if(group_sim && m->cw==15 && clock_us>=m->next_tpdo3) {
             uint32_t p=(uint32_t)(int32_t)m->position;
             uint8_t d[8]={0};
+            if(final_noise(m)) { p+=64; d[4]=5; }
             for(unsigned k=0;k<4;++k) d[k]=(uint8_t)(p>>(8*k));
             push(0x380+m->node,8,d);
             m->next_tpdo3=clock_us+20000;
@@ -107,6 +113,7 @@ static CanBackendResult send(void *c,const CanFrame *f)
             ++rpdo_count;
             if(!m->drop_reply) {
                 uint8_t d[6]={0};uint32_t pos=(uint32_t)(int32_t)m->position,sw=status_of(m);
+                if(final_noise(m)) pos+=64;
                 for(unsigned k=0;k<4;++k) d[k]=(uint8_t)(pos>>(8*k));
                 d[4]=(uint8_t)sw;d[5]=(uint8_t)(sw>>8);
                 push(0x480+m->node,6,d);
@@ -116,6 +123,11 @@ static CanBackendResult send(void *c,const CanFrame *f)
         assert(!"unknown RPDO");
     }
     if (f->id==0x77f || f->id==0) {
+        if(f->id==0x77f) {
+            ++controller_heartbeats;
+            if(group_sim) for(unsigned i=0;i<expected_group;++i)
+                if(motors[i].nmt==4) assert(motors[i].cw==0);
+        }
         for (unsigned i=0;i<motor_count;++i) {
             if (!f->id && f->data[1]==motors[i].node) motors[i].nmt=f->data[0]==1 ? 5 : 127;
             if(group_sim && f->id==0x77f && motors[i].nmt==4 && motors[i].alarm==0x20) {
@@ -273,33 +285,51 @@ int main(int argc,char **argv)
 
     if(group_sim) {
         bool six=!strcmp(scenario,"sync_six");
+        bool large=!strcmp(scenario,"sync_large");
+        bool watchdog_retained=!strcmp(scenario,"sync_watchdog_retained");
+        bool unknown_alarm=!strcmp(scenario,"sync_unknown_alarm");
         expected_group=six?6:2;
         if(six) {
             for(uint8_t n=1;n<=6;++n) { add(n); if(n<=3) motors[n-1].voltage=11772; }
+        } else if(large) {
+            add(2);add(3);add(6);motors[0].voltage=motors[1].voltage=11772;
         } else { add(4);add(5);add(6); }
-        if(!strcmp(scenario,"sync_watchdog")) for(unsigned i=0;i<expected_group;++i) {
-            motors[i].nmt=4;motors[i].alarm=0x20;
-        }
+        if(!strcmp(scenario,"sync_watchdog") || watchdog_retained || unknown_alarm)
+            for(unsigned i=0;i<expected_group;++i) {
+                motors[i].nmt=4;motors[i].alarm=0x20;
+                if(watchdog_retained || unknown_alarm) {
+                    motors[i].cw=15;motors[i].mode=7;
+                }
+            }
+        if(unknown_alarm) motors[1].alarm=0x40;
         same(motor_service_bus_scan(nodes,&count),NULL);assert(count==(six?6:3));
-        bool large=!strcmp(scenario,"sync_large");
-        /* 101:1 full-turn nominal displacement; 303 s round trip.
+        /* J2/J3 360-degree nominal displacement; automatic 333.3 s round trip.
          * This simulator tests arithmetic and lifecycle, not motor dynamics. */
-        const uint32_t duration=large?303000:4000;
+        const uint32_t duration=large?333300:4000;
         same(motor_service_sync_clear(duration),NULL);
         MotorInitSettings settings={.producer=1000,.consumer_timeout=2000,.current_limit=3503,
             .profile_velocity=100,.profile_acceleration=1000,.nominal_voltage=24,.pending_clearance_confirmed=1};
         for(unsigned i=0;i<expected_group;++i) {
             settings.nominal_voltage=motors[i].node<=3?36:24;
-            same(motor_service_sync_axis(motors[i].node,large?(i%2?-3309568:3309568):(i%2?-2000:1000),&settings),NULL);
+            same(motor_service_sync_axis(motors[i].node,large?3309568:(i%2?-2000:1000),&settings),NULL);
         }
         if(!strcmp(scenario,"sync_settle")) motors[1].velocity_noise_case=1;
         if(!strcmp(scenario,"sync_moving")) motors[1].velocity_noise_case=2;
         if(!strcmp(scenario,"sync_settle_timeout")) motors[1].velocity_noise_case=3;
+        if(!strcmp(scenario,"sync_final_settle")) motors[1].final_noise_case=1;
+        if(!strcmp(scenario,"sync_final_timeout")) motors[1].final_noise_case=2;
         same(motor_service_sync_prepare(),NULL);
         MotorSyncStatus status;
         for(unsigned i=0;i<10;++i) {
             motor_service_idle();motor_service_sync_status(0,&status);
             if(status.state!=1)break;
+        }
+        if(unknown_alarm) {
+            assert(status.state==6 && status.prepared==0 && status.cycles==0);
+            same(status.reason,"INIT_MOTOR_ALARM");
+            assert(!controller_heartbeats && !motors[0].writes && !motors[1].writes);
+            printf("MOTOR_BUS PASS %s\n",scenario);
+            return 0;
         }
         if(motors[1].velocity_noise_case>=2) {
             assert(status.state==6 && status.prepared==1 && status.cycles==0);
@@ -313,11 +343,12 @@ int main(int argc,char **argv)
         for(unsigned i=0;i<expected_group;++i) assert(!motors[i].cw);
         if(!six) assert(motors[2].writes==0);
         same(motor_service_sync_start(),NULL);
-        bool injected=false,peak_seen=false;
+        bool injected=false,peak_seen=false,settling_seen=false;
         for(unsigned i=0;i<duration/2+2000;++i) {
             motor_service_idle();motor_service_sync_status(0,&status);
             if(status.state!=3 && status.state!=4) break;
             if(large && status.target-status.reference==3309568) peak_seen=true;
+            if(!strcmp(status.reason,"SETTLING")) settling_seen=true;
             if(status.cycles>100 && !injected) {
                 if(!strcmp(scenario,"sync_stop")) same(motor_service_sync_stop(),NULL);
                 if(!strcmp(scenario,"sync_missing")) motors[1].drop_reply=true;
@@ -336,14 +367,46 @@ int main(int argc,char **argv)
             assert(rpdo_count==2 && sync_count==status.cycles);
         } else if(!strcmp(scenario,"sync_stop")) assert(status.state==7 && !rpdo_count);
         else if(!strcmp(scenario,"sync_peer")) assert(status.state==6);
-        else {
+        else if(!strcmp(scenario,"sync_final_timeout")) {
+            assert(settling_seen && status.state==6);
+            same(status.reason,"MODE7_PRE_DISABLE_STATIONARY");
+            assert(status.cycles==3400);
+        } else {
             assert(status.state==5 && sync_count==status.total);
             if(large) assert(peak_seen);
+            if(!strcmp(scenario,"sync_final_settle")) assert(settling_seen && status.cycles>2800);
             for(unsigned i=0;i<expected_group;++i) assert(motors[i].position==1000*motors[i].node);
         }
         if(!strcmp(scenario,"sync_missing")) assert(motors[0].pdo_type==1 && motors[1].pdo_type==1);
         else if(!strcmp(scenario,"sync_peer")) { /* pending state depends on arrival phase */ }
         else for(unsigned i=0;i<expected_group;++i) assert(motors[i].pdo_type==255 && !motors[i].sync);
+        if(!strcmp(scenario,"sync_repeat")) {
+            /* A normal run stops the shared heartbeat. Model the documented
+             * disabled watchdog state before a second Prepare, no rescan. */
+            for(unsigned i=0;i<expected_group;++i) {
+                motors[i].nmt=4;motors[i].alarm=0x20;
+            }
+            sync_count=rpdo_count=0;
+            same(motor_service_sync_clear(4000),NULL);
+            for(unsigned i=0;i<expected_group;++i)
+                same(motor_service_sync_axis(motors[i].node,2000,&settings),NULL);
+            same(motor_service_sync_prepare(),NULL);
+            for(unsigned i=0;i<10;++i) {
+                motor_service_idle();motor_service_sync_status(0,&status);
+                if(status.state!=1) break;
+            }
+            assert(status.state==2 && status.prepared==expected_group);
+            same(motor_service_sync_start(),NULL);
+            for(unsigned i=0;i<4000;++i) {
+                motor_service_idle();motor_service_sync_status(0,&status);
+                if(status.state!=3 && status.state!=4) break;
+            }
+            assert(status.state==5 && status.cycles==2800);
+            for(unsigned i=0;i<expected_group;++i) {
+                motor_service_sync_status(i,&status);
+                assert(status.disable_verified && !motors[i].cw && !motors[i].sync);
+            }
+        }
     } else if (!strcmp(scenario,"speed")) {
         add(4);
         same(motor_service_detect(&d),NULL);     /* works without a scan, as before */

@@ -47,14 +47,15 @@ class SyncTestingView(QWidget):
         self.duration.setSingleStep(MODE7_DURATION_STEP_MS)
         self.duration.setValue(MODE7_MIN_ROUND_TRIP_MS)
         row.addWidget(self.duration)
-        self.fit_duration = QPushButton("Fit duration")
-        self.fit_duration.clicked.connect(self._fit_duration)
-        row.addWidget(self.fit_duration)
+        self.auto_duration = QCheckBox("Auto duration")
+        self.auto_duration.setChecked(True)
+        self.auto_duration.toggled.connect(self._timing_mode_changed)
+        row.addWidget(self.auto_duration)
         self.preview = QPushButton("Preview profile")
         self.preview.clicked.connect(self._preview)
         row.addWidget(self.preview)
         layout.addLayout(row)
-        self.status_note=QLabel(f"Joint angle from starting position; returns to start. Existing Mode 7 {MODE7_MOTOR_RPM} motor RPM supervision; {MODE7_HOLD_MS} ms holds. Fit duration for larger moves.")
+        self.status_note=QLabel(f"Joint angle from starting position; returns to start. Existing Mode 7 {MODE7_MOTOR_RPM} motor RPM supervision; {MODE7_HOLD_MS} ms holds. Auto duration includes 10% time margin.")
         self.status_note.setWordWrap(True)
         layout.addWidget(self.status_note)
         actions=QHBoxLayout()
@@ -106,6 +107,10 @@ class SyncTestingView(QWidget):
                 self.table.setItem(row, col, QTableWidgetItem(str(value)))
             self.table.setCellWidget(row, 4, offset)
             self._rows.append((node, selected, offset))
+            selected.toggled.connect(self._angle_changed)
+            offset.valueChanged.connect(self._angle_changed)
+        if self.auto_duration.isChecked():
+            self.duration.setValue(MODE7_MIN_ROUND_TRIP_MS)
         self.preview.setEnabled(len([r for r in self._rows if r[0] in MOTOR_CONFIG]) >= 2)
         self.status.setText(f"{len(nodes)} motors discovered." if nodes
                             else "No current scan. Connect and scan the bus.")
@@ -132,8 +137,8 @@ class SyncTestingView(QWidget):
         for node, box, offset in self._rows:
             box.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
             offset.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
-        self.duration.setEnabled(not self.active and not self._busy)
-        self.fit_duration.setEnabled(not self.active and not self._busy and len(self._rows)>=2)
+        self.auto_duration.setEnabled(not self.active and not self._busy)
+        self.duration.setEnabled(not self.active and not self._busy and not self.auto_duration.isChecked())
         self.preview.setEnabled(not self.active and not self._busy and len([r for r in self._rows if r[0] in MOTOR_CONFIG])>=2)
 
     def _profile(self):
@@ -141,22 +146,35 @@ class SyncTestingView(QWidget):
         return SyncProfile.from_degrees(tuple(n for n, _ in chosen), tuple(v for _, v in chosen),
                                         self.duration.value())
 
-    def _fit_duration(self):
-        try:
-            chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
-            profile = SyncProfile.from_degrees(tuple(n for n,_ in chosen), tuple(v for _,v in chosen),
-                                               MODE7_MIN_ROUND_TRIP_MS)
-            self.duration.setValue(profile.minimum_duration)
-            self._preview()
-        except ValueError as exc:
-            self.status.setText(str(exc))
+    def _timing_mode_changed(self, *_):
+        self._controls()
+        self._angle_changed()
+
+    def _angle_changed(self, *_):
+        if self.active or self._busy:
+            return
+        chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
+        if len(chosen)<2:
+            self.samples.setRowCount(0)
+            return
+        if self.auto_duration.isChecked():
+            try:
+                profile = SyncProfile.from_degrees(tuple(n for n,_ in chosen), tuple(v for _,v in chosen),
+                                                   MODE7_MIN_ROUND_TRIP_MS)
+                self.duration.setValue(profile.automatic_duration)
+            except ValueError as exc:
+                self.status.setText(str(exc))
+                return
+        self._preview()
 
     def _prepare(self):
         try:
+            if self.auto_duration.isChecked():
+                self._angle_changed()
             profile=self._profile()
             if profile.duration_ms < profile.minimum_duration:
                 raise ValueError(f"Use at least {profile.minimum_duration} ms for the selected angles "
-                                 "with existing Mode 7 speed supervision, or click Fit duration.")
+                                 "with existing Mode 7 speed supervision, or select Auto duration.")
         except ValueError as exc:
             self.status.setText(str(exc))
             return
@@ -218,7 +236,7 @@ class SyncTestingView(QWidget):
             angles = [counts_to_degrees(n, v) for n,v in zip(profile.nodes,profile.at(ms))]
             for j, value in enumerate((str(ms), *(f"{a:.2f}" for a in angles))):
                 self.samples.setItem(i, j, QTableWidgetItem(value))
-        note = f"Preview: output degrees; minimum duration {profile.minimum_duration} ms at existing velocity limit."
+        note = f"Preview: output degrees; round trip {profile.duration_ms/1000:g} s."
         if profile.duration_ms < profile.minimum_duration:
-            note += " Click Fit duration."
+            note += f" Minimum {profile.minimum_duration} ms; select Auto duration."
         self.status.setText(note)

@@ -71,14 +71,15 @@ static struct {
     int32_t offsets[MOTOR_BUS_MAX_NODES];
     StudioSyncGroup stream;
     unsigned count, index;
-    uint32_t duration, total;
+    uint32_t duration, total, planned_total;
     uint8_t state;
     bool active, heartbeat, preflight_done, cleanup, arming;
-    bool disabled[MOTOR_BUS_MAX_NODES];
+    bool disabled[MOTOR_BUS_MAX_NODES], entry_checked[MOTOR_BUS_MAX_NODES];
     int64_t disabled_at[MOTOR_BUS_MAX_NODES];
     unsigned prepared;
     int64_t lease, heartbeat_due, release;
-    const char *reason, *peer_error;
+    const char *reason, *peer_error, *guard_reason;
+    uint8_t guard_node;
     MotionReleaseTiming timing;
 } sync_run;
 static void sync_tick(void);
@@ -103,6 +104,7 @@ static struct {
 static const MotionProfile studio_mode7_profile = {
     .amplitude=16384, .leg_ms=2000, .hold_ms=800, .rounds=1
 };
+#define M7_STATIONARY_TIMEOUT_US 1200000LL
 #define M7_HOLD_GOOD_REQUIRED 7U
 #define M7_HOLD_SAMPLE_US 20000LL
 #define M7_HOLD_MAX_GAP_US 100000LL
@@ -1902,6 +1904,19 @@ const char *motor_service_fault_disable(uint8_t expected,MotorInitReport *result
     return NULL;
 }
 
+static void report_init_entry(const char *label,uint8_t expected,const MotorInitReport *result,const char *e)
+{
+    printf("%s,node=%u,nmt=%u,mode=%u,cw=%04x,sw=%04x,pwm=%04x,alarm=%04x,sync=%u,velocity=%04x,producer=%u,consumer=%08x,current_limit=%u,current=%u,voltage=%u,cache=%08x,velocity_target=%08x,position=%u,profile_velocity=%u,profile_acceleration=%u,reason=%s,expected=%u\n",
+                label,(unsigned)result->node,(unsigned)result->nmt,(unsigned)result->mode,(unsigned)result->cw,
+                (unsigned)result->sw,(unsigned)result->pwm,(unsigned)result->alarm,
+                (unsigned)result->sync,(unsigned)result->velocity,(unsigned)result->producer,
+                (unsigned)result->consumer,(unsigned)result->current_limit,(unsigned)result->current,
+                (unsigned)result->voltage,(unsigned)result->cache,(unsigned)result->velocity_target,
+                (unsigned)result->position,(unsigned)result->profile_velocity,
+                (unsigned)result->profile_acceleration,e,(unsigned)expected);
+    fflush(stdout);
+}
+
 const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *settings,
                                      MotorInitReport *result)
 {
@@ -1947,15 +1962,7 @@ const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *
     o->init_recovery_scope=false;o->init_ack_deadline=0;
     if (e) {
         if (result->node == expected) {
-            printf("INIT_ENTRY,node=%u,nmt=%u,mode=%u,cw=%04x,sw=%04x,pwm=%04x,alarm=%04x,sync=%u,velocity=%04x,producer=%u,consumer=%08x,current_limit=%u,current=%u,voltage=%u,cache=%08x,velocity_target=%08x,position=%u,profile_velocity=%u,profile_acceleration=%u,reason=%s\n",
-                (unsigned)result->node,(unsigned)result->nmt,(unsigned)result->mode,(unsigned)result->cw,
-                (unsigned)result->sw,(unsigned)result->pwm,(unsigned)result->alarm,
-                (unsigned)result->sync,(unsigned)result->velocity,(unsigned)result->producer,
-                (unsigned)result->consumer,(unsigned)result->current_limit,(unsigned)result->current,
-                (unsigned)result->voltage,(unsigned)result->cache,(unsigned)result->velocity_target,
-                (unsigned)result->position,(unsigned)result->profile_velocity,
-                (unsigned)result->profile_acceleration,e);
-            fflush(stdout);
+            report_init_entry("INIT_ENTRY",expected,result,e);
         }
         test.heartbeat = false;
         test.status.state = MODE_FAULT;
@@ -2877,7 +2884,7 @@ static void mode7_record_post(uint32_t current,bool current_valid)
 
 static const char *mode7_stationary(int32_t anchor,bool active,bool preparing)
 {
-    int64_t deadline=now()+1200000;
+    int64_t deadline=now()+M7_STATIONARY_TIMEOUT_US;
     unsigned good=0,outliers=0;
     for(unsigned i=0;i<(preparing?MOTOR_PREP_SETTLE_SAMPLES:9U) && now()<deadline;++i) {
         uint32_t current=0;
@@ -2913,7 +2920,7 @@ static const char *mode7_stationary(int32_t anchor,bool active,bool preparing)
  * use the shared preparation settling; operator Stop keeps strict checks. */
 static const char *mode7_settle_disabled(int32_t anchor)
 {
-    int64_t deadline=now()+1200000;
+    int64_t deadline=now()+M7_STATIONARY_TIMEOUT_US;
     MotorRestWindow window={0};
     while(now()<deadline) {
         uint32_t current=0;

@@ -232,14 +232,8 @@ const char *motor_initialization_run(const MotorInitIo *io, uint8_t expected,
     if(!supply.regression_motion_qualified && settings->current_limit!=anchor.current_limit)
         return "INIT_PROFILE_CURRENT_PRESERVE";
     const bool confirmed=settings->pending_clearance_confirmed==1;
-    if((e=motor_lifecycle_entry_reason(&anchor,expected,confirmed))) return e;
+    if((e=motor_lifecycle_initialization_reason(&anchor,expected,confirmed))) return e;
     MotorEntry entry = motor_lifecycle_classify(&anchor, expected, confirmed);
-    if(entry==ENTRY_BLOCKED) {
-        if(anchor.alarm && anchor.alarm!=0x0020) return "INIT_MOTOR_ALARM";
-        if(anchor.nmt==4) return "INIT_WATCHDOG_STATE";
-        if(anchor.cw==2 && anchor.cache && !confirmed) return "INIT_PENDING_CLEARANCE_REQUIRED";
-        return "INIT_UNQUALIFIED_ENTRY";
-    }
     if(settings->current_limit>anchor.current_limit) return "INIT_CURRENT_INCREASE";
     if(settings->current_limit!=anchor.current_limit) {
         uint32_t old_time=anchor.current_limit%10, new_time=settings->current_limit%10;

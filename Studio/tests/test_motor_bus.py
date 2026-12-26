@@ -11,7 +11,7 @@ ROOT = STUDIO.parent
 SOURCE = STUDIO / "tests/test_motor_bus.c"
 SCENARIOS = ("speed", "short_steps", "overspeed_slow", "overspeed_fast", "stop_fast", "other_joint", "scan",
              "scan_seven", "scan_conflict", "scan_single", "new_motor", "six_run", "peer_silent", "peer_enabled",
-             "peer_emergency", "peer_restart", "peer_stopped", "sync_run", "sync_stop", "sync_missing", "sync_six", "sync_peer", "sync_watchdog", "sync_settle", "sync_moving", "sync_settle_timeout", "sync_large")
+             "peer_emergency", "peer_restart", "peer_stopped", "sync_run", "sync_stop", "sync_missing", "sync_six", "sync_peer", "sync_watchdog", "sync_settle", "sync_moving", "sync_settle_timeout", "sync_large", "sync_watchdog_retained", "sync_unknown_alarm", "sync_final_settle", "sync_final_timeout", "sync_repeat")
 
 
 @pytest.fixture(scope="module")

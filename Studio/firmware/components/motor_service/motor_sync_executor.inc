@@ -42,7 +42,14 @@ static const char *sync_observe_other(const CanFrame *f)
     } else if(base==0x080U) error="SYNC_EMERGENCY";
     else if((base==0x180U || base==0x280U || base==0x480U) && f->dlc==6) {
         uint16_t sw=f->data[4]|((uint16_t)f->data[5]<<8);
-        if(!axis->armed && (sw&0x3fU)==0x37U) error="SYNC_UNEXPECTED_ENABLE";
+        /* A stopped watchdog can retain an operation-enabled statusword.
+         * During the isolated entry audit only, inspect that documented
+         * signature via SDO before classifying it. Once qualified, never
+         * ignore an unexpected enabled report. */
+        bool watchdog_audit=sync_run.state==MODE_READY && !sync_run.heartbeat &&
+            axis->obs.nmt==4 && !sync_run.entry_checked[i];
+        if(!axis->armed && (sw&0x3fU)==0x37U && !watchdog_audit)
+            error="SYNC_UNEXPECTED_ENABLE";
         if(axis->armed && sw!=0x0037 && sw!=0x0437) error="SYNC_AXIS_STATUS";
     } else if(base!=0x380U || (f->dlc!=6 && f->dlc!=8)) error="SYNC_UNEXPECTED_FRAME";
     /* During terminal cleanup keep routing correlated SDO replies even if a
@@ -113,7 +120,7 @@ const char *motor_service_sync_prepare(void)
     sync_run.state=MODE_READY; /* Preparing */
     sync_run.reason="PREPARING";
     sync_run.index=sync_run.prepared=0;
-    sync_run.total=(sync_run.duration+2*studio_mode7_profile.hold_ms)/2;
+    sync_run.planned_total=sync_run.total=(sync_run.duration+2*studio_mode7_profile.hold_ms)/2;
     sync_run.lease=now()+3000000;
     atomic_store(&stop_requested,false);
     sync_select(0);
@@ -163,11 +170,23 @@ static Mode7HoldEvidence sync_hold[MOTOR_BUS_MAX_NODES];
 static bool sync_guard(void *ctx)
 {
     (void)ctx;
-    if(lock_reason || sync_run.peer_error || peer_check() ||
-        !platform.transport_clean() || atomic_load(&stop_requested) || now()>sync_run.lease)
+    const char *e=lock_reason?lock_reason:sync_run.peer_error?sync_run.peer_error:peer_check();
+    uint8_t node=0;
+    if(!e && !platform.transport_clean()) e="CAN_BACKEND";
+    if(!e && atomic_load(&stop_requested)) e="STOP_REQUESTED";
+    if(!e && now()>sync_run.lease) e="HOST_LEASE";
+    if(!e) for(unsigned i=0;i<sync_run.count;++i) {
+        if(!fresh(&sync_run.axes[i].obs)) e="HEARTBEAT_STALE";
+        else if(sync_run.axes[i].obs.nmt!=5) e="NMT_NOT_OPERATIONAL";
+        if(e) { node=sync_run.axes[i].obs.node; break; }
+    }
+    if(e) {
+        if(!sync_run.guard_reason) {
+            sync_run.guard_reason=e;
+            sync_run.guard_node=node;
+        }
         return false;
-    for(unsigned i=0;i<sync_run.count;++i)
-        if(!fresh(&sync_run.axes[i].obs) || sync_run.axes[i].obs.nmt!=5) return false;
+    }
     return true;
 }
 static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
@@ -189,7 +208,7 @@ static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
             uint32_t raw=mode7_le32(f->data+4);
             int32_t speed=raw<=65535?signed16(raw):signed32(raw);
             if(distance(speed,0)>MOTION_MAX_RAW_VELOCITY) return false;
-            unsigned hold_start=sync_run.total-studio_mode7_profile.hold_ms/2;
+            unsigned hold_start=sync_run.planned_total-studio_mode7_profile.hold_ms/2;
             if(sync_run.stream.cycles>=hold_start) {
                 int64_t begin=sync_run.release-(int64_t)(sync_run.stream.cycles-hold_start)*MOTION_CYCLE_US;
                 if((int64_t)ts>=begin) mode7_hold_observe(&sync_hold[i],(int64_t)ts,
@@ -203,9 +222,12 @@ static bool sync_feedback(void *ctx,unsigned i,int32_t actual,uint16_t sw,uint64
 {
     (void)ctx;(void)sw;(void)ts;
     int64_t travel=distance(actual,sync_run.axes[i].reference);
-    bool hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/2 ||
-              sync_run.stream.cycles>=sync_run.total-MOTION_HOLD_FINAL_CYCLES;
-    return travel<=motion_group_travel_limit(sync_run.offsets[i]) && (!hold || travel<=MOTION_HOLD_COUNTS) &&
+    /* Initial hold must remain stationary. At the final hold, require
+     * strict rest for COMPLETE, not as an immediate abort before settling.
+     * Tracking and excursion supervision remain active on every cycle. */
+    bool initial_hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/2;
+    return travel<=motion_group_travel_limit(sync_run.offsets[i]) &&
+        (!initial_hold || travel<=MOTION_HOLD_COUNTS) &&
         distance(actual,sync_run.stream.axes[i].applied_target)<=MOTION_TRACKING_COUNTS;
 }
 static uint64_t sync_now(void *ctx) { (void)ctx; return (uint64_t)now(); }
@@ -293,6 +315,10 @@ static void sync_finish(const char *reason,bool stopped)
         }
         fflush(stdout);
     }
+    if(sync_run.guard_reason) {
+        printf("SYNC_GUARD_DIAG,node=%u,reason=%s\n",(unsigned)sync_run.guard_node,sync_run.guard_reason);
+        fflush(stdout);
+    }
     if(sync_run.stream.faulted) platform.report_transport();
     /* Preserve the existing pending-target rule: never restore a PDO mapping
      * or re-arm if a group cycle was interrupted before confirmed SYNC. */
@@ -303,9 +329,9 @@ static void sync_finish(const char *reason,bool stopped)
             if(!test.m7_configured || test.armed) continue;
             const char *e=mode_sample();
             if(!e) {
-                int32_t anchor=stopped?signed32(test.status.position):test.reference;
+                int32_t anchor=(stopped || reason)?signed32(test.status.position):test.reference;
                 if(distance(anchor,test.reference)>motion_group_travel_limit(sync_run.offsets[i])) e="MODE7_TRAVEL";
-                else if(stopped || !sync_run.disabled_at[i])
+                else if(stopped || reason || !sync_run.disabled_at[i])
                     e=mode7_stationary(anchor,false,false);
                 else {
                     m7_terminal.disable_verified_us=sync_run.disabled_at[i];
@@ -369,8 +395,10 @@ static void sync_tick(void)
                     sync_finish("HEARTBEAT_MISSING",false); return;
                 }
             /* Node 127 heartbeat is broadcast. Qualify every selected
-             * entry before the first initialization can restore it. This
-             * uses the existing lifecycle predicates, not new joint limits. */
+             * entry before any heartbeat can restore the watchdog. Known
+             * retained watchdog-enable signatures may use the existing
+             * isolated disable-and-readback route, never a blind reset. */
+            bool needs_disable[MOTOR_BUS_MAX_NODES]={0};
             for(unsigned j=0;j<sync_run.count;++j) {
                 sync_select(j);
                 MotorInitReport entry={0};
@@ -378,15 +406,49 @@ static void sync_tick(void)
                 open_isolated_recovery(&test.obs,45000000LL);
                 e=motor_lifecycle_snapshot(&io,&entry);
                 close_isolated_recovery(&test.obs,e);
+                bool confirmed=test.settings.pending_clearance_confirmed==1;
                 if(!e && !motor_supply_matches(test.settings.nominal_voltage,entry.voltage))
                     e="INIT_SUPPLY_PROFILE_MISMATCH";
-                if(!e) e=motor_lifecycle_entry_reason(&entry,test.obs.node,
-                    test.settings.pending_clearance_confirmed==1);
-                if(!e && motor_lifecycle_classify(&entry,test.obs.node,
-                    test.settings.pending_clearance_confirmed==1)==ENTRY_BLOCKED)
-                    e="INIT_UNQUALIFIED_ENTRY";
-                if(e || sync_run.peer_error || peer_check()) {
-                    sync_finish(e?e:sync_run.peer_error?sync_run.peer_error:peer_check(),false);return;
+                if(!e) {
+                    e=motor_lifecycle_initialization_reason(&entry,test.obs.node,confirmed);
+                    if(e && confirmed && motor_lifecycle_fault_disable_eligible(&entry,test.obs.node)) {
+                        needs_disable[j]=true;
+                        e=NULL;
+                    }
+                }
+                test.status.statusword=entry.sw;
+                test.status.position=entry.position;
+                test.status.velocity=entry.velocity;
+                const char *why=e?e:sync_run.peer_error?sync_run.peer_error:peer_check();
+                report_init_entry("SYNC_ENTRY",test.obs.node,&entry,
+                    why?why:needs_disable[j]?"WATCHDOG_DISABLE_REQUIRED":"QUALIFIED");
+                if(why) { sync_finish(why,false); return; }
+                sync_run.entry_checked[j]=!needs_disable[j];
+                if(atomic_load(&stop_requested)) { sync_finish(NULL,true);return; }
+            }
+            /* All other axes are qualified. No controller heartbeat, target,
+             * mode or SYNC command is sent until each candidate proves
+             * disabled using the common watchdog fault-disable procedure. */
+            for(unsigned j=0;j<sync_run.count;++j) if(needs_disable[j]) {
+                sync_select(j);
+                MotorInitReport entry={0};
+                MotorInitIo io={.context=&test.obs,.read=init_read,.disable=init_disable,
+                                .pause=init_pause,.nmt=init_nmt};
+                test.obs.initialization_changed=false;
+                open_isolated_recovery(&test.obs,45000000LL);
+                e=motor_lifecycle_fault_disable(&io,test.obs.node,&entry);
+                close_isolated_recovery(&test.obs,e);
+                if(!e) e=motor_lifecycle_initialization_reason(&entry,test.obs.node,true);
+                report_init_entry("SYNC_WATCHDOG_DISABLE",test.obs.node,&entry,e?e:"REGISTER_VERIFIED");
+                if(e) {
+                    if(test.obs.initialization_changed) lock(e);
+                    sync_finish(e,false);return;
+                }
+                sync_run.entry_checked[j]=true;
+                sync_run.disabled[j]=true;
+                test.status.statusword=entry.sw;
+                if(sync_run.peer_error || peer_check()) {
+                    sync_finish(sync_run.peer_error?sync_run.peer_error:peer_check(),false);return;
                 }
                 if(atomic_load(&stop_requested)) { sync_finish(NULL,true);return; }
             }
@@ -466,9 +528,20 @@ static void sync_tick(void)
         sync_finish(stop && !sync_run.stream.pending?NULL:e,stop); return;
     }
     sync_run.release+=MOTION_CYCLE_US;
-    if(sync_run.stream.cycles==sync_run.total) {
+    if(sync_run.stream.cycles>=sync_run.planned_total) {
+        bool settled=true;
+        int64_t check_us=now();
         for(unsigned i=0;i<sync_run.count;++i)
-            if(!mode7_hold_ready(&sync_hold[i],now())) e="MODE7_PRE_DISABLE_STATIONARY";
-        sync_finish(e,false);
+            if(!mode7_hold_ready(&sync_hold[i],check_us)) settled=false;
+        if(settled) {
+            sync_run.total=sync_run.stream.cycles;
+            sync_finish(NULL,false);
+        } else if(sync_run.stream.cycles==sync_run.planned_total) {
+            /* Continue the zero-offset hold for the existing Mode 7
+             * stationary-check budget. No additional travel is commanded. */
+            sync_run.total=sync_run.planned_total+(uint32_t)(M7_STATIONARY_TIMEOUT_US/MOTION_CYCLE_US);
+            sync_run.reason="SETTLING";
+        } else if(sync_run.stream.cycles>=sync_run.total)
+            sync_finish("MODE7_PRE_DISABLE_STATIONARY",false);
     }
 }

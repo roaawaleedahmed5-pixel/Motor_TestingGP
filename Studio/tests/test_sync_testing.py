@@ -120,6 +120,7 @@ def test_angle_conversion_and_duration():
     p = SyncProfile.from_degrees((2, 3, 4), (360, -360, 90), 4000)
     assert p.offsets == (32768*101, -32768*101, 32768*9//4)
     assert p.minimum_duration == 303000
+    assert p.automatic_duration == 333300
     assert p.at(2000) == p.offsets
     assert counts_to_degrees(2, p.offsets[0]) == 360
     assert degrees_to_counts(4, -360) == -32768*9
@@ -130,3 +131,31 @@ def test_large_angle_wire_and_reference():
     from robot_studio.modules.sync_testing.service import parse_sync_status
     r = parse_sync_status("STUDIO,3,9,SYNC_STATE,3,2,2,100,152300,2,183836500,183836499,1079,1,0,NONE,183836400", 9)
     assert r.reference == 183836400 and r.target-r.reference == 100
+
+def test_automatic_duration_from_joint_angles():
+    qt = pytest.importorskip("PySide6.QtWidgets")
+    from robot_studio.modules.sync_testing.view import SyncTestingView
+    app = qt.QApplication.instance() or qt.QApplication([])
+    view = SyncTestingView()
+    try:
+        view.set_context(True, True, live=True)
+        view.set_motors(((2,4),(3,4)))
+        for row in (0,1):
+            view.table.cellWidget(row,0).setChecked(True)
+            view.table.cellWidget(row,4).setValue(360)
+        assert view.auto_duration.isChecked()
+        assert view.duration.value()==333300 and not view.duration.isEnabled()
+        submitted=[]
+        view.prepare_requested.connect(submitted.append)
+        view.prepare.click()
+        assert submitted[0].duration_ms==333300
+        assert submitted[0].offsets==(3309568,3309568)
+        assert view.samples.item(4,1).text()=="360.00"
+        view.auto_duration.setChecked(False)
+        assert view.duration.isEnabled()
+        view.duration.setValue(400000)
+        view.prepare.click()
+        assert submitted[-1].duration_ms==400000
+    finally:
+        view.close()
+        app.processEvents()

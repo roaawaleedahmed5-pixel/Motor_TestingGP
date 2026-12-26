@@ -34,10 +34,11 @@ configuration is in motor_config.py, with optional measured counts per
 output revolution. The default input range is ±360° relative to the starting
 position; this is not a declaration of mechanical clearance.
 
-Fit duration calculates the minimum nominal round trip for the existing
+Auto duration calculates the nominal round trip for the existing
 60 motor RPM Mode 7 feedback supervision (peak smoothstep speed is 1.5×
-average). A 360° excursion on the 101:1 joint requires approximately 303 s
-round trip plus holds at that threshold; this is not a hardware qualification.
+average), then adds 10% time margin. A 360° excursion on the 101:1 joint
+has a nominal minimum of 303 s and automatic duration of 333.3 s plus holds;
+this is not a hardware qualification. Uncheck Auto duration for manual timing.
 The preview shows the two movement legs and returns to zero degrees.
 The firmware captures each actual reference during preparation. Live angles
 are relative to that reference; raw positions remain in tooltips and UART
@@ -79,3 +80,20 @@ timing, and peer/transport state after group disable attempts. For a
 MODE7_PRE_DISABLE_STATIONARY failure, SYNC_HOLD_DIAG reports per-node
 terminal feedback evidence. This instrumentation diagnoses the faults;
 it is not a workaround or proof that the physical TPDO timeout is fixed.
+
+Group entry audit emits SYNC_ENTRY with the existing register snapshot and
+the exact node/reason. When independent pending-demand clearance has been
+confirmed, a specifically recognized retained watchdog operation-enabled
+signature can take the shared isolated fault-disable/readback route
+(SYNC_WATCHDOG_DISABLE) before restoring any controller heartbeat. Unknown
+alarms or unqualified states are not repaired by assumption. All selected
+entries are checked before performing that disable recovery.
+
+If the normal final hold has valid correlated feedback but has not settled,
+the group continues commanding the final reference for up to the existing
+1200 ms stationary-check budget. Completion still requires the original
+strict velocity/position evidence. Tracking, transport and peer supervision
+remain active. Timeout remains a fault followed by group disable. A local
+guard failure also emits SYNC_GUARD_DIAG after disable attempts. This does
+not relax the pending-target recovery rule or fix unobserved physical CAN
+errors.

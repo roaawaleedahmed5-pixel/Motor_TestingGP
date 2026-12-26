@@ -10,6 +10,8 @@ MODE7_DURATION_STEP_MS = 4
 MODE7_HOLD_MS = 800
 # Existing Mode 7 velocity supervision, expressed in motor-shaft RPM.
 MODE7_MOTOR_RPM = 60
+# Automatic timing reserves 10% extra duration against the existing speed threshold.
+MODE7_DURATION_MARGIN = 1.10
 
 def counts_per_output_rev(node):
     config = MOTOR_CONFIG[node]
@@ -25,13 +27,13 @@ def counts_to_degrees(node, counts):
     return counts * 360 * MOTOR_CONFIG[node]["direction"] / counts_per_output_rev(node)
 
 
-def minimum_duration_ms(nodes, offsets):
+def minimum_duration_ms(nodes, offsets, duration_margin=1.0):
     # Cubic smoothstep has 1.5x average peak velocity; there are two legs.
     # Include the existing group speed supervision, not the fixed amplitude.
     duration = max((abs(offset) * 180000 / counts_per_output_rev(node)
                     * MOTOR_CONFIG[node]["gear_ratio"] / MODE7_MOTOR_RPM
                     for node, offset in zip(nodes, offsets)), default=0)
-    return max(MODE7_MIN_ROUND_TRIP_MS, math.ceil(duration / 4) * 4)
+    return max(MODE7_MIN_ROUND_TRIP_MS, math.ceil(duration * duration_margin / MODE7_DURATION_STEP_MS) * MODE7_DURATION_STEP_MS)
 
 
 @dataclass(frozen=True)
@@ -65,6 +67,10 @@ class SyncProfile:
     @property
     def minimum_duration(self):
         return minimum_duration_ms(self.nodes, self.offsets)
+
+    @property
+    def automatic_duration(self):
+        return minimum_duration_ms(self.nodes, self.offsets, MODE7_DURATION_MARGIN)
 
     def at(self, elapsed_ms):
         """Offline smoothstep profile; no motor commands or timing guarantee."""

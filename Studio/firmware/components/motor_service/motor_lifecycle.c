@@ -118,6 +118,17 @@ MotorEntry motor_lifecycle_classify(const MotorInitReport *s,uint8_t expected,bo
     return ENTRY_BLOCKED;
 }
 
+const char *motor_lifecycle_initialization_reason(const MotorInitReport *s,uint8_t expected,bool confirmed)
+{
+    const char *e=motor_lifecycle_entry_reason(s,expected,confirmed);
+    if(e) return e;
+    if(motor_lifecycle_classify(s,expected,confirmed)!=ENTRY_BLOCKED) return NULL;
+    if(s->alarm && s->alarm!=0x0020) return "INIT_MOTOR_ALARM";
+    if(s->nmt==4) return "INIT_WATCHDOG_STATE";
+    if(s->cw==2 && s->cache && !confirmed) return "INIT_PENDING_CLEARANCE_REQUIRED";
+    return "INIT_UNQUALIFIED_ENTRY";
+}
+
 static int64_t signed_position(uint32_t raw)
 {
     return raw <= INT32_MAX ? (int64_t)raw : (int64_t)raw - INT64_C(4294967296);
