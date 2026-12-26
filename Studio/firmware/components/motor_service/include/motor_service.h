@@ -212,7 +212,7 @@ typedef struct {
 } MotorSyncStatus;
 bool motor_service_sync_active(void);
 const char *motor_service_sync_clear(uint32_t duration_ms,uint32_t period_ms);
-const char *motor_service_sync_axis(uint8_t node, int32_t offset, const MotorInitSettings *settings);
+const char *motor_service_sync_axis(uint8_t node, int32_t offset, const MotorInitSettings *settings, uint32_t max_rpm);
 const char *motor_service_sync_prepare(void);
 const char *motor_service_sync_start(void);
 const char *motor_service_sync_stop(void);

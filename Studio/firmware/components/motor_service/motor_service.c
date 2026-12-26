@@ -69,6 +69,7 @@ static MotorTest *current_test=&single_test;
 static struct {
     MotorTest axes[MOTOR_BUS_MAX_NODES];
     int32_t offsets[MOTOR_BUS_MAX_NODES];
+    uint32_t max_rpm[MOTOR_BUS_MAX_NODES];
     StudioSyncGroup stream;
     unsigned count, index;
     uint32_t duration, total, planned_total, period_ms, period_us, sync_slot_us;

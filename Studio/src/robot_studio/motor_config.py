@@ -8,10 +8,10 @@ Verify model assignment and effective command/feedback scaling on the bench.
 ENCODER_COUNTS_PER_MOTOR_REV = 32768
 
 MOTOR_CONFIG = {
-    1: {"voltage": 36, "max_rpm": 1500, "gear_ratio": 101, "direction": 1, "max_test_angle_deg": 360},
-    2: {"voltage": 36, "max_rpm": 1500, "gear_ratio": 101, "direction": 1, "max_test_angle_deg": 360},
-    3: {"voltage": 36, "max_rpm": 1500, "gear_ratio": 101, "direction": 1, "max_test_angle_deg": 360},
-    4: {"voltage": 24, "max_rpm": 1500, "gear_ratio": 9, "direction": 1, "max_test_angle_deg": 360},
-    5: {"voltage": 24, "max_rpm": 1500, "gear_ratio": 9, "direction": 1, "max_test_angle_deg": 360},
-    6: {"voltage": 24, "max_rpm": 1500, "gear_ratio": 9, "direction": 1, "max_test_angle_deg": 360},
+    1: {"voltage": 36, "max_rpm": 1500, "gear_ratio": 101},
+    2: {"voltage": 36, "max_rpm": 1500, "gear_ratio": 101},
+    3: {"voltage": 36, "max_rpm": 1500, "gear_ratio": 101},
+    4: {"voltage": 24, "max_rpm": 1500, "gear_ratio": 9},
+    5: {"voltage": 24, "max_rpm": 1500, "gear_ratio": 9},
+    6: {"voltage": 24, "max_rpm": 1500, "gear_ratio": 9},
 }

@@ -7,7 +7,7 @@ from PySide6.QtWidgets import (
 from ...motor_config import MOTOR_CONFIG
 from .service import (SyncProfile, counts_to_degrees, MODE7_MIN_ROUND_TRIP_MS,
                       MODE7_MAX_ROUND_TRIP_MS, MODE7_DURATION_STEP_MS, MODE7_HOLD_MS,
-                      MODE7_MOTOR_RPM, MODE7_PERIODS_MS, MODE7_DEFAULT_PERIOD_MS)
+                      MODE7_DEFAULT_RPM, MODE7_PERIODS_MS, MODE7_DEFAULT_PERIOD_MS)
 
 
 class SyncTestingView(QWidget):
@@ -62,10 +62,16 @@ class SyncTestingView(QWidget):
             self.period.addItem(f"{ms} ms ({1000//ms} Hz)", ms)
         self.period.setCurrentIndex(self.period.findData(MODE7_DEFAULT_PERIOD_MS))
         timing.addWidget(self.period)
+        timing.addWidget(QLabel("Desired rotor RPM"))
+        self.speed = QSpinBox()
+        self.speed.setRange(1, max(c["max_rpm"] for c in MOTOR_CONFIG.values()))
+        self.speed.setValue(MODE7_DEFAULT_RPM)
+        timing.addWidget(self.speed)
+        self.speed.valueChanged.connect(self._angle_changed)
         timing.addStretch()
         layout.addLayout(timing)
         self.period.currentIndexChanged.connect(self._period_changed)
-        self.status_note=QLabel(f"Joint angle from starting position; returns to start. Existing Mode 7 {MODE7_MOTOR_RPM} motor RPM supervision; {MODE7_HOLD_MS} ms holds. Auto duration includes 10% time margin.")
+        self.status_note=QLabel(f"Joint angle from starting position; returns to start. User-selected rotor speed; {MODE7_HOLD_MS} ms holds. Auto duration includes 10% time margin.")
         self.status_note.setWordWrap(True)
         layout.addWidget(self.status_note)
         actions=QHBoxLayout()
@@ -103,7 +109,7 @@ class SyncTestingView(QWidget):
             selected = QCheckBox()
             selected.setEnabled(config is not None)
             offset = QDoubleSpinBox()
-            limit = config["max_test_angle_deg"] if config else 0
+            limit = (2**31-1) * 360 / (32768 * config["gear_ratio"]) if config else 0
             offset.setRange(-limit, limit)
             offset.setDecimals(2)
             offset.setSingleStep(1)
@@ -149,6 +155,7 @@ class SyncTestingView(QWidget):
             box.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
             offset.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
         self.period.setEnabled(not self.active and not self._busy)
+        self.speed.setEnabled(not self.active and not self._busy)
         self.auto_duration.setEnabled(not self.active and not self._busy)
         self.duration.setEnabled(not self.active and not self._busy and not self.auto_duration.isChecked())
         self.preview.setEnabled(not self.active and not self._busy and len([r for r in self._rows if r[0] in MOTOR_CONFIG])>=2)
@@ -156,7 +163,7 @@ class SyncTestingView(QWidget):
     def _profile(self):
         chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
         return SyncProfile.from_degrees(tuple(n for n, _ in chosen), tuple(v for _, v in chosen),
-                                        self.duration.value(), self.period.currentData())
+                                        self.duration.value(), self.period.currentData(), self.speed.value())
 
     def _period_changed(self, *_):
         step = 2 * self.period.currentData()
@@ -180,7 +187,7 @@ class SyncTestingView(QWidget):
         if self.auto_duration.isChecked():
             try:
                 profile = SyncProfile.from_degrees(tuple(n for n,_ in chosen), tuple(v for _,v in chosen),
-                                                   MODE7_MIN_ROUND_TRIP_MS, self.period.currentData())
+                                                   MODE7_MIN_ROUND_TRIP_MS, self.period.currentData(), self.speed.value())
                 self.duration.setValue(profile.automatic_duration)
             except ValueError as exc:
                 self.status.setText(str(exc))
@@ -194,7 +201,7 @@ class SyncTestingView(QWidget):
             profile=self._profile()
             if profile.duration_ms < profile.minimum_duration:
                 raise ValueError(f"Use at least {profile.minimum_duration} ms for the selected angles "
-                                 "with existing Mode 7 speed supervision, or select Auto duration.")
+                                 "with the selected trajectory speed, or select Auto duration.")
         except ValueError as exc:
             self.status.setText(str(exc))
             return

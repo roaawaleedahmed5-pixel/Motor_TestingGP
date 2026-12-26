@@ -80,7 +80,8 @@ def test_sync_wire_and_per_motor_configuration():
     assert sent[-1] == "SYNC_PREPARE,4294967295"
     for node, offset, command in zip(profile.nodes, profile.offsets, sent[1:-1]):
         assert command.startswith(f"SYNC_ADD,4294967295,{node},{offset},{MOTOR_CONFIG[node]['voltage']},")
-        assert len(command) < 64
+        assert command.endswith(f",{MOTOR_CONFIG[node]['max_rpm']}")
+        assert len(command) < 80
     result = parse_sync_status("STUDIO,3,9,SYNC_STATE,3,2,2,10,2800,4,-100,123,1079,1,0,NONE", 9)
     assert result.target == -100 and result.actual == 123 and result.feedback_valid
     with pytest.raises(ProtocolError):
@@ -119,13 +120,13 @@ def test_live_group_controls():
 def test_angle_conversion_and_duration():
     p = SyncProfile.from_degrees((2, 3, 4), (360, -360, 90), 4000)
     assert p.offsets == (32768*101, -32768*101, 32768*9//4)
-    assert p.minimum_duration == 303000
-    assert p.automatic_duration == 333300
+    assert p.minimum_duration == 30300
+    assert p.automatic_duration == 33332
     assert p.at(2000) == p.offsets
     assert counts_to_degrees(2, p.offsets[0]) == 360
     assert degrees_to_counts(4, -360) == -32768*9
-    with pytest.raises(ValueError):
-        SyncProfile.from_degrees((2,3), (361,0), 4000)
+    multi = SyncProfile.from_degrees((2,3), (720,-720), 70000)
+    assert multi.offsets == (2*32768*101,-2*32768*101)
 
 def test_large_angle_wire_and_reference():
     from robot_studio.modules.sync_testing.service import parse_sync_status
@@ -144,17 +145,17 @@ def test_automatic_duration_from_joint_angles():
             view.table.cellWidget(row,0).setChecked(True)
             view.table.cellWidget(row,4).setValue(360)
         assert view.auto_duration.isChecked()
-        assert view.duration.value()==333300 and not view.duration.isEnabled()
+        assert view.duration.value()==33332 and not view.duration.isEnabled()
         submitted=[]
         view.prepare_requested.connect(submitted.append)
         view.prepare.click()
-        assert submitted[0].duration_ms==333300 and submitted[0].period_ms==2
+        assert submitted[0].duration_ms==33332 and submitted[0].period_ms==2
         assert submitted[0].offsets==(3309568,3309568)
         assert view.samples.item(4,1).text()=="360.00"
         view.period.setCurrentIndex(view.period.findData(4))
-        assert view.duration.value()==333304
+        assert view.duration.value()==33336
         view.prepare.click()
-        assert submitted[-1].period_ms==4 and submitted[-1].duration_ms==333304
+        assert submitted[-1].period_ms==4 and submitted[-1].duration_ms==33336
         view.auto_duration.setChecked(False)
         assert view.duration.isEnabled()
         view.duration.setValue(400000)
@@ -171,8 +172,8 @@ def test_period_validation_and_wire():
         SyncProfile((2,3),(0,0),4000,3)
     with pytest.raises(ValueError):
         SyncProfile((2,3),(0,0),4004,4)
-    p = SyncProfile.from_degrees((2,3),(360,360),333304,4)
-    assert p.automatic_duration==333304
+    p = SyncProfile.from_degrees((2,3),(360,360),33336,4)
+    assert p.automatic_duration==33336
     assert p.at(p.duration_ms/2)==p.offsets
     sent=[]
     class Connection:
@@ -180,4 +181,4 @@ def test_period_validation_and_wire():
             sent.append(command(7))
     for request in SyncTestingService(Connection()).prepare_requests(p,MotorSettings(),True):
         request()
-    assert sent[0]=="SYNC_CLEAR,7,333304,4"
+    assert sent[0]=="SYNC_CLEAR,7,33336,4"

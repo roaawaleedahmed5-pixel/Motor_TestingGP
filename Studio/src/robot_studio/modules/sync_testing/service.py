@@ -11,7 +11,7 @@ MODE7_DEFAULT_PERIOD_MS = 2
 MODE7_DURATION_STEP_MS = 4
 MODE7_HOLD_MS = 800
 # Existing Mode 7 velocity supervision, expressed in motor-shaft RPM.
-MODE7_MOTOR_RPM = 60
+MODE7_DEFAULT_RPM = 600
 # Automatic timing reserves 10% extra duration against the existing speed threshold.
 MODE7_DURATION_MARGIN = 1.10
 
@@ -22,18 +22,18 @@ def counts_per_output_rev(node):
 
 
 def degrees_to_counts(node, degrees):
-    return round(degrees * counts_per_output_rev(node) * MOTOR_CONFIG[node]["direction"] / 360)
+    return round(degrees * counts_per_output_rev(node) / 360)
 
 
 def counts_to_degrees(node, counts):
-    return counts * 360 * MOTOR_CONFIG[node]["direction"] / counts_per_output_rev(node)
+    return counts * 360 / counts_per_output_rev(node)
 
 
-def minimum_duration_ms(nodes, offsets, duration_margin=1.0, period_ms=2):
+def minimum_duration_ms(nodes, offsets, duration_margin=1.0, period_ms=2, desired_rpm=MODE7_DEFAULT_RPM):
     # Cubic smoothstep has 1.5x average peak velocity; there are two legs.
     # Include the existing group speed supervision, not the fixed amplitude.
     duration = max((abs(offset) * 180000 / counts_per_output_rev(node)
-                    * MOTOR_CONFIG[node]["gear_ratio"] / MODE7_MOTOR_RPM
+                    * MOTOR_CONFIG[node]["gear_ratio"] / min(desired_rpm, MOTOR_CONFIG[node]["max_rpm"])
                     for node, offset in zip(nodes, offsets)), default=0)
     step = 2 * period_ms
     return max(MODE7_MIN_ROUND_TRIP_MS, math.ceil(duration * duration_margin / step) * step)
@@ -46,6 +46,7 @@ class SyncProfile:
     offsets: tuple[int, ...]
     duration_ms: int
     period_ms: int = 2
+    desired_rpm: int = MODE7_DEFAULT_RPM
 
     def __post_init__(self):
         if not 2 <= len(self.nodes) <= len(MOTOR_CONFIG):
@@ -56,28 +57,30 @@ class SyncProfile:
             raise ValueError("Provide one signed encoder-count offset per motor")
         if type(self.period_ms) is not int or self.period_ms not in MODE7_PERIODS_MS:
             raise ValueError("Select a 2 ms or 4 ms synchronization period")
+        if not 0 < self.desired_rpm <= min(MOTOR_CONFIG[n]["max_rpm"] for n in self.nodes):
+            raise ValueError("Desired RPM must be within selected motor ratings")
         step = 2 * self.period_ms
         if (type(self.duration_ms) is not int or not MODE7_MIN_ROUND_TRIP_MS <= self.duration_ms <= MODE7_MAX_ROUND_TRIP_MS
                 or self.duration_ms % step):
             raise ValueError(f"Use a round-trip duration of at least 4000 ms in {step} ms increments")
 
     @classmethod
-    def from_degrees(cls, nodes, degrees, duration_ms, period_ms=2):
+    def from_degrees(cls, nodes, degrees, duration_ms, period_ms=2, desired_rpm=MODE7_DEFAULT_RPM):
         nodes, degrees = tuple(nodes), tuple(degrees)
         if len(nodes) != len(degrees) or any(n not in MOTOR_CONFIG for n in nodes):
             raise ValueError("Select configured motors and supply their output angles")
-        if any(not math.isfinite(a) or abs(a) > MOTOR_CONFIG[n]["max_test_angle_deg"]
+        if any(not math.isfinite(a)
                for n, a in zip(nodes, degrees)):
-            raise ValueError("Angle is outside the configured joint range")
-        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms, period_ms)
+            raise ValueError("Angle must be finite")
+        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms, period_ms, desired_rpm)
 
     @property
     def minimum_duration(self):
-        return minimum_duration_ms(self.nodes, self.offsets, period_ms=self.period_ms)
+        return minimum_duration_ms(self.nodes, self.offsets, period_ms=self.period_ms, desired_rpm=self.desired_rpm)
 
     @property
     def automatic_duration(self):
-        return minimum_duration_ms(self.nodes, self.offsets, MODE7_DURATION_MARGIN, self.period_ms)
+        return minimum_duration_ms(self.nodes, self.offsets, MODE7_DURATION_MARGIN, self.period_ms, self.desired_rpm)
 
     def at(self, elapsed_ms):
         """Offline smoothstep profile; no motor commands or timing guarantee."""
@@ -143,7 +146,7 @@ class SyncTestingService:
         from dataclasses import replace
         def add(node, offset):
             axis = replace(settings, nominal_voltage=MOTOR_CONFIG[node]["voltage"])
-            fields = (node, offset, axis.nominal_voltage, *axis.values(), int(confirmed))
+            fields = (node, offset, axis.nominal_voltage, *axis.values(), int(confirmed), MOTOR_CONFIG[node]["max_rpm"])
             return lambda: self.request("ADD", *fields)
         return [lambda: self.request("CLEAR", profile.duration_ms, profile.period_ms),
                 *(add(node, offset) for node, offset in zip(profile.nodes, profile.offsets)),

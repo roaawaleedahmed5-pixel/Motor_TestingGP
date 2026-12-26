@@ -93,10 +93,10 @@ const char *motor_service_sync_clear(uint32_t duration,uint32_t period_ms)
     fflush(stdout);
     return NULL;
 }
-const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings)
+const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings,uint32_t max_rpm)
 {
     if(sync_run.active) return "MODE_RUNNING";
-    if(!sync_run.duration || !settings || sync_run.count>=MOTOR_BUS_MAX_NODES ||
+    if(!sync_run.duration || !settings || !max_rpm || max_rpm>INT32_MAX/10U || sync_run.count>=MOTOR_BUS_MAX_NODES ||
        sync_index(node)>=0) return "SYNC_ARGUMENT";
     /* Signed position arithmetic must fit even with the tracking reserve.
      * The actual reference is checked during preparation. */
@@ -111,6 +111,7 @@ const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitS
         .nmt=bus.nodes[b].nmt,.heartbeats=bus.nodes[b].heartbeats,.last_heartbeat=bus.nodes[b].last};
     sync_run.axes[i].settings=*settings;
     sync_run.offsets[i]=offset;
+    sync_run.max_rpm[i]=max_rpm;
     return NULL;
 }
 const char *motor_service_sync_prepare(void)
@@ -214,7 +215,7 @@ static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
             if(f->dlc!=8) return false;
             uint32_t raw=mode7_le32(f->data+4);
             int32_t speed=raw<=65535?signed16(raw):signed32(raw);
-            if(distance(speed,0)>MOTION_MAX_RAW_VELOCITY) return false;
+            if(distance(speed,0)>sync_run.max_rpm[i]*10U) return false;
             unsigned hold_start=sync_run.planned_total-studio_mode7_profile.hold_ms/sync_run.period_ms;
             if(sync_run.stream.cycles>=hold_start) {
                 int64_t begin=sync_run.release-(int64_t)(sync_run.stream.cycles-hold_start)*sync_run.period_us;

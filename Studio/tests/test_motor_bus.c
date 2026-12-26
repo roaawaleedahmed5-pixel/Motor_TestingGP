@@ -330,7 +330,7 @@ int main(int argc,char **argv)
             .profile_velocity=100,.profile_acceleration=1000,.nominal_voltage=24,.pending_clearance_confirmed=1};
         for(unsigned i=0;i<expected_group;++i) {
             settings.nominal_voltage=motors[i].node<=3?36:24;
-            same(motor_service_sync_axis(motors[i].node,large?3309568:(i%2?-2000:1000),&settings),NULL);
+            same(motor_service_sync_axis(motors[i].node,large?3309568:(i%2?-2000:1000),&settings,1500),NULL);
         }
         if(!strcmp(scenario,"sync_settle")) motors[1].velocity_noise_case=1;
         if(!strcmp(scenario,"sync_moving")) motors[1].velocity_noise_case=2;
@@ -410,7 +410,7 @@ int main(int argc,char **argv)
             sync_count=rpdo_count=0;
             same(motor_service_sync_clear(4000,2),NULL);
             for(unsigned i=0;i<expected_group;++i)
-                same(motor_service_sync_axis(motors[i].node,2000,&settings),NULL);
+                same(motor_service_sync_axis(motors[i].node,2000,&settings,1500),NULL);
             same(motor_service_sync_prepare(),NULL);
             for(unsigned i=0;i<10;++i) {
                 motor_service_idle();motor_service_sync_status(0,&status);
