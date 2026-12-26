@@ -30,8 +30,8 @@ static const char *fail(StudioSyncGroup *g, const char *reason)
 
 /* Preserve the original terminal reason while exposing exactly where
  * correlation stopped. The owner reports the record after group disable. */
-static const char *tpdo_timeout(StudioSyncGroup *g,const StudioSyncIo *io,
-    unsigned axis,const char *detail,uint64_t done,uint64_t deadline,
+static const char *tpdo_failure(StudioSyncGroup *g,const StudioSyncIo *io,
+    unsigned axis,const char *reason,const char *detail,uint64_t done,uint64_t deadline,
     unsigned remaining,int rc,uint64_t rx,uint16_t id)
 {
     g->fault_node=g->axes[axis].node;
@@ -43,7 +43,7 @@ static const char *tpdo_timeout(StudioSyncGroup *g,const StudioSyncIo *io,
     g->fault_rx_id=id;
     g->fault_rx_result=rc;
     g->fault_rx_remaining=remaining;
-    return fail(g,"SYNC_TPDO_TIMEOUT");
+    return fail(g,reason);
 }
 
 static bool tpdo4(uint16_t id) { return id > 0x480U && id <= 0x4ffU; }
@@ -82,45 +82,64 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
     if (g->faulted || g->pending) return "SYNC_GROUP_LATCHED";
     const CanBackendConfirmedCycle *t = io->transport;
     unsigned remaining = RX_LIMIT;
-    if (!drain(io, &remaining, deadline)) return fail(g, "SYNC_PREFLIGHT");
+    uint64_t staging=io->staging_deadline_us ? io->staging_deadline_us : deadline;
+    if(staging>deadline) return fail(g,"SYNC_ARGUMENT");
+    g->stage="PREFLIGHT"; g->exchange_node=0; g->tx_confirmed=false;
+    if (!drain(io, &remaining, staging)) return fail(g, "SYNC_PREFLIGHT");
 
     AvatarMFeedback feedback[STUDIO_SYNC_MAX_AXES] = {0};
     uint64_t stamps[STUDIO_SYNC_MAX_AXES] = {0};
     for (unsigned i = 0; i < count; ++i) {
         CanFrame f = {0};
         uint64_t before = t->now_us(io->context), done = 0;
-        if (before >= deadline || !io->guard(io->context) ||
+        g->stage="RPDO"; g->exchange_node=g->axes[i].node;
+        g->tx_confirmed=false; g->last_tx_done_us=0;
+        if (before >= staging || !io->guard(io->context) ||
             !avatar_m_build_rpdo4(g->axes[i].node, targets[i], &f))
             return fail(g, "SYNC_RPDO_GUARD");
         g->pending = true;
-        if (t->send_confirmed(io->context, &f, deadline, &done) != CAN_BACKEND_OK ||
-            done < before || done >= deadline || t->now_us(io->context) < done)
+        if (t->send_confirmed(io->context, &f, staging, &done) != CAN_BACKEND_OK ||
+            done < before || done >= staging || t->now_us(io->context) < done)
             return fail(g, "SYNC_RPDO_TX");
+        g->tx_confirmed=true; g->last_tx_done_us=done; g->stage="TPDO";
 
         for (;;) {
             uint64_t rx = 0;
             const char *detail = !remaining ? "RX_BUDGET" :
-                t->now_us(io->context)>=deadline ? "DEADLINE" :
+                t->now_us(io->context)>=staging ? "DEADLINE" :
                 !io->guard(io->context) ? "GUARD" : NULL;
             if(detail)
-                return tpdo_timeout(g,io,i,detail,done,deadline,remaining,-1,0,0);
+                return tpdo_failure(g,io,i,"SYNC_TPDO_TIMEOUT",detail,done,staging,remaining,-1,0,0);
             --remaining;
-            CanBackendResult rc=t->receive_until(io->context,&f,deadline,&rx);
+            CanBackendResult rc=t->receive_until(io->context,&f,staging,&rx);
             if(rc!=CAN_BACKEND_OK) {
                 detail=rc==CAN_BACKEND_ERROR ? "RX_BACKEND" :
                     !io->guard(io->context) ? "GUARD" : "NO_REPLY";
-                return tpdo_timeout(g,io,i,detail,done,deadline,remaining,(int)rc,rx,0);
+                return tpdo_failure(g,io,i,"SYNC_TPDO_TIMEOUT",detail,done,staging,remaining,(int)rc,rx,0);
             }
-            if(rx>=deadline || rx>t->now_us(io->context))
-                return tpdo_timeout(g,io,i,rx>=deadline?"LATE_REPLY":"TIMESTAMP",
-                    done,deadline,remaining,(int)rc,rx,f.id);
+            g->last_rx_id=f.id; g->last_rx_us=rx;
+            if(rx>=staging || rx>t->now_us(io->context))
+                return tpdo_failure(g,io,i,"SYNC_TPDO_TIMEOUT",rx>=staging?"LATE_REPLY":"TIMESTAMP",
+                    done,staging,remaining,(int)rc,rx,f.id);
             if (tpdo4(f.id)) {
-                if (rx <= done || !avatar_m_parse_tpdo4(g->axes[i].node, &f, &feedback[i]) ||
-                    (feedback[i].statusword != 0x0037U && feedback[i].statusword != 0x0437U))
-                    return fail(g, "SYNC_TPDO_CORRELATION");
+                const char *bad=rx<=done ? "STALE_TIMESTAMP" :
+                    f.id!=0x480U+g->axes[i].node ? "WRONG_NODE" :
+                    !avatar_m_parse_tpdo4(g->axes[i].node,&f,&feedback[i]) ? "INVALID_FRAME" :
+                    (feedback[i].statusword!=0x0037U && feedback[i].statusword!=0x0437U) ? "DRIVE_STATUS" : NULL;
+                g->fault_rx_dlc=f.dlc;
+                g->fault_statusword=feedback[i].statusword;
+                g->fault_actual=feedback[i].actual_position;
+                if(bad) return tpdo_failure(g,io,i,"SYNC_TPDO_CORRELATION",bad,
+                    done,staging,remaining,(int)rc,rx,f.id);
                 if (io->feedback && !io->feedback(io->context,i,feedback[i].actual_position,
                                                   feedback[i].statusword,rx))
-                    return fail(g,"SYNC_TRACKING");
+                    return tpdo_failure(g,io,i,"SYNC_TRACKING","TRACKING",
+                        done,staging,remaining,(int)rc,rx,f.id);
+                g->fault_rx_dlc=0; g->fault_statusword=0; g->fault_actual=0;
+                StudioSyncAxis *a=&g->axes[i];
+                a->last_reply_us=(uint32_t)(rx-done);
+                if(a->last_reply_us>a->max_reply_us) a->max_reply_us=a->last_reply_us;
+                ++a->replies;
                 stamps[i] = rx;
                 break;
             }
@@ -128,7 +147,9 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
                 return fail(g, "SYNC_PEER_FAULT");
         }
     }
-    if (!drain(io, &remaining, deadline)) return fail(g, "SYNC_PRE_RELEASE");
+    g->stage="PRE_RELEASE"; g->exchange_node=0;
+    if (!drain(io, &remaining, staging)) return fail(g, "SYNC_PRE_RELEASE");
+    g->stage="SYNC"; g->tx_confirmed=false; g->last_tx_done_us=0;
     CanFrame sync;
     avatar_m_build_sync(&sync);
     uint64_t before = t->now_us(io->context), done = 0;
@@ -145,7 +166,9 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
         g->axes[i].feedback_us = stamps[i];
         g->axes[i].applied_target = targets[i];
     }
+    g->tx_confirmed=true; g->last_tx_done_us=done;
     g->last_sync_us = done;
+    g->stage="COMPLETE";
     ++g->cycles;
     g->pending = false;
     return NULL;

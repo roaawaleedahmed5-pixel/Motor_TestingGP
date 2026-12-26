@@ -74,16 +74,23 @@ static const char *sync_heartbeat(void)
 
 bool motor_service_sync_active(void) { return sync_run.active; }
 
-const char *motor_service_sync_clear(uint32_t duration)
+const char *motor_service_sync_clear(uint32_t duration,uint32_t period_ms)
 {
     if(sync_run.active || test.heartbeat || test.armed || aq.open || configuration.phase)
         return "MODE_RUNNING";
     if(lock_reason) return locked_response;
     /* Duration is the two movement legs; the existing holds are additional. */
-    if(!motion_group_duration_valid(duration,studio_mode7_profile.hold_ms))
+    if(!motion_group_timing_valid(duration,studio_mode7_profile.hold_ms,period_ms))
         return "MOTION_PROFILE_RANGE";
     memset(&sync_run,0,sizeof sync_run);
     sync_run.duration=duration;
+    sync_run.period_ms=period_ms;
+    sync_run.period_us=period_ms*1000U;
+    sync_run.sync_slot_us=motion_group_sync_slot_us(period_ms);
+    printf("SYNC_CONFIG,period_ms=%lu,slot_us=%lu,duration_ms=%lu,hold_ms=%lu\n",
+        (unsigned long)period_ms,(unsigned long)sync_run.sync_slot_us,(unsigned long)duration,
+        (unsigned long)studio_mode7_profile.hold_ms);
+    fflush(stdout);
     return NULL;
 }
 const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings)
@@ -120,7 +127,7 @@ const char *motor_service_sync_prepare(void)
     sync_run.state=MODE_READY; /* Preparing */
     sync_run.reason="PREPARING";
     sync_run.index=sync_run.prepared=0;
-    sync_run.planned_total=sync_run.total=(sync_run.duration+2*studio_mode7_profile.hold_ms)/2;
+    sync_run.planned_total=sync_run.total=(sync_run.duration+2*studio_mode7_profile.hold_ms)/sync_run.period_ms;
     sync_run.lease=now()+3000000;
     atomic_store(&stop_requested,false);
     sync_select(0);
@@ -208,11 +215,12 @@ static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
             uint32_t raw=mode7_le32(f->data+4);
             int32_t speed=raw<=65535?signed16(raw):signed32(raw);
             if(distance(speed,0)>MOTION_MAX_RAW_VELOCITY) return false;
-            unsigned hold_start=sync_run.planned_total-studio_mode7_profile.hold_ms/2;
+            unsigned hold_start=sync_run.planned_total-studio_mode7_profile.hold_ms/sync_run.period_ms;
             if(sync_run.stream.cycles>=hold_start) {
-                int64_t begin=sync_run.release-(int64_t)(sync_run.stream.cycles-hold_start)*MOTION_CYCLE_US;
+                int64_t begin=sync_run.release-(int64_t)(sync_run.stream.cycles-hold_start)*sync_run.period_us;
                 if((int64_t)ts>=begin) mode7_hold_observe(&sync_hold[i],(int64_t)ts,
-                    signed32(mode7_le32(f->data)),speed,a->reference);
+                    signed32(mode7_le32(f->data)),speed,a->reference,
+                    MOTION_GROUP_SETTLE_POSITION_COUNTS,MOTOR_PREP_SETTLE_VELOCITY);
             }
         }
     }
@@ -225,7 +233,7 @@ static bool sync_feedback(void *ctx,unsigned i,int32_t actual,uint16_t sw,uint64
     /* Initial hold must remain stationary. At the final hold, require
      * strict rest for COMPLETE, not as an immediate abort before settling.
      * Tracking and excursion supervision remain active on every cycle. */
-    bool initial_hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/2;
+    bool initial_hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/sync_run.period_ms;
     return travel<=motion_group_travel_limit(sync_run.offsets[i]) &&
         (!initial_hold || travel<=MOTION_HOLD_COUNTS) &&
         distance(actual,sync_run.stream.axes[i].applied_target)<=MOTION_TRACKING_COUNTS;
@@ -245,7 +253,7 @@ static CanBackendResult sync_receive(void *ctx,CanFrame *f,uint64_t deadline,uin
 static CanBackendResult sync_send(void *ctx,const CanFrame *f,uint64_t deadline,uint64_t *done)
 {
     (void)ctx;
-    int64_t slot=sync_run.release+MOTION_SYNC_SLOT_US, t=0;
+    int64_t slot=sync_run.release+sync_run.sync_slot_us, t=0;
     if(f->id==0x080U) {
         /* Preserve original absolute SYNC slot; service incoming traffic
          * while waiting. Never emit SYNC after the slot tolerance expires. */
@@ -268,19 +276,48 @@ static CanBackendResult sync_send(void *ctx,const CanFrame *f,uint64_t deadline,
     return rc;
 }
 
+/* Group terminal settling: no target output, and no relaxed drive-status
+ * or current checks. Require consecutive fresh samples inside the final
+ * position window and the shared preparation velocity tolerance. */
+static const char *sync_settle_disabled(int32_t anchor)
+{
+    int64_t deadline=now()+(int64_t)MOTION_GROUP_SETTLE_TIMEOUT_MS*1000;
+    unsigned good=0;
+    while(now()<deadline) {
+        uint32_t current=0;
+        const char *e=mode_sample();
+        if(e) return e;
+        if((e=mode_read(0x6078,0,2,&current))) return e;
+        if(!motor_lifecycle_disabled_status(test.status.statusword) ||
+           current>test.settings.current_limit) return "MODE7_STATIONARY_STATE";
+        if(distance(signed32(test.status.position),anchor)<=MOTION_GROUP_SETTLE_POSITION_COUNTS &&
+           motor_lifecycle_prepare_velocity(test.status.velocity)) {
+            if(++good>=MOTOR_REST_SAMPLES) return NULL;
+        } else good=0;
+        if((e=init_pause(&test.obs))) return e;
+    }
+    return "MODE7_STATIONARY_TIMEOUT";
+}
+
 static void sync_finish(const char *reason,bool stopped)
 {
     const int64_t terminal_us=now();
+    MotorCanEvidence fault_can={0};
+    if(platform.capture_can_evidence) platform.capture_can_evidence(&fault_can);
+    const bool was_streaming=sync_run.state==MODE_RUNNING && !sync_run.arming;
     sync_run.state=MODE_STOPPING;
     sync_run.cleanup=true;
     /* First disable every armed axis. Never spend settling time on one
      * while another remains enabled. No SYNC or target replay on failure. */
+    const char *disable_result[MOTOR_BUS_MAX_NODES]={0};
     for(unsigned i=0;i<sync_run.count;++i) {
         sync_select(i);
         if(!test.armed) continue;
         const char *e=NULL;
-        if(lock_reason || sdo_uncertain || !platform.transport_clean() || !fresh(&test.obs))
-            e="SYNC_DISABLE_UNVERIFIED";
+        if(lock_reason) e="LOCKED";
+        else if(sdo_uncertain) e="SDO_UNCERTAIN";
+        else if(!platform.transport_clean()) e="CAN_BACKEND";
+        else if(!fresh(&test.obs)) e="HEARTBEAT_STALE";
         else {
             test.status.state=MODE_STOPPING;
             e=mode_wr(0x6040,2,0);
@@ -288,20 +325,55 @@ static void sync_finish(const char *reason,bool stopped)
         }
         if(e) { if(!reason) reason=e; }
         else { test.armed=false; sync_run.disabled[i]=true; sync_run.disabled_at[i]=now(); }
-        printf("SYNC_DISABLE,node=%u,result=%s\n",(unsigned)test.obs.node,e?e:"REGISTER_VERIFIED");
-        fflush(stdout);
+        disable_result[i]=e?e:"REGISTER_VERIFIED";
     }
+    for(unsigned i=0;i<sync_run.count;++i)
+        if(disable_result[i])
+            printf("SYNC_DISABLE,node=%u,result=%s\n",(unsigned)sync_run.axes[i].obs.node,disable_result[i]);
+    fflush(stdout);
     /* Diagnostics are emitted only after every disable has been attempted.
      * Do not add UART output or CAN requests to live interpolation. */
+    if(was_streaming) {
+        const StudioSyncGroup *g=&sync_run.stream;
+        printf("SYNC_TIMING,period_us=%lu,slot_us=%lu,cycles=%lu,stage=%s,node=%u,tx_confirmed=%u,last_rx_id=%03X,last_rx_us=%llu,tx_done_us=%llu,release_late_us=%lld,wake_late_us=%lld,missed_lead=%lu\n",
+            (unsigned long)sync_run.period_us,(unsigned long)sync_run.sync_slot_us,
+            (unsigned long)g->cycles,g->stage?g->stage:"NONE",(unsigned)g->exchange_node,
+            (unsigned)g->tx_confirmed,(unsigned)g->last_rx_id,(unsigned long long)g->last_rx_us,(unsigned long long)g->last_tx_done_us,
+            (long long)sync_run.timing.max_entry_late_us,(long long)sync_run.timing.max_wake_late_us,
+            (unsigned long)sync_run.timing.missed_lead);
+        for(unsigned i=0;i<g->count;++i) {
+            const StudioSyncAxis *a=&g->axes[i];
+            printf("SYNC_AXIS_TIMING,node=%u,replies=%lu,last_reply_us=%lu,max_reply_us=%lu,last_feedback_us=%llu\n",
+                (unsigned)a->node,(unsigned long)a->replies,(unsigned long)a->last_reply_us,
+                (unsigned long)a->max_reply_us,(unsigned long long)a->feedback_us);
+        }
+        if(reason && platform.capture_can_evidence) {
+            const MotorCanEvidence *b=&sync_run.cycle_can,*f=&fault_can;
+            printf("SYNC_CAN_AT_FAULT,sts=%02lX,err=%04lX,tec=%lu,rec=%lu,fault=%u,rx_overrun=%u,rx_queued=%lu,rx_high_water=%lu,last_rx_id=%03lX,last_rx_us=%lld\n",
+                (unsigned long)f->sts,(unsigned long)f->err,(unsigned long)(f->err&255U),
+                (unsigned long)((f->err>>8)&127U),(unsigned)f->fault,(unsigned)f->rx_overrun,
+                (unsigned long)f->rx_queued,(unsigned long)f->rx_high_water,(unsigned long)f->last_rx_id,(long long)f->last_rx_us);
+            printf("SYNC_CAN_CYCLE_DELTA,tx_attempts=%lu,tx_ok=%lu,rx_frames=%lu,ack=%lu,bit1=%lu,bit0=%lu,stuff=%lu,form=%lu,crc=%lu\n",
+                (unsigned long)(f->tx_attempts-b->tx_attempts),(unsigned long)(f->tx_ok-b->tx_ok),
+                (unsigned long)(f->rx_frames-b->rx_frames),(unsigned long)(f->ack-b->ack),
+                (unsigned long)(f->bit1-b->bit1),(unsigned long)(f->bit0-b->bit0),
+                (unsigned long)(f->stuff-b->stuff),(unsigned long)(f->form-b->form),(unsigned long)(f->crc-b->crc));
+        }
+        fflush(stdout);
+    }
     if(sync_run.stream.fault_detail) {
         const StudioSyncGroup *g=&sync_run.stream;
-        printf("SYNC_TPDO_DIAG,node=%u,cycle=%lu,detail=%s,wait_us=%lld,deadline_delta_us=%lld,rx_result=%d,rx_id=%03X,rx_us=%llu,rx_remaining=%u,peer=%s,transport_clean=%u\n",
-            (unsigned)g->fault_node,(unsigned long)g->cycles,g->fault_detail,
+        printf("SYNC_TPDO_DIAG,node=%u,cycle=%lu,detail=%s,expected_id=%03X,wait_us=%lld,deadline_delta_us=%lld,rx_result=%d,rx_id=%03X,rx_us=%llu,rx_remaining=%u,peer=%s,transport_clean=%u\n",
+            (unsigned)g->fault_node,(unsigned long)g->cycles,g->fault_detail,0x480U+g->fault_node,
             (long long)((int64_t)g->fault_time_us-(int64_t)g->fault_tx_done_us),
             (long long)((int64_t)g->fault_time_us-(int64_t)g->fault_deadline_us),
             g->fault_rx_result,(unsigned)g->fault_rx_id,(unsigned long long)g->fault_rx_us,
             g->fault_rx_remaining,sync_run.peer_error?sync_run.peer_error:"NONE",
             (unsigned)platform.transport_clean());
+        if(g->fault_rx_id && g->fault_rx_dlc)
+            printf("SYNC_TPDO_FRAME,node=%u,dlc=%u,statusword=%04X,actual=%ld\n",
+                (unsigned)g->fault_node,(unsigned)g->fault_rx_dlc,
+                (unsigned)g->fault_statusword,(long)g->fault_actual);
         fflush(stdout);
     }
     if(reason && !strcmp(reason,"MODE7_PRE_DISABLE_STATIONARY")) {
@@ -333,10 +405,7 @@ static void sync_finish(const char *reason,bool stopped)
                 if(distance(anchor,test.reference)>motion_group_travel_limit(sync_run.offsets[i])) e="MODE7_TRAVEL";
                 else if(stopped || reason || !sync_run.disabled_at[i])
                     e=mode7_stationary(anchor,false,false);
-                else {
-                    m7_terminal.disable_verified_us=sync_run.disabled_at[i];
-                    e=mode7_settle_disabled(anchor);
-                }
+                else e=sync_settle_disabled(anchor);
             }
             if(!e && sync_run.stream.cycles) {
                 e=mode_eq(0x607a,0,4,(uint32_t)sync_run.stream.axes[i].applied_target);
@@ -500,34 +569,39 @@ static void sync_tick(void)
         if(++sync_run.index==sync_run.count) {
             sync_run.arming=false;
             sync_run.reason="NONE";
-            sync_run.release=now()+MOTION_CYCLE_US;
+            sync_run.release=now()+sync_run.period_us;
             memset(sync_hold,0,sizeof sync_hold);
         }
         return;
     }
+    if(platform.capture_can_evidence) platform.capture_can_evidence(&sync_run.cycle_can);
+    sync_run.stream.stage="RELEASE"; sync_run.stream.exchange_node=0;
+    sync_run.stream.tx_confirmed=false; sync_run.stream.last_tx_done_us=0;
     if(!motion_wait_release(platform.now_us,platform.wait_until,sync_run.release,&sync_run.timing) ||
        now()-sync_run.release>MOTION_RELEASE_LATE_US) { sync_finish("MOTION_RELEASE_DEADLINE",false); return; }
     if(now()>=sync_run.heartbeat_due) {
+        sync_run.stream.stage="HEARTBEAT";
         CanFrame f={0}; int64_t done=0;
         if(!canopen_heartbeat_build(127,CANOPEN_HEARTBEAT_OPERATIONAL,&f) ||
-           platform.send_deadline(&f,sync_run.release+MOTION_SYNC_SLOT_US,&done)!=CAN_BACKEND_OK) {
+           platform.send_deadline(&f,sync_run.release+sync_run.sync_slot_us,&done)!=CAN_BACKEND_OK) {
             sync_finish("MOTION_HEARTBEAT_TX",false); return;
         }
         sync_run.heartbeat_due=done+100000;
     }
     int32_t targets[MOTOR_BUS_MAX_NODES];
     uint32_t fraction=motion_group_fraction(sync_run.duration,studio_mode7_profile.hold_ms,
-                                            sync_run.stream.cycles);
+                                            sync_run.stream.cycles,sync_run.period_ms);
     for(unsigned i=0;i<sync_run.count;++i)
         targets[i]=sync_run.axes[i].reference+motion_group_offset(sync_run.offsets[i],fraction);
     const CanBackendConfirmedCycle transport={.now_us=sync_now,.send_confirmed=sync_send,.receive_until=sync_receive};
-    StudioSyncIo io={.transport=&transport,.guard=sync_guard,.observe=sync_observe,.feedback=sync_feedback};
-    e=studio_sync_group_cycle(&sync_run.stream,&io,targets,sync_run.count,(uint64_t)(sync_run.release+MOTION_CYCLE_US));
+    StudioSyncIo io={.transport=&transport,.guard=sync_guard,.observe=sync_observe,.feedback=sync_feedback,
+        .staging_deadline_us=(uint64_t)(sync_run.release+sync_run.sync_slot_us)};
+    e=studio_sync_group_cycle(&sync_run.stream,&io,targets,sync_run.count,(uint64_t)(sync_run.release+sync_run.period_us));
     if(e) {
         bool stop=atomic_load(&stop_requested) || now()>sync_run.lease;
         sync_finish(stop && !sync_run.stream.pending?NULL:e,stop); return;
     }
-    sync_run.release+=MOTION_CYCLE_US;
+    sync_run.release+=sync_run.period_us;
     if(sync_run.stream.cycles>=sync_run.planned_total) {
         bool settled=true;
         int64_t check_us=now();
@@ -537,9 +611,9 @@ static void sync_tick(void)
             sync_run.total=sync_run.stream.cycles;
             sync_finish(NULL,false);
         } else if(sync_run.stream.cycles==sync_run.planned_total) {
-            /* Continue the zero-offset hold for the existing Mode 7
-             * stationary-check budget. No additional travel is commanded. */
-            sync_run.total=sync_run.planned_total+(uint32_t)(M7_STATIONARY_TIMEOUT_US/MOTION_CYCLE_US);
+            /* Continue the zero-offset hold for the group settling budget.
+             * No additional travel is commanded. */
+            sync_run.total=sync_run.planned_total+(uint32_t)((MOTION_GROUP_SETTLE_TIMEOUT_MS*1000U)/sync_run.period_us);
             sync_run.reason="SETTLING";
         } else if(sync_run.stream.cycles>=sync_run.total)
             sync_finish("MODE7_PRE_DISABLE_STATIONARY",false);

@@ -207,7 +207,7 @@ class MainWindow(QMainWindow):
                                           self._motion_state, self._capabilities)
         self.sync_view.set_context(self._connected, not capturing
                                    and self._motion_state == 0 and "BUS_SCAN1" in self._capabilities,
-                                   "SYNC_GROUP2" in self._capabilities, self._busy)
+                                   "SYNC_GROUP3" in self._capabilities, self._busy)
         self.stop_button.setEnabled(self.sync_view.stop.isEnabled() if group_active else self.mode_view.stop_button.isEnabled())
         self.tabs.setTabEnabled(self.tabs.indexOf(self.acquisition_view), not group_active)
         self.simple_view.capabilities = self._capabilities

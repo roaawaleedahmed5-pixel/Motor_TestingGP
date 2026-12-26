@@ -11,6 +11,7 @@ typedef struct {
     CanFrame rx;
     bool ready;
     unsigned fault;
+    unsigned reply_delay_us;
     bool allowed;
 } Bus;
 
@@ -41,6 +42,10 @@ static CanBackendResult receive(void *ctx, CanFrame *f, uint64_t limit, uint64_t
         if (b->now < limit) b->now = limit;
         return CAN_BACKEND_WOULD_BLOCK;
     }
+    if (b->reply_delay_us && b->now + b->reply_delay_us >= limit) {
+        b->now=limit; return CAN_BACKEND_WOULD_BLOCK;
+    }
+    b->now+=b->reply_delay_us;
     *f = b->rx;
     *stamp = b->fault == 4 ? b->now-4 : b->now+1;
     b->now += 2;
@@ -78,6 +83,10 @@ int main(void)
             assert(g.fault_node==nodes[1] && !strcmp(g.fault_detail,"NO_REPLY"));
             assert(g.fault_time_us>=g.fault_deadline_us && g.fault_tx_done_us<g.fault_deadline_us);
             assert(g.fault_rx_result==CAN_BACKEND_WOULD_BLOCK);
+        } else {
+            const char *expected=fault==2?"WRONG_NODE":fault==3?"DRIVE_STATUS":"STALE_TIMESTAMP";
+            assert(g.fault_detail && !strcmp(g.fault_detail,expected));
+            assert(g.fault_rx_id && g.fault_rx_dlc==6);
         }
         for (unsigned i=0;i<b.count;++i) assert(b.staged[i].id!=0x080U);
         unsigned before=b.count;
@@ -99,6 +108,23 @@ int main(void)
         assert(studio_sync_group_cycle(&g,&io,target,2,105));
         assert(g.faulted && !g.cycles);
         for (unsigned i=0;i<b.count;++i) assert(b.staged[i].id!=0x080U);
+    }
+    /* Identical 800 us reply delays exceed the 2 ms staging slot when
+     * serialized across two axes; the 4 ms group slot admits both. */
+    for(unsigned period=2;period<=4;period+=2) {
+        Bus b={.now=100,.allowed=true,.reply_delay_us=800};
+        StudioSyncIo io={.context=&b,.transport=&ops,.guard=guard,.observe=observe,
+            .staging_deadline_us=100+period*1000-600};
+        assert(studio_sync_group_init(&g,nodes,refs,2));
+        const char *result=studio_sync_group_cycle(&g,&io,target,2,100+period*1000);
+        if(period==2) {
+            assert(result && g.fault_node==nodes[1] && g.tx_confirmed && !g.cycles);
+            assert(!strcmp(g.fault_detail,"NO_REPLY"));
+        } else {
+            assert(!result && g.cycles==1);
+            assert(g.axes[0].replies==1 && g.axes[1].replies==1);
+            assert(g.axes[0].max_reply_us>=800 && g.axes[1].max_reply_us>=800);
+        }
     }
     uint8_t duplicate[]={3,3};
     assert(!studio_sync_group_init(&g,duplicate,refs,2));

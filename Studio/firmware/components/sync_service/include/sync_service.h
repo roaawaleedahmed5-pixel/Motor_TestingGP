@@ -15,6 +15,7 @@ typedef struct {
     bool (*guard)(void *context);
     bool (*observe)(void *context, const CanFrame *frame, uint64_t rx_us);
     /* Optional existing-executor checks on correlated feedback before SYNC. */
+    uint64_t staging_deadline_us; /* All feedback must precede the common SYNC slot; 0 uses cycle deadline. */
     bool (*feedback)(void *context, unsigned axis, int32_t actual,
                      uint16_t statusword, uint64_t rx_us);
 } StudioSyncIo;
@@ -26,6 +27,7 @@ typedef struct {
     int32_t actual_position;
     uint16_t statusword;
     uint64_t feedback_us;
+    uint32_t replies, last_reply_us, max_reply_us;
 } StudioSyncAxis;
 
 typedef struct {
@@ -40,9 +42,17 @@ typedef struct {
     uint8_t fault_node;
     const char *fault_detail;
     uint64_t fault_tx_done_us, fault_time_us, fault_deadline_us, fault_rx_us;
-    uint16_t fault_rx_id;
+    uint16_t fault_rx_id, fault_statusword;
+    uint8_t fault_rx_dlc;
+    int32_t fault_actual;
     int fault_rx_result;
     unsigned fault_rx_remaining;
+    uint8_t exchange_node;
+    uint16_t last_rx_id;
+    uint64_t last_rx_us;
+    const char *stage;
+    uint64_t last_tx_done_us;
+    bool tx_confirmed;
 } StudioSyncGroup;
 
 /* Prepare a fresh software group only, using previously qualified references.

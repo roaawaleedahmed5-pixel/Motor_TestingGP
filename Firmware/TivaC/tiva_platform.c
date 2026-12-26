@@ -51,6 +51,8 @@ static unsigned rx_head, rx_tail, rx_count, rx_high_water;
 static bool can_ready, transport_fault, rx_overrun;
 static const char *fault_reason = "NONE";
 static unsigned tx_attempts, tx_successes, peak_tec, peak_rec;
+static uint32_t rx_frames,last_rx_id;
+static int64_t last_rx_us;
 static unsigned lec_cnt[8];
 static unsigned prev_lec = 7U, prev_err = 0U;
 static unsigned last_sts, last_err;
@@ -273,6 +275,7 @@ static void drain_hw_rx(void)
             RxSlot *slot = &rx_ring[rx_head];
             slot->frame = frame;
             slot->rx_us = tiva_now_us();
+            ++rx_frames; last_rx_id=frame.id; last_rx_us=slot->rx_us;
             rx_head = (rx_head + 1U) % RX_RING_CAP;
             rx_count++;
             if (rx_count > rx_high_water) rx_high_water = rx_count;
@@ -465,7 +468,8 @@ static CanBackendResult transmit(const CanFrame *frame, int64_t deadline_us,
 
 static CanBackendResult tiva_send_deadline(const CanFrame *frame, int64_t deadline_us, int64_t *done_us)
 {
-    return transmit(frame, deadline_us, done_us, true);
+    int64_t bound=tiva_now_us()+TX_TIMED_WINDOW_US;
+    return transmit(frame, deadline_us<bound?deadline_us:bound, done_us, true);
 }
 
 static CanBackendResult tiva_backend_send(void *ctx, const CanFrame *frame)
@@ -535,6 +539,14 @@ void tiva_print_can_fields(const TivaCanSnapshot *s)
         s->peak_tec,s->peak_rec,s->tx_ok,s->tx_att,s->rx_hw,
         s->ack,s->bit1,s->bit0,s->stuff,s->form,s->crc,(unsigned)s->rx_overrun);
     fflush(stdout);
+}
+
+static void tiva_capture_can_evidence(MotorCanEvidence *e)
+{
+    *e=(MotorCanEvidence){.tx_attempts=tx_attempts,.tx_ok=tx_successes,.rx_frames=rx_frames,
+        .ack=lec_cnt[3],.bit1=lec_cnt[4],.bit0=lec_cnt[5],.stuff=lec_cnt[1],.form=lec_cnt[2],.crc=lec_cnt[6],
+        .sts=last_sts,.err=last_err,.rx_queued=rx_count,.rx_high_water=rx_high_water,
+        .last_rx_id=last_rx_id,.last_rx_us=last_rx_us,.fault=transport_fault,.rx_overrun=rx_overrun};
 }
 
 static void tiva_report_transport(void)
@@ -625,6 +637,7 @@ MotorServicePlatform tiva_platform_init(void)
         .prepare_detection = tiva_prepare_detection,
         .transport_clean = tiva_transport_clean,
         .report_transport = tiva_report_transport,
+        .capture_can_evidence = tiva_capture_can_evidence,
         .recover_transport = tiva_recover_transport,
         .now_us = tiva_now_us,
         .wait = tiva_wait,

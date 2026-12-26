@@ -20,14 +20,16 @@ bool motion_wait_release(int64_t (*now_us)(void),
     return true;
 }
 
-const char *motion_scheduler_preflight(const MotionClock *c,
-                                      const MotionProfile *p, MotionTiming *r)
+const char *motion_scheduler_preflight_period(const MotionClock *c,
+                                      const MotionProfile *p, MotionTiming *r,uint32_t period_ms)
 {
     if (!c || !c->now_us || !c->wait_until || !c->service ||
-        !r || !motion_profile_valid(p)) return "MOTION_TIMING_ARGUMENT";
+        !r || !motion_profile_valid(p) ||
+        (period_ms!=MOTION_GROUP_FAST_PERIOD_MS && period_ms!=MOTION_GROUP_SLOW_PERIOD_MS)) return "MOTION_TIMING_ARGUMENT";
     *r=(MotionTiming){0};
-    int64_t release=c->now_us()+MOTION_CYCLE_US, previous=0;
-    for (uint32_t k=0; k<motion_profile_total_cycles(p); ++k, release+=MOTION_CYCLE_US) {
+    const uint32_t period_us=period_ms*1000U, stride=period_us/MOTION_CYCLE_US;
+    int64_t release=c->now_us()+period_us, previous=0;
+    for (uint32_t k=0; k<motion_profile_total_cycles(p); k+=stride, release+=period_us) {
         if (!motion_wait_release(c->now_us,c->wait_until,release,&r->release_timing))
             return "MOTION_TIMER";
         int64_t late=c->now_us()-release;
@@ -38,7 +40,7 @@ const char *motion_scheduler_preflight(const MotionClock *c,
         int32_t q=motion_profile_offset(p,k);
         if (q<r->min_offset) r->min_offset=q;
         if (q>r->max_offset) r->max_offset=q;
-        int64_t slot=release+MOTION_SYNC_SLOT_US;
+        int64_t slot=release+motion_group_sync_slot_us(period_ms);
         if (c->now_us()>=slot) ++r->service_over;
         if (!c->wait_until(slot-250)) return "MOTION_TIMER";
         while(c->now_us()<slot) {} // Same short final phase wait as regression.
@@ -47,7 +49,7 @@ const char *motion_scheduler_preflight(const MotionClock *c,
         if(late>r->max_slot_late_us) r->max_slot_late_us=late;
         if(late>MOTION_SYNC_LATE_US) ++r->slot_over;
         if(previous) {
-            int64_t d=t-previous-MOTION_CYCLE_US;
+            int64_t d=t-previous-period_us;
             if(d<0) d=-d;
             if(d>r->max_interval_error_us) r->max_interval_error_us=d;
         }
@@ -56,4 +58,9 @@ const char *motion_scheduler_preflight(const MotionClock *c,
         if(r->release_over || r->slot_over || r->service_over) return "MOTION_TIMING_DEADLINE";
     }
     return NULL;
+}
+
+const char *motion_scheduler_preflight(const MotionClock *c,const MotionProfile *p,MotionTiming *r)
+{
+    return motion_scheduler_preflight_period(c,p,r,MOTION_GROUP_FAST_PERIOD_MS);
 }

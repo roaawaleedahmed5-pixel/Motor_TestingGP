@@ -45,10 +45,23 @@ bool motion_group_duration_valid(uint32_t duration_ms, uint32_t hold_ms)
         duration_ms<=UINT32_MAX-2*hold_ms;
 }
 
-uint32_t motion_group_fraction(uint32_t duration_ms,uint32_t hold_ms,uint32_t cycle)
+bool motion_group_timing_valid(uint32_t duration_ms,uint32_t hold_ms,uint32_t period_ms)
 {
-    if(!motion_group_duration_valid(duration_ms,hold_ms)) return 0;
-    uint32_t leg=duration_ms/4,hold=hold_ms/2;
+    return (period_ms==MOTION_GROUP_FAST_PERIOD_MS || period_ms==MOTION_GROUP_SLOW_PERIOD_MS) &&
+        motion_group_duration_valid(duration_ms,hold_ms) &&
+        !(duration_ms%(2*period_ms)) && !(hold_ms%period_ms);
+}
+
+uint32_t motion_group_sync_slot_us(uint32_t period_ms)
+{
+    /* Keep the original 600 us between SYNC and the next release. */
+    return period_ms*1000U-(MOTION_CYCLE_US-MOTION_SYNC_SLOT_US);
+}
+
+uint32_t motion_group_fraction(uint32_t duration_ms,uint32_t hold_ms,uint32_t cycle,uint32_t period_ms)
+{
+    if(!motion_group_timing_valid(duration_ms,hold_ms,period_ms)) return 0;
+    uint32_t leg=duration_ms/(2*period_ms),hold=hold_ms/period_ms;
     if(cycle<hold || cycle>=hold+2*leg) return 0;
     uint32_t x=cycle-hold;
     if(x>leg) x=2*leg-x;

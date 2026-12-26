@@ -245,7 +245,7 @@ static bool decimal(const char **p, uint32_t *value)
     return true;
 }
 
-/* One bounded reply per request, including during the 2 ms group stream. */
+/* One bounded reply per request, including during the group stream. */
 static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
 {
     bool clear=len==10 && !memcmp(line,"SYNC_CLEAR",len);
@@ -264,9 +264,12 @@ static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
         return true;
     }
     const char *e=NULL;
-    uint32_t a=0;
+    uint32_t a=0,period_ms=MOTION_GROUP_FAST_PERIOD_MS;
     if(clear || add || status) {
         if(*p++!=',' || !decimal(&p,&a)) e="SYNC_ARGUMENT";
+    }
+    if(!e && clear && *p==',') {
+        ++p; if(!decimal(&p,&period_ms)) e="SYNC_ARGUMENT";
     }
     if(!e && add) {
         uint32_t magnitude=0;
@@ -287,7 +290,7 @@ static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
         if(!e) e=motor_service_sync_axis((uint8_t)a,negative?-(int32_t)magnitude:(int32_t)magnitude,&settings);
     } else if(!e) {
         if(*p) e="SYNC_ARGUMENT";
-        else if(clear) e=motor_service_sync_clear(a);
+        else if(clear) e=motor_service_sync_clear(a,period_ms);
         else if(prepare) e=motor_service_sync_prepare();
         else if(start) e=motor_service_sync_start();
         else if(stop) e=motor_service_sync_stop();
@@ -508,7 +511,7 @@ void studio_dispatch(const char *line)
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_CONFIG_LIMIT1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
-        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP2\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP3\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);
         return;

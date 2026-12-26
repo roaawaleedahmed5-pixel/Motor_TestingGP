@@ -31,3 +31,5 @@ typedef struct {
 const char *motion_scheduler_preflight(const MotionClock *clock,
                                       const MotionProfile *profile,
                                       MotionTiming *result);
+const char *motion_scheduler_preflight_period(const MotionClock *clock,
+    const MotionProfile *profile, MotionTiming *result, uint32_t period_ms);

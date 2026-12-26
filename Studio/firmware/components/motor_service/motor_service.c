@@ -71,7 +71,8 @@ static struct {
     int32_t offsets[MOTOR_BUS_MAX_NODES];
     StudioSyncGroup stream;
     unsigned count, index;
-    uint32_t duration, total, planned_total;
+    uint32_t duration, total, planned_total, period_ms, period_us, sync_slot_us;
+    MotorCanEvidence cycle_can;
     uint8_t state;
     bool active, heartbeat, preflight_done, cleanup, arming;
     bool disabled[MOTOR_BUS_MAX_NODES], entry_checked[MOTOR_BUS_MAX_NODES];
@@ -2826,7 +2827,7 @@ static const char *mode7_preflight(void)
     test.status.reason="NONE";
     MotionClock c={.now_us=platform.now_us,.wait_until=platform.wait_until,.service=preflight_service};
     MotionTiming r={0};
-    e=motion_scheduler_preflight(&c,profile,&r);
+    e=motion_scheduler_preflight_period(&c,profile,&r,sync_run.active?sync_run.period_ms:MOTION_GROUP_FAST_PERIOD_MS);
     printf("MOTION_PREFLIGHT,%s,cycles=%u,release_max_us=%lld,slot_late_max_us=%lld,interval_error_max_us=%lld,release_over=%u,slot_over=%u,service_over=%u,min_offset=%ld,max_offset=%ld,RPDO=0,SYNC=0,enable=0\n",
            e?e:"PASS",(unsigned)r.cycles,(long long)r.max_release_us,(long long)r.max_slot_late_us,
            (long long)r.max_interval_error_us,(unsigned)r.release_over,(unsigned)r.slot_over,
@@ -3060,7 +3061,7 @@ static uint32_t mode7_le32(const uint8_t *v)
 /* Observe every genuine final-hold TPDO3, including intermediate outliers.
  * Repeated cached readings, old timestamps and gaps do not create a streak. */
 static void mode7_hold_observe(Mode7HoldEvidence *h,int64_t t,int32_t position,
-                               int32_t velocity,int32_t reference)
+                               int32_t velocity,int32_t reference,uint32_t position_tol,uint32_t velocity_tol)
 {
     if(t<=0 || (h->frames && t<=h->last_frame_us)) {
         h->good=0; h->last_count_us=0;
@@ -3078,7 +3079,7 @@ static void mode7_hold_observe(Mode7HoldEvidence *h,int64_t t,int32_t position,
     h->position=position;
     h->velocity=velocity;
     ++h->frames;
-    if(distance(position,reference)>32 || distance(velocity,0)>1) {
+    if(distance(position,reference)>position_tol || distance(velocity,0)>velocity_tol) {
         h->good=0; h->last_count_us=0;
         return;
     }
@@ -3129,7 +3130,7 @@ static const char *mode7_observe(void *ctx,const CanFrame *f,int64_t t)
             const int64_t hold_begin=test.m7.release-
                 (int64_t)(test.m7.cycles-(test.status.total-hold_cycles))*MOTION_CYCLE_US;
             if(t>=hold_begin) mode7_hold_observe(&m7_terminal.hold,t,
-                signed32(mode7_le32(f->data)),speed,test.reference);
+                signed32(mode7_le32(f->data)),speed,test.reference,MOTION_HOLD_COUNTS,1);
         }
     } else return "MOTION_UNEXPECTED_RX";
     return distance(signed32(mode7_le32(f->data)),test.reference)<=MOTION_TRAVEL_COUNTS?NULL:"MOTION_TRAVEL";

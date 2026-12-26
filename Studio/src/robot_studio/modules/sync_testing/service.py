@@ -6,6 +6,8 @@ from ...motor_config import MOTOR_CONFIG, ENCODER_COUNTS_PER_MOTOR_REV
 # Group duration is independent of the fixed single-axis regression.
 MODE7_MIN_ROUND_TRIP_MS = 4000
 MODE7_MAX_ROUND_TRIP_MS = (2**31 - 1) // 4 * 4
+MODE7_PERIODS_MS = (2, 4)
+MODE7_DEFAULT_PERIOD_MS = 2
 MODE7_DURATION_STEP_MS = 4
 MODE7_HOLD_MS = 800
 # Existing Mode 7 velocity supervision, expressed in motor-shaft RPM.
@@ -27,13 +29,14 @@ def counts_to_degrees(node, counts):
     return counts * 360 * MOTOR_CONFIG[node]["direction"] / counts_per_output_rev(node)
 
 
-def minimum_duration_ms(nodes, offsets, duration_margin=1.0):
+def minimum_duration_ms(nodes, offsets, duration_margin=1.0, period_ms=2):
     # Cubic smoothstep has 1.5x average peak velocity; there are two legs.
     # Include the existing group speed supervision, not the fixed amplitude.
     duration = max((abs(offset) * 180000 / counts_per_output_rev(node)
                     * MOTOR_CONFIG[node]["gear_ratio"] / MODE7_MOTOR_RPM
                     for node, offset in zip(nodes, offsets)), default=0)
-    return max(MODE7_MIN_ROUND_TRIP_MS, math.ceil(duration * duration_margin / MODE7_DURATION_STEP_MS) * MODE7_DURATION_STEP_MS)
+    step = 2 * period_ms
+    return max(MODE7_MIN_ROUND_TRIP_MS, math.ceil(duration * duration_margin / step) * step)
 
 
 @dataclass(frozen=True)
@@ -42,6 +45,7 @@ class SyncProfile:
     nodes: tuple[int, ...]
     offsets: tuple[int, ...]
     duration_ms: int
+    period_ms: int = 2
 
     def __post_init__(self):
         if not 2 <= len(self.nodes) <= len(MOTOR_CONFIG):
@@ -50,27 +54,30 @@ class SyncProfile:
             raise ValueError("Motor IDs must be unique and configured")
         if len(self.offsets) != len(self.nodes) or any(type(v) is not int or not -(2**31-1) <= v < 2**31 for v in self.offsets):
             raise ValueError("Provide one signed encoder-count offset per motor")
+        if type(self.period_ms) is not int or self.period_ms not in MODE7_PERIODS_MS:
+            raise ValueError("Select a 2 ms or 4 ms synchronization period")
+        step = 2 * self.period_ms
         if (type(self.duration_ms) is not int or not MODE7_MIN_ROUND_TRIP_MS <= self.duration_ms <= MODE7_MAX_ROUND_TRIP_MS
-                or self.duration_ms % MODE7_DURATION_STEP_MS):
-            raise ValueError("Use a round-trip duration of at least 4000 ms in 4 ms increments")
+                or self.duration_ms % step):
+            raise ValueError(f"Use a round-trip duration of at least 4000 ms in {step} ms increments")
 
     @classmethod
-    def from_degrees(cls, nodes, degrees, duration_ms):
+    def from_degrees(cls, nodes, degrees, duration_ms, period_ms=2):
         nodes, degrees = tuple(nodes), tuple(degrees)
         if len(nodes) != len(degrees) or any(n not in MOTOR_CONFIG for n in nodes):
             raise ValueError("Select configured motors and supply their output angles")
         if any(not math.isfinite(a) or abs(a) > MOTOR_CONFIG[n]["max_test_angle_deg"]
                for n, a in zip(nodes, degrees)):
             raise ValueError("Angle is outside the configured joint range")
-        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms)
+        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms, period_ms)
 
     @property
     def minimum_duration(self):
-        return minimum_duration_ms(self.nodes, self.offsets)
+        return minimum_duration_ms(self.nodes, self.offsets, period_ms=self.period_ms)
 
     @property
     def automatic_duration(self):
-        return minimum_duration_ms(self.nodes, self.offsets, MODE7_DURATION_MARGIN)
+        return minimum_duration_ms(self.nodes, self.offsets, MODE7_DURATION_MARGIN, self.period_ms)
 
     def at(self, elapsed_ms):
         """Offline smoothstep profile; no motor commands or timing guarantee."""
@@ -138,6 +145,6 @@ class SyncTestingService:
             axis = replace(settings, nominal_voltage=MOTOR_CONFIG[node]["voltage"])
             fields = (node, offset, axis.nominal_voltage, *axis.values(), int(confirmed))
             return lambda: self.request("ADD", *fields)
-        return [lambda: self.request("CLEAR", profile.duration_ms),
+        return [lambda: self.request("CLEAR", profile.duration_ms, profile.period_ms),
                 *(add(node, offset) for node, offset in zip(profile.nodes, profile.offsets)),
                 lambda: self.request("PREPARE")]

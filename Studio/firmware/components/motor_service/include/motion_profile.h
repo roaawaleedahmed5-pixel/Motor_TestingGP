@@ -27,8 +27,15 @@ int32_t motion_profile_offset(const MotionProfile *p, uint32_t cycle);
 
 /* Configurable group out-and-back trajectory; does not change regression. */
 #define MOTION_GROUP_MIN_DURATION_MS 4000U
+#define MOTION_GROUP_FAST_PERIOD_MS 2U
+#define MOTION_GROUP_SLOW_PERIOD_MS 4U
+/* Group terminal tolerance only; does not alter live tracking or arming. */
+#define MOTION_GROUP_SETTLE_POSITION_COUNTS 128U
+#define MOTION_GROUP_SETTLE_TIMEOUT_MS 3000U
+bool motion_group_timing_valid(uint32_t duration_ms, uint32_t hold_ms, uint32_t period_ms);
+uint32_t motion_group_sync_slot_us(uint32_t period_ms);
 bool motion_group_duration_valid(uint32_t duration_ms, uint32_t hold_ms);
-uint32_t motion_group_fraction(uint32_t duration_ms, uint32_t hold_ms, uint32_t cycle);
+uint32_t motion_group_fraction(uint32_t duration_ms, uint32_t hold_ms, uint32_t cycle, uint32_t period_ms);
 int32_t motion_group_offset(int32_t amplitude, uint32_t fraction);
 /* Existing regression travel reserve, expanded with selected excursion. */
 int64_t motion_group_travel_limit(int32_t offset);

@@ -2,12 +2,12 @@
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
-    QTableWidgetItem, QCheckBox, QSpinBox, QDoubleSpinBox, QHeaderView, QAbstractItemView,
+    QTableWidgetItem, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox, QHeaderView, QAbstractItemView,
 )
 from ...motor_config import MOTOR_CONFIG
 from .service import (SyncProfile, counts_to_degrees, MODE7_MIN_ROUND_TRIP_MS,
                       MODE7_MAX_ROUND_TRIP_MS, MODE7_DURATION_STEP_MS, MODE7_HOLD_MS,
-                      MODE7_MOTOR_RPM)
+                      MODE7_MOTOR_RPM, MODE7_PERIODS_MS, MODE7_DEFAULT_PERIOD_MS)
 
 
 class SyncTestingView(QWidget):
@@ -55,6 +55,16 @@ class SyncTestingView(QWidget):
         self.preview.clicked.connect(self._preview)
         row.addWidget(self.preview)
         layout.addLayout(row)
+        timing = QHBoxLayout()
+        timing.addWidget(QLabel("Synchronization period"))
+        self.period = QComboBox()
+        for ms in MODE7_PERIODS_MS:
+            self.period.addItem(f"{ms} ms ({1000//ms} Hz)", ms)
+        self.period.setCurrentIndex(self.period.findData(MODE7_DEFAULT_PERIOD_MS))
+        timing.addWidget(self.period)
+        timing.addStretch()
+        layout.addLayout(timing)
+        self.period.currentIndexChanged.connect(self._period_changed)
         self.status_note=QLabel(f"Joint angle from starting position; returns to start. Existing Mode 7 {MODE7_MOTOR_RPM} motor RPM supervision; {MODE7_HOLD_MS} ms holds. Auto duration includes 10% time margin.")
         self.status_note.setWordWrap(True)
         layout.addWidget(self.status_note)
@@ -79,6 +89,7 @@ class SyncTestingView(QWidget):
         self._available=False
         self._live=False
         self._busy=False
+        self._period_changed()
         self.set_motors(())
 
     def set_motors(self, nodes):
@@ -137,6 +148,7 @@ class SyncTestingView(QWidget):
         for node, box, offset in self._rows:
             box.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
             offset.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
+        self.period.setEnabled(not self.active and not self._busy)
         self.auto_duration.setEnabled(not self.active and not self._busy)
         self.duration.setEnabled(not self.active and not self._busy and not self.auto_duration.isChecked())
         self.preview.setEnabled(not self.active and not self._busy and len([r for r in self._rows if r[0] in MOTOR_CONFIG])>=2)
@@ -144,7 +156,15 @@ class SyncTestingView(QWidget):
     def _profile(self):
         chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
         return SyncProfile.from_degrees(tuple(n for n, _ in chosen), tuple(v for _, v in chosen),
-                                        self.duration.value())
+                                        self.duration.value(), self.period.currentData())
+
+    def _period_changed(self, *_):
+        step = 2 * self.period.currentData()
+        self.duration.setSingleStep(step)
+        self.duration.setMaximum(MODE7_MAX_ROUND_TRIP_MS // step * step)
+        self.duration.setValue(min(self.duration.maximum(),
+                                   (self.duration.value()+step-1)//step*step))
+        self._angle_changed()
 
     def _timing_mode_changed(self, *_):
         self._controls()
@@ -160,7 +180,7 @@ class SyncTestingView(QWidget):
         if self.auto_duration.isChecked():
             try:
                 profile = SyncProfile.from_degrees(tuple(n for n,_ in chosen), tuple(v for _,v in chosen),
-                                                   MODE7_MIN_ROUND_TRIP_MS)
+                                                   MODE7_MIN_ROUND_TRIP_MS, self.period.currentData())
                 self.duration.setValue(profile.automatic_duration)
             except ValueError as exc:
                 self.status.setText(str(exc))
@@ -236,7 +256,7 @@ class SyncTestingView(QWidget):
             angles = [counts_to_degrees(n, v) for n,v in zip(profile.nodes,profile.at(ms))]
             for j, value in enumerate((str(ms), *(f"{a:.2f}" for a in angles))):
                 self.samples.setItem(i, j, QTableWidgetItem(value))
-        note = f"Preview: output degrees; round trip {profile.duration_ms/1000:g} s."
+        note = f"Preview: output degrees; round trip {profile.duration_ms/1000:g} s, {profile.period_ms} ms cycles."
         if profile.duration_ms < profile.minimum_duration:
             note += f" Minimum {profile.minimum_duration} ms; select Auto duration."
         self.status.setText(note)

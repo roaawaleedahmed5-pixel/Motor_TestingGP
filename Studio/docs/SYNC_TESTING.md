@@ -15,7 +15,12 @@ watchdog. Each axis then runs the existing initialization, mapping,
 stationary checks, and arming sequence. The clock preflight is shared.
 Single-motor executors still use their original context and protocol.
 
-Start uses the existing 2 ms release clock and 1400 us SYNC slot. Each
+Select 2 ms (500 Hz) or 4 ms (250 Hz) before preparation; the desktop defaults
+to 2 ms. The shared absolute release clock uses this period and a corresponding
+1400 or 3400 us SYNC slot, retaining the existing 600 us end-of-cycle reserve.
+Both movement legs and holds align to the selected period; changing it does
+not change the requested angle or motor speed supervision. The timing
+preflight uses the selected clock. Each
 axis stages one RPDO4 with correlated TPDO4 feedback before one broadcast
 SYNC. The existing travel, tracking, velocity, PDO status, timing and
 pending-target rules are retained; unselected peers remain supervised.
@@ -37,12 +42,12 @@ position; this is not a declaration of mechanical clearance.
 Auto duration calculates the nominal round trip for the existing
 60 motor RPM Mode 7 feedback supervision (peak smoothstep speed is 1.5×
 average), then adds 10% time margin. A 360° excursion on the 101:1 joint
-has a nominal minimum of 303 s and automatic duration of 333.3 s plus holds;
+has a nominal minimum of 303 s and automatic duration of 333.300 s (2 ms) or 333.304 s (4 ms) plus holds;
 this is not a hardware qualification. Uncheck Auto duration for manual timing.
 The preview shows the two movement legs and returns to zero degrees.
 The firmware captures each actual reference during preparation. Live angles
 are relative to that reference; raw positions remain in tooltips and UART
-logs. The extended status protocol advertises SYNC_GROUP2; update the desktop
+logs. The extended status protocol advertises SYNC_GROUP3; update the desktop
 and firmware together.
 
 Stop All, terminal completion and faults stop emitting SYNC, attempt
@@ -56,7 +61,7 @@ No automatic re-arm.
 
 The live table shows the actual feedback and corresponding previously
 applied target (not the just-staged target). Feedback is polled by the
-desktop; the 2 ms control cycle stays on the MCU. Terminal status is
+desktop; the selected control cycle stays on the MCU. Terminal status is
 collected for each selected motor.
 
 ## Verification
@@ -90,10 +95,30 @@ alarms or unqualified states are not repaired by assumption. All selected
 entries are checked before performing that disable recovery.
 
 If the normal final hold has valid correlated feedback but has not settled,
-the group continues commanding the final reference for up to the existing
-1200 ms stationary-check budget. Completion still requires the original
-strict velocity/position evidence. Tracking, transport and peer supervision
+the group continues commanding the final reference for up to the group-specific 3000 ms settling budget. Completion requires fresh
+feedback within 128 encoder counts and ±3 motor RPM for the existing spaced
+consecutive observation requirement. Normal post-disable group settling
+uses these same tolerances with fresh SDO samples; drive status, current,
+initial stationary checks and live tracking limits remain unchanged. Tracking, transport and peer supervision
 remain active. Timeout remains a fault followed by group disable. A local
 guard failure also emits SYNC_GUARD_DIAG after disable attempts. This does
 not relax the pending-target recovery rule or fix unobserved physical CAN
 errors.
+
+The wire command is `SYNC_CLEAR,<id>,<duration_ms>,<period_ms>`. Firmware
+also accepts the earlier duration-only command at 2 ms. The new desktop
+requires the explicit SYNC_GROUP3 capability. The Tiva retains its existing
+bounded individual CAN transmit window even when the group slot is longer.
+Feedback must correlate before the SYNC slot; no late frame is accepted for
+a later transaction.
+
+SYNC_CONFIG reports the selected timing. SYNC_TIMING reports the failing
+stage, node, confirmed TX and last RX timestamp, plus scheduler timing.
+SYNC_AXIS_TIMING reports correlated reply counts and last/peak response
+latency per drive. On Tiva, SYNC_CAN_AT_FAULT and SYNC_CAN_CYCLE_DELTA report
+cached controller evidence captured before any cleanup writes: TEC/REC,
+queue state, last received ID, observed CAN error-counter increments and TX
+attempts/confirmations. Counts are observed controller events, not an
+external bus trace. A confirmed CAN transmission can be ACKed by any peer,
+so it does not prove the intended motor consumed it. A missing TPDO with
+no observed ACK error is not evidence of a missing CAN ACK.

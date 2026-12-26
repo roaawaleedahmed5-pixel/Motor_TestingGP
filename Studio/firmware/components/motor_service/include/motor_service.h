@@ -5,6 +5,14 @@
 #include "motor_settling.h"
 #include "motion_profile.h"
 
+/* Cached transport observations only; no extra CAN/interrupt activity. */
+typedef struct {
+    uint32_t tx_attempts, tx_ok, rx_frames, ack, bit1, bit0, stuff, form, crc;
+    uint32_t sts, err, rx_queued, rx_high_water, last_rx_id;
+    int64_t last_rx_us;
+    bool fault, rx_overrun;
+} MotorCanEvidence;
+
 /* Single-owner diagnostic platform. CAN operations must be bounded,
  * health must report actual transport faults, time is monotonic in us,
  * and wait() must permit time and receive processing to advance. */
@@ -14,6 +22,7 @@ typedef struct {
     const char *(*prepare_detection)(void);
     bool (*transport_clean)(void);
     void (*report_transport)(void);
+    void (*capture_can_evidence)(MotorCanEvidence *);
     const char *(*recover_transport)(void);
     int64_t (*now_us)(void);
     void (*wait)(void);
@@ -202,7 +211,7 @@ typedef struct {
     const char *reason;
 } MotorSyncStatus;
 bool motor_service_sync_active(void);
-const char *motor_service_sync_clear(uint32_t duration_ms);
+const char *motor_service_sync_clear(uint32_t duration_ms,uint32_t period_ms);
 const char *motor_service_sync_axis(uint8_t node, int32_t offset, const MotorInitSettings *settings);
 const char *motor_service_sync_prepare(void);
 const char *motor_service_sync_start(void);

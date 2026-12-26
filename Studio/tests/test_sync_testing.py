@@ -76,7 +76,7 @@ def test_sync_wire_and_per_motor_configuration():
     profile = SyncProfile((3, 4), (1000, -2000), 4000)
     for request in SyncTestingService(MockConnection()).prepare_requests(profile, MotorSettings(), True):
         request()
-    assert sent[0] == "SYNC_CLEAR,4294967295,4000"
+    assert sent[0] == "SYNC_CLEAR,4294967295,4000,2"
     assert sent[-1] == "SYNC_PREPARE,4294967295"
     for node, offset, command in zip(profile.nodes, profile.offsets, sent[1:-1]):
         assert command.startswith(f"SYNC_ADD,4294967295,{node},{offset},{MOTOR_CONFIG[node]['voltage']},")
@@ -99,7 +99,7 @@ def test_live_group_controls():
         assert view.prepare.isEnabled() and not view.start.isEnabled()
         view.show_status(SyncStatus(2,2,2,0,2800,3,0,0,1044,False,True,"NONE"))
         assert view.start.isEnabled() and view.stop.isEnabled()
-        assert not view.prepare.isEnabled() and not view.scan.isEnabled()
+        assert not view.prepare.isEnabled() and not view.scan.isEnabled() and not view.period.isEnabled()
         assert view.table.horizontalHeaderItem(2).text() == "NMT at scan"
         view.table.cellWidget(0,4).setValue(360)
         assert view.table.cellWidget(0,4).value() == 360
@@ -148,9 +148,13 @@ def test_automatic_duration_from_joint_angles():
         submitted=[]
         view.prepare_requested.connect(submitted.append)
         view.prepare.click()
-        assert submitted[0].duration_ms==333300
+        assert submitted[0].duration_ms==333300 and submitted[0].period_ms==2
         assert submitted[0].offsets==(3309568,3309568)
         assert view.samples.item(4,1).text()=="360.00"
+        view.period.setCurrentIndex(view.period.findData(4))
+        assert view.duration.value()==333304
+        view.prepare.click()
+        assert submitted[-1].period_ms==4 and submitted[-1].duration_ms==333304
         view.auto_duration.setChecked(False)
         assert view.duration.isEnabled()
         view.duration.setValue(400000)
@@ -159,3 +163,21 @@ def test_automatic_duration_from_joint_angles():
     finally:
         view.close()
         app.processEvents()
+
+def test_period_validation_and_wire():
+    from robot_studio.communication.protocol import MotorSettings
+    from robot_studio.modules.sync_testing.service import SyncTestingService
+    with pytest.raises(ValueError):
+        SyncProfile((2,3),(0,0),4000,3)
+    with pytest.raises(ValueError):
+        SyncProfile((2,3),(0,0),4004,4)
+    p = SyncProfile.from_degrees((2,3),(360,360),333304,4)
+    assert p.automatic_duration==333304
+    assert p.at(p.duration_ms/2)==p.offsets
+    sent=[]
+    class Connection:
+        def request(self, command, parser, timeout):
+            sent.append(command(7))
+    for request in SyncTestingService(Connection()).prepare_requests(p,MotorSettings(),True):
+        request()
+    assert sent[0]=="SYNC_CLEAR,7,333304,4"
