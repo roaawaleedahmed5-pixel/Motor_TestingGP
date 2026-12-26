@@ -47,10 +47,19 @@ Kt i = J dw/dt + B w + Tc sign(w) + T_load/gear
 | J | true motor current, acceleration | Kt. The datasheet gives 0.69e-4 kg m2 |
 | K (gear) | output torque and gear twist | an angle sensor on the output side |
 
-The reported current (0x6078) cannot be used, see `research.md`. Without a current
-the recordings only give Ke + R B/Kt: 0.103 (J4) and 0.092 V s/rad (J5), about half of
-the datasheet estimate. The meaning of 100 % PWM is not documented, so
-this is not yet a value for the model.
+The reported current (0x6078) cannot be used as the motor current `i`. Joint 5, runs up to
+165 rpm output (`research.md`, "Current reading at high speed"):
+
+- Below a cutoff it reads 0.004 A. Unloaded, that is any speed under about 65 to 75 rpm output.
+- Above it, it behaves like the current drawn from the 24 V supply minus roughly 0.15 A. This is a
+  conclusion from a fit, not a measurement. Run 4 below confirms or rejects it.
+
+Without a current the recordings give Ke + R B/Kt: 0.103 (J4, slow runs only) and 0.086 to
+0.092 V s/rad (J5), less than half of the datasheet estimate. The meaning of 100 % PWM is not
+documented, so this is not yet a value for the model.
+
+What replaces the current: the motor current follows from the voltage, `i = (V - Ke w)/R`, once run 3
+has given R/Kt. No current sensor is needed for that. It rests on Kt = Ke, as the model assumes.
 
 ## Recordings to make
 
@@ -63,7 +72,7 @@ each way, so nothing may be attached that could wind up.
 1. **Shaft check.** Mark the output flange. Run 5 rpm for 10 s. The mark must turn about 300 degrees (0.83 turn), the last `output_angle_deg` in the CSV. If it makes about 7.5 turns, the gear ratio in Studio and `load_estimation_data.m` is wrong.
 2. **Speed staircase, no load.** 3, 6, 10 and 16 rpm, then the same negative, 3 s or longer each. Gives the voltage-speed line, B and Tc.
 3. **Known load.** A lever with a known mass, for example 1 kg at 0.20 m (1.96 N m; the rating is 5.4 N m). Pass slowly through horizontal, up and down. Half the difference between up and down is friction; the average is the load. Secure the mass and check the travel first.
-4. **Current reference.** An ammeter in the 24 V line during runs 2 and 3. Subtract the reading with the drive disabled. Motor current is approximately line current / PWM fraction.
+4. **Current reference.** An ammeter in the 24 V line, nothing on the output. Load `docs/current_check_profile.csv`: 60, 80, 100, 120, 140 and 160 rpm for 8 s each. Note the ammeter at each speed and once with the drive disabled, and subtract the latter. If ammeter minus Studio current is the same at every speed from 100 rpm up (about 0.15 A), the drive reports supply current and that difference is its offset. If not, use only the ammeter. Motor current is approximately line current / PWM fraction.
 5. **Acceleration.** Reversals between -10 and 10 rpm, for J. At 17 samples per second only a few samples fall in each change, so repeat it several times.
 6. **Validation.** One different profile that is not used for fitting.
 

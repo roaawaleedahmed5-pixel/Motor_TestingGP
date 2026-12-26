@@ -182,6 +182,24 @@ The team asked for the output speed in Studio, with the motor maximum as the lim
 - New firmware limit on nodes 4 to 6: 1494 motor rpm = 166 output rpm, the datasheet rating. Other nodes stay at 50 motor rpm. **This is above the bench evidence, again an exception to rule 1 of the constitution, at the team's request.** Highest completed so far: 150 motor rpm (16.7 output), runs b60087f1 and c9d1ea38 on node 5.
 - The time allowed to reach a speed is now 0.5 s plus 1.5 times the drive's own ramp, never less than before (2 s, or 4 s to stop). A full reversal needs 3 s at 1000 rpm/s.
 - The overspeed margin is 10 motor rpm, or 5 % for steps above 200 motor rpm.
-- Verified by simulation: full reversal at 1494, STOP at 1494, overspeed at 1494, and a supply too weak for the speed. The firmware (SHA256 D13F410B...) was flashed on 2026-12-26 at 14:36 and verified by read-back. It has not yet run a motor: its command parser still dropped table speeds above 1000 motor rpm (111 output) without a reply, so Studio timed out on Prepare (runs dfc8dc36 and a84c930f, 165 rpm output). The parser is fixed in the source and tested up to 1494. That build (SHA256 2D780332...) was flashed on 2026-12-26 at 14:58: the first attempt failed at 89 % (programming error 0x1), the retry at 50 kHz was verified by read-back. The Tiva then stored a 1485 and a -1494 rpm step and refused 1495 with PROFILE_SPEED_RANGE; motor power was off. No motor has run on it yet.
+- Verified by simulation: full reversal at 1494, STOP at 1494, overspeed at 1494, and a supply too weak for the speed. The firmware (SHA256 D13F410B...) was flashed on 2026-12-26 at 14:36 and verified by read-back. It has not yet run a motor: its command parser still dropped table speeds above 1000 motor rpm (111 output) without a reply, so Studio timed out on Prepare (runs dfc8dc36 and a84c930f, 165 rpm output). The parser is fixed in the source and tested up to 1494. That build (SHA256 2D780332...) was flashed on 2026-12-26 at 14:58: the first attempt failed at 89 % (programming error 0x1), the retry at 50 kHz was verified by read-back. The Tiva then stored a 1485 and a -1494 rpm step and refused 1495 with PROFILE_SPEED_RANGE; motor power was off. Node 5 then ran on it at up to 165 rpm output, see the next section.
+
+## Current reading at high speed (2026-12-26)
+
+Runs a05a9cc3 (160 rpm output, 3 s), cb723f3f (160, 40 s) and 05bdccd7 (165, 40 s), node 5, no load, fixed firmware 2D780332.
+
+**Measured**
+
+- All completed with reason `NONE`. Hold speed within 0.1 % of the request, overshoot 0.3 to 0.4 %. Supply 24.22 to 24.42 V, also while braking. Mean PWM 56 % at 160 and 58 % at 165, peak 60.3 %. ACK errors 14 in 14873 messages.
+- The reported current (0x6078) moves: 0.24 to 0.25 A in the holds, peak 0.296 A. It stays at 8 raw (0.004 A) below about 65 to 75 rpm output. This corrects "does not follow the motor" above: those runs were all under the cutoff.
+- It falls about 6 % during each 40 s hold at constant speed.
+
+**Fits, not measurements**
+
+- V = 0.086 w + 0.59 sign(w) + 0.0018 dw/dt (motor side, 0.2 V rms).
+- Current above the cutoff: 0.0019 w + 4.0e-6 w^2 + 2.1e-6 w dw/dt - 0.14 A (11 mA rms). With only w^2 and w dw/dt the offset is -0.035 A but the error is larger (12 mA), so the offset is uncertain.
+- It is not the motor current: that must overcome friction at low speed too, and its acceleration part would imply Kt = 0.3 N m/A, three times the voltage constant.
+- It is consistent with supply current minus an offset: J w dw/dt / V predicts 2.8e-6 with the datasheet J, the fit gives 2.1e-6. A delay in the reading would also change this number. An ammeter in the supply line decides (`Studio/docs/PARAMETER_ESTIMATION.md`, run 4).
+- Open: 0x2618 "stationary maximum allowable output" has a range up to 60.9 %. Whether it also limits PWM while turning is not known. Read it before the load runs.
 
 Not known: whether 24 V is enough. With the datasheet constant 0.21 V s/rad, 24.3 V gives at most about 1100 motor rpm (123 output). If the speed is not reached the run ends with `TARGET_TIMEOUT` and the motor is disabled. Braking from high speed can raise the supply above 26.4 V, which ends the run with `MOTOR_VOLTAGE`.

@@ -56,5 +56,14 @@ elseif max(abs(raw.actual_velocity_raw)) > 50 && max(current) - min(current) <= 
     warning("load_estimation_data:currentStuck", ...
         "The reported current stays between %d and %d raw while the motor moves. Do not fit Kt, B or R with it.", ...
         min(current), max(current));
+else
+    % The drive reports about 0.004 A below a cutoff, see docs/PARAMETER_ESTIMATION.md.
+    moving = abs(raw.actual_velocity_raw) > 50 & isfinite(raw.actual_current_raw);
+    cut = moving & abs(raw.actual_current_raw) <= 16;
+    if nnz(cut) >= 5
+        warning("load_estimation_data:currentCutoff", ...
+            "%d of %d moving samples have a current below the drive's cutoff. Those are not measurements, and the others may read low. Do not fit Kt, B or R with this current.", ...
+            nnz(cut), nnz(moving));
+    end
 end
 end

@@ -47,6 +47,15 @@ if max(abs(data.velocity_rpm)) > 5 && max(i) - min(i) <= 0.008
     warning("estimate_motor_parameters:currentStuck", ...
         "The reported current stays between %.3f and %.3f A while the motor moves. Only the speed and voltage are usable; R, J, B and Tc below are meaningless.", ...
         min(i), max(i));
+else
+    % The drive reports about 0.004 A below a cutoff, see docs/PARAMETER_ESTIMATION.md.
+    moving = abs(data.velocity_rpm) > 5 & isfinite(i);
+    cut = moving & abs(i) <= 0.008;
+    if nnz(cut) >= 5
+        warning("estimate_motor_parameters:currentCutoff", ...
+            "%d of %d moving samples have a current below the drive's cutoff. Those are not measurements, and the others may read low. R, J, B and Tc below are meaningless.", ...
+            nnz(cut), nnz(moving));
+    end
 end
 
 % A drive may report current as a magnitude. Give it the sign of the applied voltage.
