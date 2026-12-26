@@ -27,6 +27,7 @@ $tools=Split-Path $gcc
 & $gcc --version | Select-Object -First 1
 $argsGcc = @('-mcpu=cortex-m4','-mthumb','-mfpu=fpv4-sp-d16','-mfloat-abi=hard','-O2','-g','-std=c11','-Wall','-Wextra','-Werror=format','-ffunction-sections','-fdata-sections','-DPART_TM4C123GH6PM','-DTARGET_IS_TM4C123_RB1')
 if ($Studio) {
+    $argsGcc += '-DSTUDIO_FIRMWARE'
     $repo = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
     $motor = Join-Path $repo 'Studio\firmware\components\motor_service'
     $sync = Join-Path $repo 'Studio\firmware\components\sync_service'

@@ -19,6 +19,8 @@ class Worker(QObject):
     mode_status = Signal(object)
     bus_nodes = Signal(object)
     sync_status = Signal(object)
+    sync_telemetry = Signal(str)
+    sync_terminal_collected = Signal()
     experiment_observation = Signal(str, object, object, object)
 
     def __init__(self):
@@ -44,6 +46,8 @@ class Worker(QObject):
         self.experiment_observation.emit(kind, value, time.monotonic_ns(), time.time_ns())
 
     def _log_line(self, line):
+        if line.startswith(("SYNC_", "TIVA_CAN_STATUS,")):
+            self.sync_telemetry.emit(line)
         self.log.emit(line)
         if self._observation_token is not None:
             self._observe("raw", line)
@@ -114,6 +118,8 @@ class Worker(QObject):
                         self._sync_index = (self._sync_index + 1) % value.count
                     if action != "sync_status":
                         self.completed.emit(action, value)
+                    if value.state in (5, 6, 7) and not self._sync_session:
+                        self.sync_terminal_collected.emit()
                 elif action == "mode_status":
                     self.mode_status.emit(completion.value)
                     self._mode_session = (completion.value.state not in (0, 6) or
@@ -137,7 +143,12 @@ class Worker(QObject):
                   self._action is None and time.monotonic() >= self._next_status):
                 self._next_status = time.monotonic() + 0.10
                 self._action = "sync_status"
-                self._sync.request("STATUS", self._sync_index, timeout=85 if self._sync_phase==1 else 5)
+                if self._sync_phase == 1:
+                    self._sync.request("STATUS", self._sync_index, timeout=85)
+                else:
+                    self._sync.request(
+                        "STATUS", self._sync_index,
+                        timeout=0.6, retries=2)
             elif (self._mode_session and not self._connection.pending and
                   self._action is None and time.monotonic() >= self._next_status):
                 self._next_status = time.monotonic() + 0.25
@@ -213,9 +224,11 @@ class Worker(QObject):
             elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
                 self._modes.operation(action[5:].upper(), *args)
             elif action in ("sync_prepare", "sync_start", "sync_stop"):
-                if "SYNC_GROUP4" not in self._connection.capabilities:
+                if "SYNC_GROUP5" not in self._connection.capabilities:
                     raise DeviceError("SYNC_GROUP_UNSUPPORTED")
                 if action == "sync_prepare":
+                    if args[0].gains and "SYNC_GAINS1" not in self._connection.capabilities:
+                        raise DeviceError("SYNC_GAINS_UNSUPPORTED")
                     self._chain = self._sync.prepare_requests(*args)
                     self._chain.pop(0)()
                 else:

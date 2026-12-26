@@ -45,6 +45,19 @@ def test_diagnostics_and_bounded_retention():
     assert "LOCKED_CONTROLLER_HEARTBEAT_TX" in h.raw_text()
 
 
+def test_clear_history_and_sync_diagnostics():
+    h = ActivityHistory(event_limit=1, raw_limit=1)
+    h.capture("SYNC_TPDO_DIAG,node=3,detail=TIMEOUT")
+    h.capture("SYNC_AXIS_FAULT,node=3,nmt=5")
+    assert h.events[-1].level == "ERROR"
+    assert h.events_dropped == 1
+    assert h.raw_dropped == 1
+    h.clear()
+    assert not h.events and not h.raw
+    assert h.events_dropped == h.raw_dropped == 0
+    h.capture("SYNC_TPDO_DIAG,node=2,detail=TIMEOUT")
+    assert len(h.events) == 1
+
 def test_sdo_progress_and_reset():
     h=ActivityHistory()
     for step in (0,0,1,1,2):

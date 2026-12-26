@@ -1,0 +1,19 @@
+﻿../Firmware/TivaC/studio_main.c:41:    for (unsigned i = 0; i < 64U && tiva_uart_getc(&c); ++i) {
+../Firmware/TivaC/studio_main.c:69:    tiva_uart_tx_poll();
+../Firmware/TivaC/studio_main.c:74:    if (tiva_uart_tx_enqueue_line(line)) return true;
+../Firmware/TivaC/studio_main.c:83:    return !queue_fault && !cmd_count && tiva_uart_tx_enqueue_optional(line);
+../Firmware/TivaC/studio_main.c:226:    if (!aq_stream_token || queue_fault || cmd_count || !tiva_uart_tx_stream_ready()) return;
+../Firmware/TivaC/studio_main.c:237:    if (tiva_uart_tx_enqueue_line(line))
+../Firmware/TivaC/studio_main.c:374:    if (queue_fault || cmd_count || !tiva_uart_tx_stream_ready())
+../Firmware/TivaC/tiva_platform.c:63:bool tiva_uart_getc(int *ch)
+../Firmware/TivaC/tiva_platform.c:92:bool tiva_uart_tx_enqueue_line(const char *line)
+../Firmware/TivaC/tiva_platform.c:108:bool tiva_uart_tx_enqueue_optional(const char *line)
+../Firmware/TivaC/tiva_platform.c:117:    return tiva_uart_tx_enqueue_line(line);
+../Firmware/TivaC/tiva_platform.c:121:bool tiva_uart_tx_stream_ready(void)
+../Firmware/TivaC/tiva_platform.c:127:void tiva_uart_tx_poll(void)
+../Firmware/TivaC/tiva_platform.h:11:bool tiva_uart_getc(int *ch);
+../Firmware/TivaC/tiva_platform.h:14:bool tiva_uart_tx_enqueue_line(const char *line);
+../Firmware/TivaC/tiva_platform.h:15:bool tiva_uart_tx_enqueue_optional(const char *line);
+../Firmware/TivaC/tiva_platform.h:16:bool tiva_uart_tx_stream_ready(void);
+../Firmware/TivaC/tiva_platform.h:17:void tiva_uart_tx_poll(void);
+firmware/components/studio_protocol/studio_protocol.c:256:    bool status=len==11 && !memcmp(line,"SYNC_STATUS",len);

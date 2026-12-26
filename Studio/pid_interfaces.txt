@@ -1,0 +1,101 @@
+﻿firmware/components/motor_service/include/motion_profile.h:12:#define MOTION_TRACKING_COUNTS 2048
+firmware/components/motor_service/include/motion_profile.h:32:/* Group terminal tolerance only; does not alter live tracking or arming. */
+firmware/components/motor_service/include/motor_service.h:225:const char *motor_service_sync_axis(uint8_t node, int32_t offset, const MotorInitSettings *settings, uint32_t max_rpm, uint32_t tracking_limit);
+firmware/components/motor_service/motion_scheduler.c:18:     * No interrupt masking, relative drift, catch-up or early RPDO. */
+firmware/components/motor_service/motion_stream.c:68:    if(error>MOTION_TRACKING_COUNTS) return "MOTION_TRACKING_LIMIT";
+firmware/components/motor_service/motion_stream.c:96:        (s->min_position>s->reference-(int32_t)p->amplitude+MOTION_TRACKING_COUNTS ||
+firmware/components/motor_service/motion_stream.c:97:         s->max_position<s->reference+(int32_t)p->amplitude-MOTION_TRACKING_COUNTS))
+firmware/components/motor_service/motor_service.c:73:    uint32_t tracking_limit[MOTOR_BUS_MAX_NODES];
+firmware/components/motor_service/motor_service.c:79:    } tracking[MOTOR_BUS_MAX_NODES];
+firmware/components/motor_service/motor_service.c:618:    /* UART task may signal a stop without taking CAN ownership. Finish any
+firmware/components/motor_service/motor_service.c:968:            /* No overlap, duplicates, unexpected widths or silent skipped PDOs. */
+firmware/components/motor_service/motor_sync_executor.inc:96:const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings,uint32_t max_rpm,uint32_t tracking_limit)
+firmware/components/motor_service/motor_sync_executor.inc:99:    if(!sync_run.duration || !settings || !tracking_limit || tracking_limit>INT32_MAX || !max_rpm || max_rpm>INT32_MAX/10U || sync_run.count>=MOTOR_BUS_MAX_NODES ||
+firmware/components/motor_service/motor_sync_executor.inc:101:    /* Signed position arithmetic must fit even with the tracking reserve.
+firmware/components/motor_service/motor_sync_executor.inc:115:    sync_run.tracking_limit[i]=tracking_limit;
+firmware/components/motor_service/motor_sync_executor.inc:236:    ++sync_run.tracking[i].samples;
+firmware/components/motor_service/motor_sync_executor.inc:237:    sync_run.tracking[i].sum+=error;
+firmware/components/motor_service/motor_sync_executor.inc:238:    sync_run.tracking[i].sum_squared+=(double)error*(double)error;
+firmware/components/motor_service/motor_sync_executor.inc:239:    if(error>sync_run.tracking[i].peak)
+firmware/components/motor_service/motor_sync_executor.inc:240:        sync_run.tracking[i].peak=error;
+firmware/components/motor_service/motor_sync_executor.inc:244:     * Tracking and excursion supervision remain active on every cycle. */
+firmware/components/motor_service/motor_sync_executor.inc:248:        distance(actual,sync_run.stream.axes[i].applied_target)<=sync_run.tracking_limit[i];
+firmware/components/motor_service/motor_sync_executor.inc:357:                (unsigned long)sync_run.tracking[i].samples,
+firmware/components/motor_service/motor_sync_executor.inc:358:                (unsigned long long)sync_run.tracking[i].peak,
+firmware/components/motor_service/motor_sync_executor.inc:359:                (unsigned long long)sync_run.tracking[i].sum,
+firmware/components/motor_service/motor_sync_executor.inc:360:                sync_run.tracking[i].samples ?
+firmware/components/motor_service/motor_sync_executor.inc:361:                    sync_run.tracking[i].sum_squared/sync_run.tracking[i].samples : 0.0);
+src/robot_studio/acquisition.py:129:def parse_frame(parts, expected_kind, sequence=None):
+src/robot_studio/acquisition.py:130:    if len(parts) != 8 or parts[0] != expected_kind:
+src/robot_studio/acquisition.py:634:        frame, size, kind = parse_frame(request("AQ_FRAME", seq), "AQ_FRAME", seq)
+src/robot_studio/acquisition.py:635:        if (kind != "RX" or size != -1 or not status["started_us"] <= frame.timestamp_us
+src/robot_studio/acquisition.py:798:    output.mkdir(parents=True, exist_ok=False)
+src/robot_studio/communication/connection.py:1:"""Single-owner serial session and non-blocking response lifecycle.
+src/robot_studio/communication/connection.py:100:        """Bounded, non-blocking RX work; return Completion once per request.
+src/robot_studio/matlab_export.py:146:    """Write the simple CSV for either kind of recording folder."""
+src/robot_studio/modules/acquisition/dataset.py:1:"""Read-only loading and checking of recorded acquisition folders. No GUI, no serial."""
+src/robot_studio/modules/acquisition/matlab_export.py:54:            print(f"SKIPPED  {folder.name}: {exc}")
+src/robot_studio/modules/experiments/analysis.py:17:def tracking(pairs, max_gap_s):
+src/robot_studio/modules/experiments/analysis.py:368:            "position_tracking": tracking(position_pairs, 0.5),
+src/robot_studio/modules/experiments/analysis.py:369:            "velocity_tracking": tracking(velocity_pairs, 0.5),
+src/robot_studio/modules/experiments/datasets.py:263:                    kind = "HISTORICAL_START_REQUEST"
+src/robot_studio/modules/experiments/datasets.py:265:                    kind = "CONTROLLER_SESSION_START"
+src/robot_studio/modules/experiments/datasets.py:267:                    kind = None
+src/robot_studio/modules/experiments/datasets.py:268:                if kind:
+src/robot_studio/modules/experiments/datasets.py:269:                    entry = {"type": kind, "host_monotonic_ns": offset, "host_wall_ns": wall, "fields": {}}
+src/robot_studio/modules/experiments/plot.py:34:        self.setMouseTracking(True)
+src/robot_studio/modules/experiments/profiles.py:114:        raise ValueError("Waypoint CSV exceeds 64 KiB")
+src/robot_studio/modules/experiments/reporting.py:8:CATEGORIES = ("Experiment summary", "Position performance", "Velocity performance", "Trajectory tracking",
+src/robot_studio/modules/experiments/reporting.py:91:        ("Trajectory tracking", "Completed cycles", only7(timing.get("cycles")), "cycles", "Reported completed interpolation cycles"),
+src/robot_studio/modules/experiments/reporting.py:92:        ("Trajectory tracking", "Completion", only7(metrics.get("trajectory_completion_percent")), "%", "Completed cycles / planned cycles"),
+src/robot_studio/modules/experiments/reporting.py:127:        ("Dataset quality", "Observation slot deferrals", number(export.get("slot_wait")), "opportunities", "A skipped formatting opportunity is not a lost observation"),
+src/robot_studio/modules/experiments/reporting.py:135:    for category, key, unit in (("Position performance", "position_tracking", "counts"),
+src/robot_studio/modules/experiments/reporting.py:136:                                ("Velocity performance", "velocity_tracking", "raw")):
+src/robot_studio/modules/experiments/reporting.py:139:        applicable = synthetic or (mode in (None, 7) if key == "position_tracking" else mode in (None, 3))
+src/robot_studio/modules/experiments/session.py:65:    def observe(self, kind, value, mono, wall):
+src/robot_studio/modules/experiments/session.py:69:            if kind != "raw" or not value.startswith(self._boundary):
+src/robot_studio/modules/experiments/session.py:74:        if kind == "status":
+src/robot_studio/modules/experiments/storage.py:53:    def offer(self, kind, value, *, wait=False):
+src/robot_studio/modules/experiments/storage.py:56:        if kind == "sample":
+src/robot_studio/modules/experiments/storage.py:61:                self._queue.put((kind, value), timeout=0.1)
+src/robot_studio/modules/experiments/storage.py:68:            self._queue.put_nowait((kind, value))
+src/robot_studio/modules/experiments/storage.py:71:            self.drops[kind] += 1
+src/robot_studio/modules/experiments/storage.py:92:            self.path.mkdir(parents=True, exist_ok=False)
+src/robot_studio/modules/experiments/storage.py:105:                        kind, value = self._queue.get(timeout=0.1)
+src/robot_studio/modules/experiments/storage.py:107:                        kind = None
+src/robot_studio/modules/experiments/storage.py:108:                    if kind == "sample":
+src/robot_studio/modules/experiments/storage.py:110:                    elif kind in ("event", "raw"):
+src/robot_studio/modules/experiments/storage.py:111:                        stream = events if kind == "event" else raw
+src/robot_studio/modules/experiments/view.py:127:        self.kind = QComboBox()
+src/robot_studio/modules/experiments/view.py:130:            self.kind.addItem(name, mode)
+src/robot_studio/modules/experiments/view.py:133:        bar.addWidget(self.kind, 1)
+src/robot_studio/modules/experiments/view.py:194:        self.kind.currentIndexChanged.connect(self._change_profile)
+src/robot_studio/modules/experiments/view.py:205:        mode = self.kind.currentData()
+src/robot_studio/modules/experiments/view.py:541:            kind = event["type"]
+src/robot_studio/modules/experiments/view.py:543:            if kind in ("MODE_STATE", "DEMO_END"):
+src/robot_studio/modules/experiments/view.py:547:                name = named_events.get(kind)
+src/robot_studio/modules/experiments/view.py:951:            self.kind.setCurrentIndex(0)
+src/robot_studio/modules/simple/view.py:558:            return "Workingظخ please wait."
+src/robot_studio/modules/sync_testing/service.py:50:    tracking_deg: float | None = None
+src/robot_studio/modules/sync_testing/service.py:63:        if self.tracking_deg is not None:
+src/robot_studio/modules/sync_testing/service.py:64:            if not math.isfinite(self.tracking_deg) or self.tracking_deg <= 0:
+src/robot_studio/modules/sync_testing/service.py:65:                raise ValueError("Enter a positive tracking tolerance")
+src/robot_studio/modules/sync_testing/service.py:66:            if any(not 1 <= degrees_to_counts(n, self.tracking_deg) <= 2147483647
+src/robot_studio/modules/sync_testing/service.py:68:                raise ValueError("Tracking tolerance exceeds encoder representation")
+src/robot_studio/modules/sync_testing/service.py:75:    def from_degrees(cls, nodes, degrees, duration_ms, period_ms=2, desired_rpm=MODE7_DEFAULT_RPM, tracking_deg=None):
+src/robot_studio/modules/sync_testing/service.py:82:        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms, period_ms, desired_rpm, tracking_deg)
+src/robot_studio/modules/sync_testing/service.py:157:                      2048 if profile.tracking_deg is None else
+src/robot_studio/modules/sync_testing/service.py:158:                      degrees_to_counts(node, profile.tracking_deg))
+src/robot_studio/modules/sync_testing/view.py:73:        tracking_row = QHBoxLayout()
+src/robot_studio/modules/sync_testing/view.py:74:        tracking_row.addWidget(QLabel("Tracking tolerance (output degrees)"))
+src/robot_studio/modules/sync_testing/view.py:75:        self.tracking = QDoubleSpinBox()
+src/robot_studio/modules/sync_testing/view.py:76:        self.tracking.setDecimals(4)
+src/robot_studio/modules/sync_testing/view.py:77:        self.tracking.setRange(0, 233597)
+src/robot_studio/modules/sync_testing/view.py:78:        self.tracking.setSpecialValueText("Legacy regression")
+src/robot_studio/modules/sync_testing/view.py:79:        self.tracking.setValue(0)
+src/robot_studio/modules/sync_testing/view.py:80:        tracking_row.addWidget(self.tracking)
+src/robot_studio/modules/sync_testing/view.py:81:        layout.addLayout(tracking_row)
+src/robot_studio/modules/sync_testing/view.py:171:        self.tracking.setEnabled(not self.active and not self._busy)
+src/robot_studio/modules/sync_testing/view.py:183:                                        self.tracking.value() or None)
+src/robot_studio/worker.py:45:    def _observe(self, kind, value):
+src/robot_studio/worker.py:46:        self.experiment_observation.emit(kind, value, time.monotonic_ns(), time.time_ns())

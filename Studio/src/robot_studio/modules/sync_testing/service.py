@@ -47,8 +47,16 @@ class SyncProfile:
     duration_ms: int
     period_ms: int = 2
     desired_rpm: int = MODE7_DEFAULT_RPM
+    tracking_deg: float | None = None
+    gains: tuple = ()
 
     def __post_init__(self):
+        if self.gains:
+            from ..dynamic_characterization.gain_parameters import GainParameters
+            if len(self.gains) != len(self.nodes):
+                raise ValueError("Provide gains for every selected motor")
+            if any(not isinstance(g, GainParameters) for g in self.gains):
+                raise ValueError("Invalid gain configuration")
         if not 2 <= len(self.nodes) <= len(MOTOR_CONFIG):
             raise ValueError("Select at least two configured motors")
         if len(set(self.nodes)) != len(self.nodes) or any(n not in MOTOR_CONFIG for n in self.nodes):
@@ -59,20 +67,26 @@ class SyncProfile:
             raise ValueError("Select a 2 ms or 4 ms synchronization period")
         if not 0 < self.desired_rpm <= min(MOTOR_CONFIG[n]["max_rpm"] for n in self.nodes):
             raise ValueError("Desired RPM must be within selected motor ratings")
+        if self.tracking_deg is not None:
+            if not math.isfinite(self.tracking_deg) or self.tracking_deg <= 0:
+                raise ValueError("Enter a positive tracking tolerance")
+            if any(not 1 <= degrees_to_counts(n, self.tracking_deg) <= 2147483647
+                   for n in self.nodes):
+                raise ValueError("Tracking tolerance exceeds encoder representation")
         step = 2 * self.period_ms
         if (type(self.duration_ms) is not int or not MODE7_MIN_ROUND_TRIP_MS <= self.duration_ms <= MODE7_MAX_ROUND_TRIP_MS
                 or self.duration_ms % step):
             raise ValueError(f"Use a round-trip duration of at least 4000 ms in {step} ms increments")
 
     @classmethod
-    def from_degrees(cls, nodes, degrees, duration_ms, period_ms=2, desired_rpm=MODE7_DEFAULT_RPM):
+    def from_degrees(cls, nodes, degrees, duration_ms, period_ms=2, desired_rpm=MODE7_DEFAULT_RPM, tracking_deg=None):
         nodes, degrees = tuple(nodes), tuple(degrees)
         if len(nodes) != len(degrees) or any(n not in MOTOR_CONFIG for n in nodes):
             raise ValueError("Select configured motors and supply their output angles")
         if any(not math.isfinite(a)
                for n, a in zip(nodes, degrees)):
             raise ValueError("Angle must be finite")
-        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms, period_ms, desired_rpm)
+        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms, period_ms, desired_rpm, tracking_deg)
 
     @property
     def minimum_duration(self):
@@ -136,17 +150,24 @@ class SyncTestingService:
     def __init__(self, connection):
         self.connection = connection
 
-    def request(self, name, *fields, timeout=5):
+    def request(self, name, *fields, timeout=5, retries=0):
         from ...communication.protocol import _command
         self.connection.request(
             lambda rid: ",".join((_command("SYNC_" + name, rid), *(str(f) for f in fields))),
-            parse_sync_status, timeout)
+            parse_sync_status, timeout,
+            **({"retries": retries} if name == "STATUS" and retries else {}))
 
     def prepare_requests(self, profile, settings, confirmed):
         from dataclasses import replace
         def add(node, offset):
             axis = replace(settings, nominal_voltage=MOTOR_CONFIG[node]["voltage"])
-            fields = (node, offset, axis.nominal_voltage, *axis.values(), int(confirmed), MOTOR_CONFIG[node]["max_rpm"])
+            fields = (node, offset, axis.nominal_voltage, *axis.values(), int(confirmed), MOTOR_CONFIG[node]["max_rpm"],
+                      2048 if profile.tracking_deg is None else
+                      degrees_to_counts(node, profile.tracking_deg))
+            if profile.gains:
+                fields += profile.gains[
+                    profile.nodes.index(node)
+                ].as_tuple()
             return lambda: self.request("ADD", *fields)
         return [lambda: self.request("CLEAR", profile.duration_ms, profile.period_ms),
                 *(add(node, offset) for node, offset in zip(profile.nodes, profile.offsets)),

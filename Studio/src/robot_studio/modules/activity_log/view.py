@@ -33,6 +33,9 @@ class ActivityLogView(QWidget):
         save_button = QPushButton("Save raw...")
         save_button.clicked.connect(self.save_raw)
         toolbar.addWidget(save_button)
+        self.clear_button = QPushButton("Clear log")
+        self.clear_button.clicked.connect(self.clear_log)
+        toolbar.addWidget(self.clear_button)
         layout.addLayout(toolbar)
         self.table = QTreeWidget()
         self.table.setColumnCount(4)
@@ -69,6 +72,10 @@ class ActivityLogView(QWidget):
             "MOTION_PREFLIGHT_RELEASE", "CAN_STATUS", "INIT_ENTRY",
             "INIT_WATCHDOG_HEARTBEAT", "MOTOR_LIFECYCLE", "MODE_FAULT_DISABLE",
             "STUDIO_RT_CORES",
+            "SYNC_TPDO_DIAG", "SYNC_AXIS_FAULT",
+            "SYNC_CAN_AT_FAULT", "SYNC_CAN_CYCLE_DELTA",
+            "SYNC_AXIS_TERMINAL", "SYNC_GUARD_DIAG",
+            "SYNC_TPDO_FRAME", "SYNC_HOLD_DIAG", "SYNC_DISABLE",
         ):
             fields = detail.split(",")[1:]
             # Keep the exact original diagnostic in the tooltip and raw view.
@@ -134,6 +141,10 @@ class ActivityLogView(QWidget):
     def observe_mode(self, result, node):
         self._change(self.history.observe_mode(result, node))
         self._summary()
+
+    def clear_log(self):
+        self.history.clear()
+        self.rebuild()
 
     def copy_view(self):
         items = self.table.selectedItems()

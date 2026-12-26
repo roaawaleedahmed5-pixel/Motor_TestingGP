@@ -211,8 +211,18 @@ typedef struct {
     const char *reason;
 } MotorSyncStatus;
 bool motor_service_sync_active(void);
+
+typedef struct {
+    uint8_t node;
+    uint64_t timestamp_us;
+    int32_t target;
+    int32_t actual;
+} MotorSyncTrace;
+
+bool motor_service_sync_trace(unsigned index, MotorSyncTrace *out);
+
 const char *motor_service_sync_clear(uint32_t duration_ms,uint32_t period_ms);
-const char *motor_service_sync_axis(uint8_t node, int32_t offset, const MotorInitSettings *settings, uint32_t max_rpm);
+const char *motor_service_sync_axis(uint8_t node, int32_t offset, const MotorInitSettings *settings, uint32_t max_rpm, uint32_t tracking_limit);
 const char *motor_service_sync_prepare(void);
 const char *motor_service_sync_start(void);
 const char *motor_service_sync_stop(void);

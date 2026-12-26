@@ -21,9 +21,17 @@ static bool requalification_required(const char *e)
 }
 
 
+static bool gains_valid(const MotorInitSettings *s)
+{
+    return s->configure_gains == 0 || s->configure_gains == 2 || (s->configure_gains == 1 &&
+        s->velocity_kp <= 10000 && s->velocity_ti_ms >= 2 &&
+        s->velocity_ti_ms <= 2000 && s->position_kp >= 60 &&
+        s->position_kp <= 30000);
+}
+
 static bool settings_valid(const MotorInitSettings *s)
 {
-    return s && (s->producer == 100 || s->producer == 1000) &&
+    return s && gains_valid(s) && (s->producer == 100 || s->producer == 1000) &&
         (s->consumer_timeout == 1000 || s->consumer_timeout == 2000) &&
         (s->current_limit == 3503 || s->current_limit == 7003) &&
         (s->profile_velocity == 0 || s->profile_velocity == 100) &&
@@ -205,6 +213,57 @@ static const char *write_verify(const MotorInitIo *io,uint8_t expected,bool conf
     return "INIT_CONFIG_RETRY_EXHAUSTED";
 }
 
+/* Gain updates are isolated from ordinary configuration. An uncertain
+ * write never authorizes a replay or a subsequent enable. */
+static const char *configure_gains(const MotorInitIo *io, uint8_t expected,
+    bool confirmed, const MotorInitReport *anchor, const MotorInitSettings *settings)
+{
+    const uint16_t index[]={0x60f9,0x60f9,0x60fb};
+    const uint8_t sub[]={1,2,1};
+    const uint32_t desired[]={settings->velocity_kp,settings->velocity_ti_ms,settings->position_kp};
+    uint32_t original[3]={0};
+    MotorInitReport state={0};
+    const char *e;
+    for(unsigned i=0;i<3;++i)
+        if((e=io->read(io->context,index[i],sub[i],2,&original[i]))) return e;
+
+    printf("INIT_GAIN_BASELINE,node=%u,kpv=%lu,ti=%lu,kpp=%lu\n",(unsigned)expected,
+        (unsigned long)original[0],(unsigned long)original[1],(unsigned long)original[2]);
+    if(settings->configure_gains == 2) {
+        if((e=motor_lifecycle_snapshot(io,&state))) return e;
+        if(motor_lifecycle_classify(&state,expected,confirmed)!=ENTRY_DISABLED ||
+           !motor_lifecycle_unchanged(anchor,&state))
+            return "INIT_GAIN_STATE";
+        return NULL;
+    }
+    if(((original[0]^desired[0])&1U) ||
+       ((original[2]^desired[2])&1U))
+        return "INIT_GAIN_PARITY";
+
+    for(unsigned i=0;i<3;++i) {
+        if((e=motor_lifecycle_snapshot(io,&state))) return e;
+        if(motor_lifecycle_classify(&state,expected,confirmed)!=ENTRY_DISABLED ||
+           !motor_lifecycle_unchanged(anchor,&state)) return "INIT_GAIN_STATE";
+        if(original[i]!=desired[i]) {
+            if((e=io->configure(io->context,index[i],sub[i],2,desired[i]))) return e;
+        }
+        uint32_t actual=0;
+        if((e=io->read(io->context,index[i],sub[i],2,&actual))) return e;
+        if(actual!=desired[i]) return "INIT_GAIN_READBACK";
+    }
+    for(unsigned i=0;i<3;++i) {
+        uint32_t actual=0;
+        if((e=io->read(io->context,index[i],sub[i],2,&actual))) return e;
+        if(actual!=desired[i]) return "INIT_GAIN_FINAL_READBACK";
+    }
+    if((e=motor_lifecycle_snapshot(io,&state))) return e;
+    if(motor_lifecycle_classify(&state,expected,confirmed)!=ENTRY_DISABLED ||
+       !motor_lifecycle_unchanged(anchor,&state)) return "INIT_GAIN_STATE";
+    printf("INIT_GAIN_VERIFIED,node=%u,kpv=%lu,ti=%lu,kpp=%lu\n",(unsigned)expected,
+        (unsigned long)desired[0],(unsigned long)desired[1],(unsigned long)desired[2]);
+    return NULL;
+}
+
 const char *motor_initialization_run(const MotorInitIo *io, uint8_t expected,
                                      const MotorInitSettings *settings,
                                      MotorInitReport *result)
@@ -259,6 +318,8 @@ const char *motor_initialization_run(const MotorInitIo *io, uint8_t expected,
         (e = write_verify(io,expected,confirmed,&sample,0x6083,0,4,settings->profile_acceleration)) ||
         (e = write_verify(io,expected,confirmed,&sample,0x1016,1,4,consumer)) ||
         (e = write_verify(io,expected,confirmed,&sample,0x1017,0,2,settings->producer))) return e;
+    if(settings->configure_gains &&
+       (e=configure_gains(io,expected,confirmed,&sample,settings))) return e;
     /* Each changed field was already verified by fresh readback, with CW/PWM
      * rechecked after every write; another full 3x18-SDO snapshot loop adds
      * latency and can false-fail on harmless position vibration. */

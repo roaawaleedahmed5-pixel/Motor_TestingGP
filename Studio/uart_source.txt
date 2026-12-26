@@ -1,0 +1,1688 @@
+﻿=== UART BACKEND ===
+/* TM4C123GH6PM CAN0 Studio platform implementation (SPMS376E ch.17).
+ * Preserves proven V5 80 MHz / 20 tq / 80% SP / SJW=4 / DAR=0 configuration. */
+#include "tiva_platform.h"
+#include <stdio.h>
+#include <inttypes.h>
+#include <string.h>
+#include "inc/hw_memmap.h"
+#include "inc/hw_types.h"
+#include "inc/hw_can.h"
+#include "inc/hw_gpio.h"
+#include "inc/hw_sysctl.h"
+#include "inc/hw_timer.h"
+#include "driverlib/sysctl.h"
+#include "driverlib/gpio.h"
+#include "driverlib/pin_map.h"
+#include "driverlib/uart.h"
+#include "driverlib/timer.h"
+
+#define C(reg) HWREG(CAN0_BASE + CAN_O_##reg)
+#define G(reg) HWREG(GPIO_PORTB_BASE + GPIO_O_##reg)
+#define S(reg) HWREG(SYSCTL_##reg)
+
+#define CAN_RX_PIN GPIO_PIN_4
+#define CAN_TX_PIN GPIO_PIN_5
+#define CAN_PINS (CAN_RX_PIN | CAN_TX_PIN)
+#define TX_LATCH HWREG(GPIO_PORTB_BASE + (CAN_TX_PIN << 2))
+
+#define CLOCK_MHZ 80U
+#define RX_FIFO_COUNT 16U
+#define RX_FIFO_MASK ((1U << RX_FIFO_COUNT) - 1U)
+#define TX_OBJ 32U
+#define TX_OBJ_MASK (1U << (TX_OBJ - 17U))
+#define RX_RING_CAP 64U
+#define TX_DEFAULT_TIMEOUT_US 50000LL
+#define TX_TIMED_WINDOW_US 2000LL
+
+_Static_assert(TX_OBJ >= 17U && TX_OBJ <= 32U, "TX object must map to TXRQ2");
+
+typedef struct {
+    CanFrame frame;
+    int64_t rx_us;
+} RxSlot;
+
+static TivaUartPollFn uart_poll_fn, uart_ingress_fn;
+static uint32_t last_timer_tick;
+static uint64_t accum_ticks;
+
+static RxSlot rx_ring[RX_RING_CAP];
+static unsigned rx_head, rx_tail, rx_count, rx_high_water;
+
+static bool can_ready, transport_fault, rx_overrun;
+static const char *fault_reason = "NONE";
+static unsigned tx_attempts, tx_successes, peak_tec, peak_rec;
+static uint32_t rx_frames,last_rx_id;
+static int64_t last_rx_us;
+static unsigned lec_cnt[8];
+static unsigned prev_lec = 7U, prev_err = 0U;
+static unsigned last_sts, last_err;
+
+void tiva_set_uart_poll(TivaUartPollFn fn) { uart_poll_fn = fn; }
+void tiva_set_uart_ingress(TivaUartPollFn fn) { uart_ingress_fn = fn; }
+
+bool tiva_uart_getc(int *ch)
+{
+    if (!UARTCharsAvail(UART0_BASE)) return false;
+    *ch = UARTCharGetNonBlocking(UART0_BASE);
+    return *ch >= 0;
+}
+
+/* Only the cooperative Studio owner accesses this ring (no ISR or other task).
+ * The real-time protocol formats at most 159 characters plus CRLF per reply.
+ * Reserve four whole replies; enqueue is atomic with respect to capacity. */
+#define UART_TX_LINE_MAX 159U
+#define UART_TX_QUEUE_CAP (4U * (UART_TX_LINE_MAX + 2U))
+#define UART_TX_POLL_BUDGET 4U
+static unsigned char uart_tx_ring[UART_TX_QUEUE_CAP];
+static unsigned uart_tx_head, uart_tx_tail, uart_tx_count;
+
+static void uart_tx_push(unsigned char c)
+{
+    uart_tx_ring[uart_tx_head] = c;
+    if (++uart_tx_head == UART_TX_QUEUE_CAP) uart_tx_head = 0U;
+    ++uart_tx_count;
+}
+
+static void uart_tx_pop(void)
+{
+    if (++uart_tx_tail == UART_TX_QUEUE_CAP) uart_tx_tail = 0U;
+    --uart_tx_count;
+}
+
+bool tiva_uart_tx_enqueue_line(const char *line)
+{
+    if (!line) return false;
+    unsigned n = 0U;
+    while (n <= UART_TX_LINE_MAX && line[n]) {
+        if (line[n] == '\r' || line[n] == '\n') return false;
+        ++n;
+    }
+    if (n > UART_TX_LINE_MAX || n + 2U > UART_TX_QUEUE_CAP - uart_tx_count)
+        return false;
+    for (unsigned i = 0U; i < n; ++i) uart_tx_push((unsigned char)line[i]);
+    uart_tx_push('\r');
+    uart_tx_push('\n');
+    return true;
+}
+
+bool tiva_uart_tx_enqueue_optional(const char *line)
+{
+    /* At most one optional frame behind the existing reply. Leave room
+     * for at least two full ordinary replies even before the UART drains. */
+    unsigned length=0;
+    while (length<135U && line[length]) ++length;
+    if (length>=135U || uart_tx_count>UART_TX_LINE_MAX+2U ||
+        length+2U+2U*(UART_TX_LINE_MAX+2U)>UART_TX_QUEUE_CAP-uart_tx_count)
+        return false;
+    return tiva_uart_tx_enqueue_line(line);
+}
+
+/* Two complete command replies remain reserved. Check before encoding. */
+bool tiva_uart_tx_stream_ready(void)
+{
+    return uart_tx_count <= UART_TX_LINE_MAX+2U &&
+        3U*(UART_TX_LINE_MAX+2U) <= UART_TX_QUEUE_CAP-uart_tx_count;
+}
+
+void tiva_uart_tx_poll(void)
+{
+    for (unsigned i = 0U; i < UART_TX_POLL_BUDGET && uart_tx_count; ++i) {
+        if (!UARTCharPutNonBlocking(UART0_BASE, uart_tx_ring[uart_tx_tail]))
+            break; /* FIFO full: leave byte queued, do not spin. */
+        uart_tx_pop();
+    }
+}
+
+/* Ordinary synchronous output (including terminal diagnostics) must follow,
+ * not overtake, queued real-time replies. The live MODE_STATE path uses only
+ * enqueue/poll, never this blocking path. */
+static void uart_tx_sync_byte(unsigned char byte)
+{
+    /* Stdout is line-preserving and used outside the timed stream. Drain RX
+     * while the FIFO shifts out bytes. This callback never dispatches or
+     * writes UART, so it cannot recurse or overtake the current output. */
+    while (!UARTCharPutNonBlocking(UART0_BASE, byte)) {
+        if (uart_ingress_fn) uart_ingress_fn();
+    }
+}
+
+static void uart_tx_flush_queued(void)
+{
+    while (uart_tx_count) {
+        uart_tx_sync_byte(uart_tx_ring[uart_tx_tail]);
+        uart_tx_pop();
+    }
+}
+
+void tiva_uart_putc(char c)
+{
+    uart_tx_flush_queued();
+    uart_tx_sync_byte((unsigned char)c);
+}
+
+int _write(int fd, const char *ptr, int len)
+{
+    (void)fd;
+    uart_tx_flush_queued();
+    for (int i = 0; i < len; ++i) {
+        if (ptr[i] == '\n') uart_tx_sync_byte('\r');
+        uart_tx_sync_byte((unsigned char)ptr[i]);
+    }
+    return len;
+}
+
+static int64_t tiva_now_us(void)
+{
+    uint32_t cur = HWREG(TIMER0_BASE + TIMER_O_TAV);
+    accum_ticks += (uint32_t)(cur - last_timer_tick);
+    last_timer_tick = cur;
+    return (int64_t)(accum_ticks / CLOCK_MHZ);
+}
+
+static void park_tx_recessive(void)
+{
+    TX_LATCH = CAN_TX_PIN;
+    G(DIR) |= CAN_TX_PIN;
+    G(AFSEL) &= ~CAN_TX_PIN;
+    G(DEN) |= CAN_TX_PIN;
+    TX_LATCH = CAN_TX_PIN;
+}
+
+static bool wait_peripheral(uint32_t periph)
+{
+    for (unsigned i = 0; i < 200000U; ++i)
+        if (SysCtlPeripheralReady(periph)) return true;
+    return false;
+}
+
+static bool idle_if(uint32_t offset)
+{
+    int64_t deadline = tiva_now_us() + 1000LL;
+    while (HWREG(CAN0_BASE + offset) & CAN_IF1CRQ_BUSY) {
+        if (tiva_now_us() >= deadline) return false;
+    }
+    return true;
+}
+
+static void latch_fault(const char *why)
+{
+    if (!transport_fault) fault_reason = why;
+    transport_fault = true;
+}
+
+static bool poll_status(bool *tx_seen)
+{
+    uint32_t s = C(STS), e = C(ERR);
+    uint32_t lec = s & CAN_STS_LEC_M;
+    unsigned tec = e & 0xFFU, rec = (e >> 8) & 0x7FU;
+    last_sts = s; last_err = e;
+    if (tx_seen && (s & CAN_STS_TXOK)) *tx_seen = true;
+    if (tec > peak_tec) peak_tec = tec;
+    if (rec > peak_rec) peak_rec = rec;
+    if (lec >= 1U && lec <= 6U && (lec != prev_lec || e != prev_err))
+        lec_cnt[lec]++;
+    prev_lec = lec; prev_err = e;
+    if ((s & (CAN_STS_BOFF | CAN_STS_EPASS | CAN_STS_EWARN)) ||
+        (e & CAN_ERR_RP) || tec >= 96U || rec >= 96U) {
+        latch_fault((s & CAN_STS_BOFF) ? "BUS_OFF" : "ERROR_PASSIVE_OR_WARN");
+        return false;
+    }
+    return !transport_fault;
+}
+
+static void drain_hw_rx(void)
+{
+    if (!can_ready) return;
+    for (unsigned pass = 0; pass < RX_FIFO_COUNT * 2U; ++pass) {
+        uint32_t pending = C(NWDA1) & RX_FIFO_MASK;
+        if (!pending) break;
+        for (unsigned obj = 1U; obj <= RX_FIFO_COUNT; ++obj) {
+            if (!(pending & (1U << (obj - 1U)))) continue;
+            if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
+            /* TivaWare CANMessageGet read, then separate NEWDAT clear below. */
+            C(IF2CMSK) = CAN_IF1CMSK_MASK | CAN_IF1CMSK_ARB | CAN_IF1CMSK_CONTROL |
+                         CAN_IF1CMSK_DATAA | CAN_IF1CMSK_DATAB | CAN_IF1CMSK_CLRINTPND;
+            C(IF2CRQ) = obj;
+            if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
+            uint32_t mc = C(IF2MCTL);
+            if (!(mc & CAN_IF1MCTL_NEWDAT)) continue;
+            uint32_t arb = C(IF2ARB2);
+            unsigned dlc = mc & 0xFU;
+            CanFrame frame = {0};
+            frame.id = (uint16_t)((arb >> 2) & 0x7FFU);
+            frame.dlc = (uint8_t)dlc;
+            for (unsigned i = 0; i < 4U; ++i) {
+                uint32_t w = HWREG(CAN0_BASE + CAN_O_IF2DA1 + 4U * i);
+                if (2U * i < dlc) frame.data[2U * i] = (uint8_t)(w & 0xFFU);
+                if (2U * i + 1U < dlc) frame.data[2U * i + 1U] = (uint8_t)((w >> 8) & 0xFFU);
+            }
+            if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
+            C(IF2CMSK) = CAN_IF1CMSK_NEWDAT;
+            C(IF2CRQ) = obj;
+            if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
+            if (mc & CAN_IF1MCTL_MSGLST) {
+                rx_overrun = true;
+                latch_fault("RX_HW_OVERRUN");
+                return;
+            }
+            if ((arb & CAN_IF1ARB2_XTD) || (arb & CAN_IF1ARB2_DIR) || dlc > 8U)
+                continue;
+            if (rx_count >= RX_RING_CAP) {
+                rx_overrun = true;
+                latch_fault("RX_SW_OVERRUN");
+                return;
+            }
+            RxSlot *slot = &rx_ring[rx_head];
+            slot->frame = frame;
+            slot->rx_us = tiva_now_us();
+            ++rx_frames; last_rx_id=frame.id; last_rx_us=slot->rx_us;
+            rx_head = (rx_head + 1U) % RX_RING_CAP;
+            rx_count++;
+            if (rx_count > rx_high_water) rx_high_water = rx_count;
+        }
+    }
+}
+
+static bool clock_ok(void)
+{
+    uint32_t a = S(RCC), b = S(RCC2);
+    if (SysCtlClockGet() != CLOCK_MHZ * 1000000U ||
+        (a & (SYSCTL_RCC_XTAL_M | SYSCTL_RCC_MOSCDIS)) != SYSCTL_RCC_XTAL_16MHZ)
+        return false;
+    return (S(PLLSTAT) & SYSCTL_PLLSTAT_LOCK) && (a & SYSCTL_RCC_USESYSDIV) &&
+        (b & (SYSCTL_RCC2_USERCC2 | SYSCTL_RCC2_DIV400 | SYSCTL_RCC2_SYSDIV2_M |
+              SYSCTL_RCC2_SYSDIV2LSB | SYSCTL_RCC2_PWRDN2 | SYSCTL_RCC2_BYPASS2 |
+              SYSCTL_RCC2_OSCSRC2_M)) ==
+        (SYSCTL_RCC2_USERCC2 | SYSCTL_RCC2_DIV400 | (4U << 22));
+}
+
+static bool configure_can0(void)
+{
+    can_ready = false;
+    park_tx_recessive();
+    SysCtlPeripheralReset(SYSCTL_PERIPH_CAN0);
+    if (!wait_peripheral(SYSCTL_PERIPH_CAN0)) return false;
+    if (!(C(CTL) & CAN_CTL_INIT)) return false;
+
+    /* Verified V5 timing: 80 MHz, BRP=4 (50 ns/tq), 20 tq/bit, TSEG1=15, TSEG2=4 (80% SP), SJW=4, DAR=0. */
+    const uint32_t bit = ((15U - 1U) << 8) | ((4U - 1U) << 12) | ((4U - 1U) << 6) | (4U - 1U);
+    C(CTL) = CAN_CTL_INIT | CAN_CTL_CCE;
+    C(BIT) = bit;
+    C(BRPE) = 0U;
+    C(CTL) = CAN_CTL_INIT;
+
+    if (!idle_if(CAN_O_IF1CRQ)) return false;
+    C(IF1CMSK) = CAN_IF1CMSK_WRNRD | CAN_IF1CMSK_MASK | CAN_IF1CMSK_ARB |
+                 CAN_IF1CMSK_CONTROL | CAN_IF1CMSK_DATAA | CAN_IF1CMSK_DATAB |
+                 CAN_IF1CMSK_CLRINTPND;
+    C(IF1MSK1) = 0U; C(IF1MSK2) = 0U;
+    C(IF1ARB1) = 0U; C(IF1ARB2) = 0U;
+    C(IF1MCTL) = 0U;
+    C(IF1DA1) = 0U; C(IF1DA2) = 0U; C(IF1DB1) = 0U; C(IF1DB2) = 0U;
+    for (unsigned i = 1U; i <= 32U; ++i) {
+        C(IF1CRQ) = i;
+        if (!idle_if(CAN_O_IF1CRQ)) return false;
+    }
+    if (C(MSG1VAL) | C(MSG2VAL) | C(TXRQ1) | C(TXRQ2) | C(NWDA1) | C(NWDA2) |
+        C(MSG1INT) | C(MSG2INT))
+        return false;
+
+    /* 16-object standard data-frame FIFO (objects 1..16); TX uses object 32. */
+    for (unsigned i = 1U; i <= RX_FIFO_COUNT; ++i) {
+        if (!idle_if(CAN_O_IF1CRQ)) return false;
+        uint32_t mctl = CAN_IF1MCTL_UMASK | 8U |
+            (i == RX_FIFO_COUNT ? CAN_IF1MCTL_EOB : 0U);
+        C(IF1MSK1) = 0U;
+        C(IF1MSK2) = CAN_IF1MSK2_MXTD | CAN_IF1MSK2_MDIR;
+        C(IF1ARB1) = 0U;
+        C(IF1ARB2) = CAN_IF1ARB2_MSGVAL;
+        C(IF1MCTL) = mctl;
+        C(IF1CMSK) = CAN_IF1CMSK_WRNRD | CAN_IF1CMSK_MASK | CAN_IF1CMSK_ARB | CAN_IF1CMSK_CONTROL;
+        C(IF1CRQ) = i;
+        if (!idle_if(CAN_O_IF1CRQ) || !idle_if(CAN_O_IF2CRQ)) return false;
+        C(IF2CMSK) = CAN_IF1CMSK_MASK | CAN_IF1CMSK_ARB | CAN_IF1CMSK_CONTROL;
+        C(IF2CRQ) = i;
+        if (!idle_if(CAN_O_IF2CRQ)) return false;
+        if ((C(IF2MSK2) & (CAN_IF1MSK2_MXTD | CAN_IF1MSK2_MDIR | CAN_IF1MSK2_IDMSK_M)) !=
+                (CAN_IF1MSK2_MXTD | CAN_IF1MSK2_MDIR) ||
+            C(IF2MSK1) != 0U || C(IF2ARB1) != 0U ||
+            (C(IF2ARB2) & 0xFFFCU) != CAN_IF1ARB2_MSGVAL ||
+            (C(IF2MCTL) & 0xFF8FU) != mctl)
+            return false;
+    }
+    if (C(MSG1VAL) != RX_FIFO_MASK || C(MSG2VAL) != 0U) return false;
+
+    GPIOPinConfigure(GPIO_PB4_CAN0RX);
+    GPIOPinConfigure(GPIO_PB5_CAN0TX);
+    G(AMSEL) &= ~CAN_PINS;
+    GPIOPinTypeCAN(GPIO_PORTB_BASE, CAN_PINS);
+
+    if (!clock_ok() || C(BIT) != bit || C(BRPE) != 0U ||
+        (C(CTL) & 0xFFU) != CAN_CTL_INIT ||
+        (G(AFSEL) & CAN_PINS) != CAN_PINS ||
+        (G(PCTL) & 0x00FF0000U) != 0x00880000U ||
+        (G(DEN) & CAN_PINS) != CAN_PINS ||
+        ((G(AMSEL) | G(ODR) | G(PUR) | G(PDR)) & CAN_PINS) != 0U ||
+        (G(DR8R) & CAN_PINS) != CAN_PINS || (G(SLR) & CAN_PINS) != 0U) {
+        C(CTL) = CAN_CTL_INIT;
+        park_tx_recessive();
+        return false;
+    }
+    C(STS) = CAN_STS_LEC_NOEVENT;
+    prev_lec = 7U; prev_err = 0U;
+    C(CTL) = 0U;
+    if ((C(CTL) & 0xFFU) != 0U) {
+        C(CTL) = CAN_CTL_INIT;
+        park_tx_recessive();
+        return false;
+    }
+    rx_head = rx_tail = rx_count = 0U;
+    transport_fault = false;
+    rx_overrun = false;
+    fault_reason = "NONE";
+    can_ready = true;
+    return true;
+}
+
+static void cancel_tx_obj(void)
+{
+    if (!idle_if(CAN_O_IF1CRQ)) return;
+    C(IF1ARB1) = 0U;
+    C(IF1ARB2) = 0U;
+    C(IF1MCTL) = 0U;
+    C(IF1CMSK) = CAN_IF1CMSK_WRNRD | CAN_IF1CMSK_ARB |
+                 CAN_IF1CMSK_CONTROL | CAN_IF1CMSK_CLRINTPND;
+    C(IF1CRQ) = TX_OBJ;
+    (void)idle_if(CAN_O_IF1CRQ);
+}
+
+static bool tx_pending(void) { return (C(TXRQ2) & TX_OBJ_MASK) != 0U; }
+
+static CanBackendResult transmit(const CanFrame *frame, int64_t deadline_us,
+                                 int64_t *done_us, bool timed)
+{
+    if (!can_ready || transport_fault || !frame || !done_us ||
+        frame->id > 0x7FFU || frame->dlc > 8U)
+        return CAN_BACKEND_ERROR;
+    int64_t start = tiva_now_us();
+    if (deadline_us <= start || (timed && deadline_us - start > TX_TIMED_WINDOW_US))
+        return CAN_BACKEND_ERROR;
+    drain_hw_rx();
+    if (!poll_status(NULL)) return CAN_BACKEND_ERROR;
+    if (C(TXRQ1) || C(TXRQ2)) { latch_fault("TX_PENDING"); return CAN_BACKEND_ERROR; }
+    if (!idle_if(CAN_O_IF1CRQ)) { latch_fault("IF1_BUSY"); return CAN_BACKEND_ERROR; }
+
+    uint8_t buf[8] = {0};
+    if (frame->dlc) memcpy(buf, frame->data, frame->dlc);
+    uint32_t arb = ((uint32_t)frame->id << 2) | CAN_IF1ARB2_DIR | CAN_IF1ARB2_MSGVAL;
+    C(IF1ARB1) = 0U;
+    C(IF1ARB2) = arb;
+    C(IF1MCTL) = (uint32_t)frame->dlc | CAN_IF1MCTL_EOB;
+    for (unsigned i = 0; i < 4U; ++i)
+        HWREG(CAN0_BASE + CAN_O_IF1DA1 + 4U * i) = buf[2U * i] | ((uint32_t)buf[2U * i + 1U] << 8);
+    if (C(IF1ARB2) != arb || (C(IF1MCTL) & 0xFU) != frame->dlc ||
+        C(IF1DA1) != (buf[0] | ((uint32_t)buf[1] << 8)) ||
+        C(IF1DA2) != (buf[2] | ((uint32_t)buf[3] << 8)) ||
+        C(IF1DB1) != (buf[4] | ((uint32_t)buf[5] << 8)) ||
+        C(IF1DB2) != (buf[6] | ((uint32_t)buf[7] << 8))) {
+        latch_fault("TX_STAGING");
+        return CAN_BACKEND_ERROR;
+    }
+    if (!poll_status(NULL)) return CAN_BACKEND_ERROR;
+    if (tiva_now_us() >= deadline_us) return CAN_BACKEND_ERROR;
+
+    /* Proven V5 order: clear sticky state only immediately before submission. */
+    C(STS) = CAN_STS_LEC_NOEVENT;
+    prev_lec = 7U; prev_err = C(ERR);
+    tx_attempts++;
+    C(IF1CMSK) = CAN_IF1CMSK_WRNRD | CAN_IF1CMSK_ARB | CAN_IF1CMSK_CONTROL |
+                 CAN_IF1CMSK_TXRQST | CAN_IF1CMSK_DATAA | CAN_IF1CMSK_DATAB;
+    C(IF1CRQ) = TX_OBJ;
+    if (!idle_if(CAN_O_IF1CRQ)) { latch_fault("IF1_BUSY"); return CAN_BACKEND_ERROR; }
+
+    bool tx_seen = false;
+    for (;;) {
+        drain_hw_rx();
+        if (!poll_status(&tx_seen)) {
+            cancel_tx_obj();
+            return CAN_BACKEND_ERROR;
+        }
+        if (tx_seen && !tx_pending()) {
+            int64_t done = tiva_now_us();
+            if (done >= deadline_us) {
+                latch_fault("TX_DEADLINE");
+                return CAN_BACKEND_ERROR;
+            }
+            tx_successes++;
+            *done_us = done;
+            return CAN_BACKEND_OK;
+        }
+        if (tiva_now_us() >= deadline_us) {
+            cancel_tx_obj();
+            latch_fault("TX_DEADLINE");
+            return CAN_BACKEND_ERROR;
+        }
+        if (uart_poll_fn) uart_poll_fn();
+    }
+}
+
+static CanBackendResult tiva_send_deadline(const CanFrame *frame, int64_t deadline_us, int64_t *done_us)
+{
+    int64_t bound=tiva_now_us()+TX_TIMED_WINDOW_US;
+    return transmit(frame, deadline_us<bound?deadline_us:bound, done_us, true);
+}
+
+static CanBackendResult tiva_backend_send(void *ctx, const CanFrame *frame)
+{
+    (void)ctx;
+    int64_t done = 0;
+    return transmit(frame, tiva_now_us() + TX_DEFAULT_TIMEOUT_US, &done, false);
+}
+
+static CanBackendResult tiva_receive_timed(CanFrame *frame, int64_t *rx_us)
+{
+    if (!can_ready || !frame || !rx_us) return CAN_BACKEND_ERROR;
+    drain_hw_rx();
+    (void)poll_status(NULL);
+    if (transport_fault) return CAN_BACKEND_ERROR;
+    if (!rx_count) return CAN_BACKEND_WOULD_BLOCK;
+    RxSlot slot = rx_ring[rx_tail];
+    rx_tail = (rx_tail + 1U) % RX_RING_CAP;
+    rx_count--;
+    *frame = slot.frame;
+    *rx_us = slot.rx_us;
+    return CAN_BACKEND_OK;
+}
+
+static CanBackendResult tiva_backend_receive(void *ctx, CanFrame *frame)
+{
+    (void)ctx;
+    int64_t us = 0;
+    return tiva_receive_timed(frame, &us);
+}
+
+static const char *tiva_prepare_detection(void)
+{
+    if (!can_ready || transport_fault) {
+        if (!configure_can0()) return "CAN_INIT";
+    } else {
+        drain_hw_rx();
+        rx_head = rx_tail = rx_count = 0U;
+        if (!poll_status(NULL)) return "CAN_STATE";
+    }
+    return NULL;
+}
+
+static bool tiva_transport_clean(void)
+{
+    if (!can_ready) return false;
+    drain_hw_rx();
+    return poll_status(NULL) && !rx_overrun;
+}
+
+TivaCanSnapshot tiva_can_snapshot(void)
+{
+    return (TivaCanSnapshot){
+        .reason=fault_reason,.sts=last_sts,.err=last_err,.peak_tec=peak_tec,.peak_rec=peak_rec,
+        .tx_ok=tx_successes,.tx_att=tx_attempts,.rx_hw=rx_high_water,.ack=lec_cnt[3],
+        .bit1=lec_cnt[4],.bit0=lec_cnt[5],.stuff=lec_cnt[1],.form=lec_cnt[2],.crc=lec_cnt[6],
+        .ready=can_ready,.fault=transport_fault,.rx_overrun=rx_overrun,
+    };
+}
+
+void tiva_print_can_fields(const TivaCanSnapshot *s)
+{
+    printf("ready=%u,fault=%u,reason=%s,sts=%02X,err=%04X,tec=%u,rec=%u,"
+           "peak_tec=%u,peak_rec=%u,tx_ok=%u,tx_att=%u,rx_hw=%u,ack=%u,bit1=%u,bit0=%u,stuff=%u,form=%u,crc=%u,rx_overrun=%u\n",
+        (unsigned)s->ready, (unsigned)s->fault, s->reason,
+        s->sts, s->err, s->err & 0xFFU, (s->err >> 8) & 0x7FU,
+        s->peak_tec,s->peak_rec,s->tx_ok,s->tx_att,s->rx_hw,
+        s->ack,s->bit1,s->bit0,s->stuff,s->form,s->crc,(unsigned)s->rx_overrun);
+    fflush(stdout);
+}
+
+static void tiva_capture_can_evidence(MotorCanEvidence *e)
+{
+    *e=(MotorCanEvidence){.tx_attempts=tx_attempts,.tx_ok=tx_successes,.rx_frames=rx_frames,
+        .ack=lec_cnt[3],.bit1=lec_cnt[4],.bit0=lec_cnt[5],.stuff=lec_cnt[1],.form=lec_cnt[2],.crc=lec_cnt[6],
+        .sts=last_sts,.err=last_err,.rx_queued=rx_count,.rx_high_water=rx_high_water,
+        .last_rx_id=last_rx_id,.last_rx_us=last_rx_us,.fault=transport_fault,.rx_overrun=rx_overrun};
+}
+
+static void tiva_report_transport(void)
+{
+    TivaCanSnapshot snapshot = tiva_can_snapshot();
+    fputs("TIVA_CAN_STATUS,",stdout);
+    tiva_print_can_fields(&snapshot);
+}
+
+void tiva_report_aq_sdo_can(uint32_t request_id, const char *phase)
+{
+    if (can_ready) (void)poll_status(NULL);
+    TivaCanSnapshot snapshot = tiva_can_snapshot();
+    printf("AQ_SDO_CAN,3,%" PRIu32 ",%s,",request_id,phase);
+    tiva_print_can_fields(&snapshot);
+}
+
+static const char *tiva_recover_transport(void)
+{
+    if (!configure_can0()) return "CAN_RECOVER_FAILED";
+    return NULL;
+}
+
+static void tiva_wait(void)
+{
+    int64_t end = tiva_now_us() + 1000LL;
+    do {
+        if (uart_poll_fn) uart_poll_fn();
+        drain_hw_rx();
+        if (can_ready) (void)poll_status(NULL);
+    } while (tiva_now_us() < end);
+}
+
+static bool tiva_wait_until(int64_t target_us)
+{
+    while (tiva_now_us() < target_us) {
+        if (uart_poll_fn) uart_poll_fn();
+        drain_hw_rx();
+        if (can_ready) (void)poll_status(NULL);
+    }
+    return true;
+}
+
+static bool tiva_motion_transport_qualified(void)
+{
+    return can_ready && !transport_fault && !rx_overrun;
+}
+
+MotorServicePlatform tiva_platform_init(void)
+{
+    SysCtlClockSet(SYSCTL_OSC_MAIN | SYSCTL_XTAL_16MHZ | SYSCTL_SYSDIV_2_5 | SYSCTL_USE_PLL);
+    (void)SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOB);
+    (void)wait_peripheral(SYSCTL_PERIPH_GPIOB);
+    park_tx_recessive();
+
+    (void)SysCtlPeripheralEnable(SYSCTL_PERIPH_GPIOA);
+    (void)SysCtlPeripheralEnable(SYSCTL_PERIPH_UART0);
+    (void)wait_peripheral(SYSCTL_PERIPH_GPIOA);
+    (void)wait_peripheral(SYSCTL_PERIPH_UART0);
+    GPIOPinConfigure(GPIO_PA0_U0RX);
+    GPIOPinConfigure(GPIO_PA1_U0TX);
+    GPIOPinTypeUART(GPIO_PORTA_BASE, GPIO_PIN_0 | GPIO_PIN_1);
+    UARTConfigSetExpClk(UART0_BASE, CLOCK_MHZ * 1000000U, 115200U,
+        UART_CONFIG_WLEN_8 | UART_CONFIG_STOP_ONE | UART_CONFIG_PAR_NONE);
+    setvbuf(stdout, NULL, _IONBF, 0);
+
+    (void)SysCtlPeripheralEnable(SYSCTL_PERIPH_TIMER0);
+    (void)wait_peripheral(SYSCTL_PERIPH_TIMER0);
+    TimerConfigure(TIMER0_BASE, TIMER_CFG_PERIODIC_UP);
+    TimerLoadSet(TIMER0_BASE, TIMER_A, UINT32_MAX);
+    TimerEnable(TIMER0_BASE, TIMER_A);
+    last_timer_tick = HWREG(TIMER0_BASE + TIMER_O_TAV);
+    accum_ticks = 0U;
+
+    (void)SysCtlPeripheralEnable(SYSCTL_PERIPH_CAN0);
+    (void)wait_peripheral(SYSCTL_PERIPH_CAN0);
+    (void)configure_can0();
+
+    return (MotorServicePlatform){
+        .can = {
+            .context = NULL,
+            .send = tiva_backend_send,
+            .receive = tiva_backend_receive,
+            .close = NULL,
+            .confirmed_cycle_required = true,
+            .confirmed_cycle = NULL,
+        },
+        .prepare_detection = tiva_prepare_detection,
+        .transport_clean = tiva_transport_clean,
+        .report_transport = tiva_report_transport,
+        .capture_can_evidence = tiva_capture_can_evidence,
+        .recover_transport = tiva_recover_transport,
+        .now_us = tiva_now_us,
+        .wait = tiva_wait,
+        .wait_until = tiva_wait_until,
+        .send_deadline = tiva_send_deadline,
+        .receive_timed = tiva_receive_timed,
+        .recover_isolated_sdo = NULL,
+        .motion_transport_qualified = tiva_motion_transport_qualified,
+        .recover_idle_heartbeat = NULL,
+    };
+}
+=== UART INTERFACE ===
+#ifndef TIVA_PLATFORM_H
+#define TIVA_PLATFORM_H
+
+#include <stdbool.h>
+#include "motor_service.h"
+
+typedef void (*TivaUartPollFn)(void);
+
+void tiva_set_uart_poll(TivaUartPollFn fn);
+void tiva_set_uart_ingress(TivaUartPollFn fn);
+bool tiva_uart_getc(int *ch);
+void tiva_uart_putc(char c);
+/* Cooperative UART TX: enqueue a whole CRLF-terminated line or reject it. */
+bool tiva_uart_tx_enqueue_line(const char *line);
+bool tiva_uart_tx_enqueue_optional(const char *line);
+bool tiva_uart_tx_stream_ready(void);
+void tiva_uart_tx_poll(void);
+MotorServicePlatform tiva_platform_init(void);
+
+typedef struct {
+    const char *reason;
+    unsigned sts, err, peak_tec, peak_rec, tx_ok, tx_att, rx_hw;
+    unsigned ack, bit1, bit0, stuff, form, crc;
+    bool ready, fault, rx_overrun;
+} TivaCanSnapshot;
+
+/* Copy the controller's last observations without polling or CAN I/O. */
+TivaCanSnapshot tiva_can_snapshot(void);
+void tiva_print_can_fields(const TivaCanSnapshot *snapshot);
+
+/* Correlated snapshots for AQ discovery outside live motion. */
+void tiva_report_aq_sdo_can(uint32_t request_id, const char *phase);
+
+#endif
+=== STUDIO FIRMWARE ===
+/* Tiva C entry point for GP Robot Studio using shared Studio protocol & motor_service. */
+#include <stdbool.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "tiva_platform.h"
+#include "motor_service.h"
+#include "aq_stream_wire.h"
+#include "studio_protocol.h"
+
+#define COMMAND_QUEUE_DEPTH 4U
+#define STUDIO_COMMAND_CAPACITY 160U
+
+typedef struct {
+    char text[STUDIO_COMMAND_CAPACITY];
+} StudioCommand;
+
+static StudioCommand cmd_queue[COMMAND_QUEUE_DEPTH];
+static unsigned cmd_head, cmd_tail, cmd_count;
+static bool queue_fault;
+static MotorAqFrame aq_frames[MOTOR_AQ_CAPACITY];
+static uint32_t aq_stream_token;
+
+static char rx_line[STUDIO_COMMAND_CAPACITY];
+static unsigned rx_len;
+static bool rx_overflow;
+
+/* A guarded disable runs before AQ_START. Its transcript can stream without
+ * allocating another preparation buffer or delaying a capture window. */
+typedef struct {
+    uint32_t id;
+    unsigned sequence;
+    TivaCanSnapshot before;
+} AqDisableTrace;
+static AqDisableTrace *aq_disable_trace;
+
+static void poll_uart_ingress(void)
+{
+    int c = 0;
+    for (unsigned i = 0; i < 64U && tiva_uart_getc(&c); ++i) {
+        if (c == '\r' || c == '\n') {
+            if (rx_len && !rx_overflow && !queue_fault) {
+                rx_line[rx_len] = '\0';
+                if (!strncmp(rx_line, "MODE_STOP,", 10) || !strncmp(rx_line, "SYNC_STOP,", 10)) motor_service_signal_stop();
+                if (cmd_count >= COMMAND_QUEUE_DEPTH) {
+                    queue_fault = true;
+                    if (aq_disable_trace) motor_service_signal_stop();
+                } else {
+                    memcpy(cmd_queue[cmd_head].text, rx_line, rx_len + 1U);
+                    cmd_head = (cmd_head + 1U) % COMMAND_QUEUE_DEPTH;
+                    cmd_count++;
+                }
+            }
+            rx_len = 0U;
+            rx_overflow = false;
+        } else if (rx_len + 1U < sizeof(rx_line) && !rx_overflow && c >= 32 && c <= 126) {
+            rx_line[rx_len++] = (char)c;
+        } else {
+            rx_overflow = true;
+        }
+    }
+}
+
+static void poll_uart(void)
+{
+    poll_uart_ingress();
+    /* RX (including Stop) stays first; TX work is bounded and never waits. */
+    tiva_uart_tx_poll();
+}
+
+static bool realtime_output(const char *line)
+{
+    if (tiva_uart_tx_enqueue_line(line)) return true;
+    /* The protocol also signals Stop on a rejected reply. Reuse the existing
+     * link-overflow containment path; never truncate a response or rearm. */
+    queue_fault = true;
+    return false;
+}
+
+static bool observation_output(const char *line)
+{
+    return !queue_fault && !cmd_count && tiva_uart_tx_enqueue_optional(line);
+}
+
+static bool aq_arg(const char **p, unsigned *value, unsigned max)
+{
+    if (**p != ',') return false;
+    ++*p;
+    if (**p < '0' || **p > '9') return false;
+    unsigned result = 0;
+    do {
+        unsigned digit = (unsigned)(**p - '0');
+        if (result > max / 10U || (result == max / 10U && digit > max % 10U))
+            return false;
+        result = result * 10U + digit;
+        ++*p;
+    } while (**p >= '0' && **p <= '9');
+    *value = result;
+    return true;
+}
+
+static void aq_reply(uint32_t id, const char *kind, const char *payload)
+{
+    char line[180];
+    snprintf(line,sizeof line,"STUDIO,3,%" PRIu32 ",%s%s%s",
+        id,kind,payload?",":"",payload?payload:"");
+    if (motor_service_aq_active()) (void)realtime_output(line);
+    else { puts(line); fflush(stdout); }
+}
+
+static void aq_frame_hex(const CanFrame *f, char hex[17])
+{
+    static const char digits[] = "0123456789abcdef";
+    for (unsigned i=0; i < f->dlc; ++i) {
+        hex[i*2U] = digits[f->data[i] >> 4];
+        hex[i*2U+1U] = digits[f->data[i] & 15U];
+    }
+    hex[f->dlc*2U] = 0;
+}
+
+static int64_t aq_server_abort_code(const MotorAqRead *reply)
+{
+    if (!reply->aborted) return -1;
+    const uint8_t *d = reply->frame.data;
+    return d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+}
+
+static void aq_frame_reply(uint32_t id, const char *kind, unsigned seq,
+                           int64_t timestamp_us, const CanFrame *f, int size,
+                           const char *status)
+{
+    char line[120], hex[17];
+    aq_frame_hex(f,hex);
+    snprintf(line,sizeof line,"%u,%lld,%u,%u,%s,%d,%s",seq,(long long)timestamp_us,
+        (unsigned)f->id,(unsigned)f->dlc,hex,size,status);
+    aq_reply(id,kind,line);
+}
+
+static void aq_read_reply(uint32_t id, uint16_t index, uint8_t sub)
+{
+    MotorAqRead reply;
+    tiva_report_aq_sdo_can(id,"before");
+    const char *error = motor_service_aq_read(index,sub,&reply);
+    tiva_report_aq_sdo_can(id,"after");
+    const char *result = reply.aborted ? "ABORT" : reply.segmented ? "SEGMENTED" :
+        reply.size_known ? "EXPEDITED" : "UNKNOWN_SIZE";
+    printf("AQ_SDO_TRACE,3,%" PRIu32 ",%u,%u,%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%s\n",
+        id,(unsigned)index,(unsigned)sub,(long long)reply.request_us,(long long)reply.timestamp_us,
+        (long long)reply.late_response_us,(unsigned)reply.timed_out,(long long)aq_server_abort_code(&reply),
+        reply.client_abort_code,error?error:reply.retired?"RETIRED":reply.timed_out?"TIMED_OUT":result);
+    if (error) aq_reply(id,"ERR",error);
+    else if (reply.timed_out || reply.retired)
+        aq_reply(id,"AQ_TIMEOUT",reply.retired?"RETIRED":"RECOVERED");
+    else aq_frame_reply(id,"AQ_SDO",0U,reply.timestamp_us,&reply.frame,
+                        reply.size_known ? (int)reply.size : -1,result);
+}
+
+/* Staged in RAM during preparation. Print only after capture stops or
+ * preparation fails, so tracing cannot stretch the capture window. */
+#define AQ_PREPARATION_CAPACITY 16U
+static struct {
+    MotorAqPreparation step;
+    TivaCanSnapshot before, after;
+} aq_preparation[AQ_PREPARATION_CAPACITY];
+static unsigned aq_preparation_count, aq_preparation_dropped;
+
+static void print_preparation(const char *prefix, uint32_t id, unsigned seq,
+                              const MotorAqPreparation *s, const TivaCanSnapshot *before,
+                              const TivaCanSnapshot *after)
+{
+    const MotorAqRead *r = &s->response;
+    char hex[17];
+    aq_frame_hex(&r->frame,hex);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",before,",id);
+    tiva_print_can_fields(before);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",after,",id);
+    tiva_print_can_fields(after);
+    printf("%s,3,%" PRIu32 ",AQ_PREP,%u,%u,%u,%u,%s,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32
+           ",%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%d,%u,%s,%s\n",
+           prefix,id,seq,(unsigned)s->index,(unsigned)s->sub,(unsigned)s->rule,s->check,
+           (unsigned)s->width,s->mask,s->expected,s->alternate,
+           s->actual_valid?(long long)s->actual:-1LL,(long long)r->request_us,(long long)r->timestamp_us,
+           (unsigned)r->timed_out,(long long)aq_server_abort_code(r),r->client_abort_code,
+           r->size_known?(int)r->size:-1,(unsigned)r->frame.id,hex,s->error?s->error:"OK");
+    fflush(stdout);
+}
+
+static void note_preparation(const MotorAqPreparation *step, bool after)
+{
+    if (aq_disable_trace) {
+        if (!after) aq_disable_trace->before = tiva_can_snapshot();
+        else {
+            TivaCanSnapshot snapshot = tiva_can_snapshot();
+            print_preparation("AQ_DISABLE_STEP",aq_disable_trace->id,
+                aq_disable_trace->sequence++,step,&aq_disable_trace->before,&snapshot);
+        }
+        return;
+    }
+    unsigned n = aq_preparation_count;
+    if (n == AQ_PREPARATION_CAPACITY) {
+        if (after) ++aq_preparation_dropped;
+        return;
+    }
+    if (!after) aq_preparation[n].before = tiva_can_snapshot();
+    else {
+        aq_preparation[n].step = *step;
+        aq_preparation[n].after = tiva_can_snapshot();
+        ++aq_preparation_count;
+    }
+}
+
+static const char *aq_guarded_disable(uint32_t id, bool torque_inhibited, bool authorized)
+{
+    AqDisableTrace trace = {.id=id};
+    aq_disable_trace = &trace;
+    const char *error = motor_service_aq_guarded_disable(torque_inhibited,authorized);
+    aq_disable_trace = NULL;
+    return error;
+}
+
+/* At most one bounded batch per main-loop iteration, after CAN servicing.
+ * Cursor advances only after a complete line is accepted. */
+static void aq_stream_poll(void)
+{
+    if (!aq_stream_token || queue_fault || cmd_count || !tiva_uart_tx_stream_ready()) return;
+    MotorAqFrame batch[MOTOR_AQ_STREAM_BATCH];
+    unsigned n=motor_service_aq_stream_peek(batch,MOTOR_AQ_STREAM_BATCH);
+    if (!n) return;
+    char line[AQ_STREAM_LINE_CAP];
+    if (!aq_stream_wire_encode(line,aq_stream_token,motor_service_aq_stream_cursor(),
+                               motor_service_aq_status().started_us,batch,n)) {
+        queue_fault=true;
+        aq_stream_token=0;
+        return;
+    }
+    if (tiva_uart_tx_enqueue_line(line))
+        (void)motor_service_aq_stream_consume(n);
+}
+
+static bool acquisition_command(const char *verb, unsigned length, uint32_t id, const char *p)
+{
+    if (length < 3 || memcmp(verb,"AQ_",3)) {
+        /* Ordinary Studio requests retain the existing dispatch and safety
+         * checks. A takeover ends qualification before they touch the bus. */
+        motor_service_aq_close();
+        return false;
+    }
+#define AQ_VERB(literal) (length == sizeof(literal)-1U && !memcmp(verb,literal,length))
+    const char *error = "AQ_ARGUMENTS";
+    unsigned a, b, c, d, slot = 0, timer = 0;
+    if (AQ_VERB("AQ_STREAM_PING") && aq_arg(&p,&a,UINT32_MAX) && !*p) {
+        if (!aq_stream_token || a!=aq_stream_token || !motor_service_aq_stream_keepalive()) {
+            aq_reply(id,"ERR","AQ_STREAM_TOKEN");
+        } else {
+            char payload[120];
+            TivaCanSnapshot snapshot=tiva_can_snapshot();
+            snprintf(payload,sizeof payload,"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                (unsigned)motor_service_aq_active(),motor_service_aq_stream_cursor(),motor_service_aq_status().count,
+                motor_service_aq_stream_peak(),snapshot.ack,snapshot.err&255U,
+                (snapshot.err>>8)&127U,snapshot.tx_ok,(unsigned)snapshot.fault,(unsigned)snapshot.rx_overrun);
+            aq_reply(id,"AQ_STREAM_STATE",payload);
+        }
+        return true;
+    }
+    if (AQ_VERB("AQ_STATUS") && !*p) {
+        MotorAqStatus status = motor_service_aq_status();
+        if (!motor_service_aq_active())
+            printf("AQ_PREP_INFO,3,%" PRIu32 ",%u,%u\n",
+                   id,aq_preparation_count,aq_preparation_dropped);
+        char payload[145];
+        snprintf(payload,sizeof payload,"%lld,%lld,%u,%u,%s,%u,%u,%u,%u,%s",
+            (long long)status.started_us,(long long)status.ended_us,
+            status.count,status.dropped,status.reason,(unsigned)status.timer_index,
+            (unsigned)status.timer_before,(unsigned)status.timer_requested,
+            (unsigned)status.timer_readback,status.timer_restore?status.timer_restore:"UNKNOWN");
+        aq_reply(id,"AQ_STATUS",payload);
+        return true;
+    }
+    if (AQ_VERB("AQ_CLOSE") && !*p) {
+        motor_service_aq_close();
+        aq_reply(id,"AQ_OK",NULL);
+        return true;
+    }
+    if (motor_service_aq_active()) error = "AQ_CAPTURING";
+    else if (AQ_VERB("AQ_OPEN") && aq_arg(&p,&a,126) && !*p) {
+        aq_preparation_count = aq_preparation_dropped = 0;
+        error = motor_service_aq_open((uint8_t)a);
+        if (!error) aq_stream_token=0;
+    } else if (AQ_VERB("AQ_DISABLE") && aq_arg(&p,&a,1) && aq_arg(&p,&b,1) && !*p) {
+        error = aq_guarded_disable(id,a == 1U,b == 1U);
+    } else if ((AQ_VERB("AQ_HYBRID_INFO") || AQ_VERB("AQ_STREAM_INFO") || AQ_VERB("AQ_ALIGN_INFO")) && !*p) {
+        error = NULL;
+    } else if ((AQ_VERB("AQ_STREAM") || AQ_VERB("AQ_ALIGN")) && aq_arg(&p,&a,100) && aq_arg(&p,&b,MOTOR_AQ_STREAM_MAX_MS) &&
+             aq_arg(&p,&c,MOTOR_AQ_STREAM_MAX_FPS) && aq_arg(&p,&d,1) &&
+             aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000) && !*p) {
+        aq_preparation_count=aq_preparation_dropped=0;
+        error=d!=1U ? "AQ_INHIBITION_REQUIRED" : AQ_VERB("AQ_ALIGN") ?
+            motor_service_aq_start_aligned(a,b,c,slot,timer) : motor_service_aq_start_stream(a,b,c,slot,timer);
+        if (!error) {
+            aq_stream_token=id;
+            char payload[32];
+            snprintf(payload,sizeof payload,"%lld",(long long)motor_service_aq_status().started_us);
+            aq_reply(id,"AQ_STREAM_READY",payload);
+            return true;
+        }
+    } else if ((AQ_VERB("AQ_START") || AQ_VERB("AQ_HYBRID")) && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
+             aq_arg(&p,&c,2200) && aq_arg(&p,&d,1) &&
+             (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p) {
+        aq_preparation_count = aq_preparation_dropped = 0;
+        error = d != 1U ? "AQ_INHIBITION_REQUIRED" :
+            AQ_VERB("AQ_HYBRID") ? motor_service_aq_start_hybrid(a,b,c,slot,timer) :
+            motor_service_aq_start(a,b,c,slot,timer);
+    } else if (AQ_VERB("AQ_PREP") && aq_arg(&p,&a,AQ_PREPARATION_CAPACITY-1U) && !*p) {
+        if (a < aq_preparation_count) {
+            print_preparation("STUDIO",id,a,&aq_preparation[a].step,
+                              &aq_preparation[a].before,&aq_preparation[a].after);
+            return true;
+        }
+        error = "AQ_PREP_MISSING";
+    } else if (AQ_VERB("AQ_READ") && aq_arg(&p,&a,65535) && aq_arg(&p,&b,255) && !*p) {
+        aq_read_reply(id,(uint16_t)a,(uint8_t)b);
+        return true;
+    } else if (AQ_VERB("AQ_FRAME") && aq_arg(&p,&a,MOTOR_AQ_CAPACITY-1U) && !*p) {
+        CanFrame frame;
+        int64_t received_us;
+        if (motor_service_aq_frame(a,&received_us,&frame)) {
+            aq_frame_reply(id,"AQ_FRAME",a,received_us,&frame,-1,"RX");
+            return true;
+        }
+        error = "AQ_FRAME_MISSING";
+    } else if (AQ_VERB("AQ_DIAG") && !*p) {
+        motor_service_report_transport();
+        error = NULL;
+    }
+    aq_reply(id,error?"ERR":"AQ_OK",error);
+    return true;
+#undef AQ_VERB
+}
+
+
+/* Shared telemetry budget: 100 samples/s across selected axes.
+ * Optional traffic must never block a mandatory protocol response.
+ */
+static void sync_trace_poll(int64_t timestamp_us)
+{
+    static int64_t next_us;
+    static unsigned axis;
+    static uint32_t sequence;
+
+    if (!motor_service_sync_active()) {
+        axis = 0;
+        sequence = 0;
+        next_us = 0;
+        return;
+    }
+
+    if (timestamp_us < next_us)
+        return;
+
+    next_us = timestamp_us + 10000;
+
+    MotorSyncTrace sample;
+
+    if (!motor_service_sync_trace(axis, &sample)) {
+        axis = 0;
+        if (!motor_service_sync_trace(axis, &sample))
+            return;
+    }
+
+    ++axis;
+    ++sequence;
+
+    if (queue_fault || cmd_count || !tiva_uart_tx_stream_ready())
+        return;
+
+    char line[112];
+
+    int n = snprintf(line, sizeof line,
+        "SYNC_TRACE,%lu,%u,%llu,%ld,%ld",
+        (unsigned long)sequence,
+        (unsigned)sample.node,
+        (unsigned long long)sample.timestamp_us,
+        (long)sample.target,
+        (long)sample.actual);
+
+    if (n > 0 && (unsigned)n < sizeof line)
+        (void)observation_output(line);
+}
+
+int main(void)
+{
+    MotorServicePlatform platform = tiva_platform_init();
+    tiva_set_uart_poll(poll_uart);
+    tiva_set_uart_ingress(poll_uart_ingress);
+    if (!motor_service_init(&platform)) {
+        puts("STUDIO_INIT_ERROR");
+        fflush(stdout);
+        for (;;) {}
+    }
+    studio_set_realtime_output(realtime_output);
+    studio_set_observation_output(observation_output);
+    if (motor_service_aq_enable(aq_frames,MOTOR_AQ_CAPACITY)) {
+        motor_service_aq_set_preparation_observer(note_preparation);
+        studio_set_acquisition_handler(acquisition_command);
+    }
+    puts("STUDIO_BOOT,3");
+    fflush(stdout);
+
+    for (;;) {
+        poll_uart();
+        if (queue_fault) {
+            motor_service_aq_close();
+            if (motor_service_realtime()) motor_service_signal_stop();
+            (void)motor_service_mode_end();
+            motor_service_idle();
+            // Never execute delayed commands. Report once per overflow and recover
+            // so a fresh host handshake can reconnect without resetting the MCU.
+            puts("STUDIO_LINK_FAULT,COMMAND_QUEUE_OVERFLOW");
+            fflush(stdout);
+            cmd_head = cmd_tail = cmd_count = 0U;
+            rx_len = 0U;
+            rx_overflow = false;
+            queue_fault = false;
+        } else if (cmd_count) {
+            StudioCommand cmd = cmd_queue[cmd_tail];
+            cmd_tail = (cmd_tail + 1U) % COMMAND_QUEUE_DEPTH;
+            cmd_count--;
+            bool realtime = motor_service_realtime();
+            int64_t started = realtime ? platform.now_us() : 0;
+            studio_dispatch(cmd.text);
+            if (realtime) motor_service_note_dispatch(platform.now_us() - started);
+        }
+        if (!cmd_count && !queue_fault) studio_observation_poll();
+        motor_service_idle();
+        aq_stream_poll();
+        sync_trace_poll(platform.now_us());
+        if (!motor_service_realtime() && !motor_service_aq_active()) platform.wait();
+    }
+}
+=== PROTOCOL DISPATCHER ===
+#include "studio_protocol.h"
+#include "motor_service.h"
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdio.h>
+#include <inttypes.h>
+#include <string.h>
+
+static bool (*acquisition_handler)(const char *, unsigned, uint32_t, const char *);
+
+void studio_set_acquisition_handler(bool (*handler)(const char *, unsigned, uint32_t, const char *))
+{
+    acquisition_handler = handler;
+}
+
+static bool (*realtime_output)(const char *);
+void studio_set_realtime_output(bool (*enqueue)(const char *))
+{
+    realtime_output=enqueue;
+}
+
+static bool (*observation_output)(const char *);
+static uint32_t observation_token, observation_sequence, finished_token;
+static uint16_t observation_drops, slot_waits, superseded, uart_rejected;
+static int64_t next_observation_us;
+static bool summary_pending;
+static bool dynamic_enabled, dynamic_terminal;
+/* Optional second line with current and PWM for the frame just sent. */
+static bool auxiliary_pending;
+static char auxiliary_line[80];
+static const uint8_t observation_widths[]={8,8,2,2,2,4,8,8,8,8,8,8,8,8,4,4,4,8,4};
+static struct {
+    MotorObservation sample;
+    uint32_t sequence, fields[sizeof observation_widths];
+    unsigned offset, field;
+    bool active;
+    char line[128];
+} pending_observation;
+
+void studio_set_observation_output(bool (*enqueue_optional)(const char *))
+{
+    observation_output=enqueue_optional;
+}
+
+/* Fixed-width hexadecimal avoids stdio in the timed dispatch path. */
+static void hex_field(char **out, uint32_t value, unsigned digits)
+{
+    static const char hex[]="0123456789abcdef";
+    while (digits) {
+        --digits;
+        *(*out)++=hex[(value>>(4U*digits))&15U];
+    }
+}
+
+static uint32_t age_us(int64_t now, int64_t acquired)
+{
+    if (acquired<=0 || acquired>now || now-acquired>=UINT32_MAX) return UINT32_MAX;
+    return (uint32_t)(now-acquired);
+}
+
+static void increment(uint16_t *counter)
+{
+    if (*counter!=UINT16_MAX) ++*counter;
+}
+
+static void drop_observation(uint16_t *cause)
+{
+    increment(cause);
+    increment(&observation_drops);
+    pending_observation.active=false;
+}
+
+static void queue_observation(const MotorObservation *s, uint32_t sequence)
+{
+    pending_observation.sample=*s;
+    pending_observation.sequence=sequence;
+    pending_observation.active=true;
+    pending_observation.field=0;
+    pending_observation.offset=0;
+}
+
+static void add_drops(uint16_t *counter, uint32_t count)
+{
+    *counter=count>(uint32_t)(UINT16_MAX-*counter) ? UINT16_MAX :
+        (uint16_t)(*counter+count);
+}
+
+/* Single latest-sample mailbox, not a backlog. Sequence counts actual
+ * complete acquisitions, so skipped groups and UART rejection remain visible. */
+static void poll_dynamic_observation(void)
+{
+    if (!dynamic_enabled || pending_observation.active || summary_pending) return;
+    MotorObservation s;
+    uint32_t count;
+    if (motor_service_dynamic_observation(&s,&count) && count>observation_sequence &&
+        (dynamic_terminal || s.now_us>=next_observation_us)) {
+        uint32_t skipped=count-observation_sequence-1U;
+        add_drops(&observation_drops,skipped);
+        add_drops(&superseded,skipped);
+        observation_sequence=count;
+        next_observation_us=s.now_us+50000;
+        queue_observation(&s,count-1U);
+    } else if (dynamic_terminal) {
+        dynamic_enabled=false;
+        summary_pending=true;
+    }
+}
+
+static void send_observation(uint32_t token, bool terminal, bool dynamic)
+{
+    if (!observation_output) return;
+    if (!token) {
+        if (dynamic_enabled) pending_observation.active=false;
+        dynamic_enabled=dynamic_terminal=false;
+        return;
+    }
+    if (token==finished_token) return;
+    if (observation_token!=token) {
+        observation_sequence=0;
+        observation_drops=slot_waits=superseded=uart_rejected=0;
+        next_observation_us=0;
+        pending_observation.active=false;
+        auxiliary_pending=false;
+        summary_pending=false;
+        dynamic_enabled=dynamic_terminal=false;
+        observation_token=token;
+    }
+    if (summary_pending) return;
+    if (dynamic) {
+        dynamic_enabled=true;
+        dynamic_terminal=terminal;
+        return; /* formatting and sample lookup only in optional poll */
+    }
+    dynamic_enabled=dynamic_terminal=false;
+    MotorObservation s;
+    if (motor_service_observation(&s) && (terminal || s.now_us>=next_observation_us)) {
+        if (pending_observation.active) drop_observation(&superseded);
+        next_observation_us=s.now_us+200000;
+        queue_observation(&s,observation_sequence++);
+    }
+    summary_pending=terminal;
+}
+
+static void start_observation_frame(void)
+{
+    const MotorObservation *s=&pending_observation.sample;
+    const uint32_t fields[]={
+        observation_token,pending_observation.sequence,s->node,s->mode,s->state,s->step,
+        (uint32_t)((uint64_t)s->now_us>>32),(uint32_t)s->now_us,
+        age_us(s->now_us,s->position_us),age_us(s->now_us,s->velocity_us),
+        age_us(s->now_us,s->status_us),age_us(s->now_us,s->voltage_us),
+        age_us(s->now_us,s->reference_us),(uint32_t)s->position,(uint16_t)s->velocity,
+        s->statusword,s->voltage,(uint32_t)s->reference,observation_drops
+    };
+    memcpy(pending_observation.fields,fields,sizeof fields);
+    memcpy(pending_observation.line,"STUDIO_TEL,1,",sizeof("STUDIO_TEL,1,")-1U);
+    pending_observation.offset=sizeof("STUDIO_TEL,1,")-1U;
+}
+
+static void queue_auxiliary(void)
+{
+    const MotorObservation *s=&pending_observation.sample;
+    if (s->current_us<=0 || s->pwm_us<=0) return;
+    /* These are read after the group is stamped (now_us is its voltage read),
+     * so this line carries its own later stamp. Ages must never be negative. */
+    int64_t stamp=s->now_us;
+    if (s->current_us>stamp) stamp=s->current_us;
+    if (s->pwm_us>stamp) stamp=s->pwm_us;
+    char *out=auxiliary_line;
+    memcpy(out,"STUDIO_AUX,1,",sizeof("STUDIO_AUX,1,")-1U);
+    out+=sizeof("STUDIO_AUX,1,")-1U;
+    hex_field(&out,observation_token,8);
+    hex_field(&out,pending_observation.sequence,8);
+    hex_field(&out,s->node,2);
+    hex_field(&out,s->mode,2);
+    hex_field(&out,(uint32_t)((uint64_t)stamp>>32),8);
+    hex_field(&out,(uint32_t)stamp,8);
+    hex_field(&out,age_us(stamp,s->current_us),8);
+    hex_field(&out,age_us(stamp,s->pwm_us),8);
+    hex_field(&out,(uint16_t)s->current,4);
+    hex_field(&out,(uint16_t)s->pwm,4);
+    *out=0;
+    auxiliary_pending=true;
+}
+
+void studio_observation_poll(void)
+{
+    if (auxiliary_pending) {
+        /* One attempt only; a rejected optional line is never retried. */
+        auxiliary_pending=false;
+        (void)observation_output(auxiliary_line);
+        return;
+    }
+    poll_dynamic_observation();
+    if (pending_observation.active) {
+        if (!motor_service_observation_slot()) {
+            increment(&slot_waits);
+            return;
+        }
+        if (!pending_observation.offset) {
+            start_observation_frame();
+            return;
+        }
+        unsigned i=pending_observation.field;
+        if (i==sizeof observation_widths) {
+            if (observation_output(pending_observation.line)) {
+                pending_observation.active=false;
+                queue_auxiliary();
+            }
+            else drop_observation(&uart_rejected);
+            return;
+        }
+        /* At most four fields per scheduler opportunity. UART enqueue is a
+         * separate opportunity and all formatting uses the stored acquisition. */
+        char *out=pending_observation.line+pending_observation.offset;
+        for (unsigned n=0; n<4 && i<sizeof observation_widths; ++n,++i)
+            hex_field(&out,pending_observation.fields[i],observation_widths[i]);
+        *out=0;
+        pending_observation.field=i;
+        pending_observation.offset=(unsigned)(out-pending_observation.line);
+    } else if (summary_pending && !motor_service_realtime()) {
+        char *line=pending_observation.line;
+        (void)snprintf(line,sizeof pending_observation.line,"STUDIO_TEL_END,token=%" PRIu32 ",attempted=%" PRIu32
+                       ",dropped=%u,slot_wait=%u,superseded=%u,uart_rejected=%u",
+                       observation_token,observation_sequence,(unsigned)observation_drops,
+                       (unsigned)slot_waits,(unsigned)superseded,(unsigned)uart_rejected);
+        if (observation_output(line)) {
+            finished_token=observation_token;
+            summary_pending=false;
+        }
+    }
+}
+
+static bool decimal(const char **p, uint32_t *value)
+{
+    uint32_t n = 0;
+    if (**p < '0' || **p > '9') return false;
+    while (**p >= '0' && **p <= '9') {
+        uint32_t digit = (uint32_t)(**p - '0');
+        if (n > (UINT32_MAX - digit) / 10U) return false;
+        n = n * 10U + digit;
+        ++*p;
+    }
+    *value = n;
+    return true;
+}
+
+/* One bounded reply per request, including during the group stream. */
+static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
+{
+    bool clear=len==10 && !memcmp(line,"SYNC_CLEAR",len);
+    bool add=len==8 && !memcmp(line,"SYNC_ADD",len);
+    bool prepare=len==12 && !memcmp(line,"SYNC_PREPARE",len);
+    bool start=len==10 && !memcmp(line,"SYNC_START",len);
+    bool stop=len==9 && !memcmp(line,"SYNC_STOP",len);
+    bool status=len==11 && !memcmp(line,"SYNC_STATUS",len);
+    if(!(clear || add || prepare || start || stop || status)) {
+        if(!motor_service_sync_active()) return false;
+        char reply[96];
+        snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",ERR,MODE_RUNNING",id);
+        if(motor_service_realtime()) {
+            if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
+        } else { puts(reply); fflush(stdout); }
+        return true;
+    }
+    const char *e=NULL;
+    uint32_t a=0,period_ms=MOTION_GROUP_FAST_PERIOD_MS;
+    if(clear || add || status) {
+        if(*p++!=',' || !decimal(&p,&a)) e="SYNC_ARGUMENT";
+    }
+    if(!e && clear && *p==',') {
+        ++p; if(!decimal(&p,&period_ms)) e="SYNC_ARGUMENT";
+    }
+    if(!e && add) {
+        uint32_t magnitude=0, max_rpm=0, tracking_limit=0;
+        bool negative=false;
+        MotorInitSettings settings={0};
+        if(*p++!=',') e="SYNC_ARGUMENT";
+        else {
+            if(*p=='-') { negative=true; ++p; }
+            if(!decimal(&p,&magnitude) || magnitude>INT32_MAX || a<1 || a>126)
+                e="SYNC_ARGUMENT";
+        }
+        uint32_t *fields[]={&settings.nominal_voltage,&settings.producer,&settings.consumer_timeout,
+            &settings.current_limit,&settings.profile_velocity,&settings.profile_acceleration,
+            &settings.pending_clearance_confirmed,&max_rpm,&tracking_limit};
+        for(unsigned i=0;!e && i<sizeof fields/sizeof fields[0];++i)
+            if(*p++!=',' || !decimal(&p,fields[i])) e="SYNC_ARGUMENT";
+        if(!e && (*p || settings.pending_clearance_confirmed>1)) e="SYNC_ARGUMENT";
+        if(!e) e=motor_service_sync_axis((uint8_t)a,negative?-(int32_t)magnitude:(int32_t)magnitude,&settings,max_rpm,tracking_limit);
+    } else if(!e) {
+        if(*p) e="SYNC_ARGUMENT";
+        else if(clear) e=motor_service_sync_clear(a,period_ms);
+        else if(prepare) e=motor_service_sync_prepare();
+        else if(start) e=motor_service_sync_start();
+        else if(stop) e=motor_service_sync_stop();
+        else if(status && a>=MOTOR_BUS_MAX_NODES) e="SYNC_ARGUMENT";
+    }
+    char reply[160];
+    if(e) snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",ERR,%s",id,e);
+    else {
+        MotorSyncStatus r={0};
+        motor_service_sync_status(status?a:0,&r);
+        snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",SYNC_STATE,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%u,%" PRId32 ",%" PRId32 ",%u,%u,%u,%s,%" PRId32,
+            id,(unsigned)r.state,r.count,r.prepared,r.cycles,r.total,(unsigned)r.node,
+            r.target,r.actual,(unsigned)r.statusword,(unsigned)r.feedback_valid,
+            (unsigned)r.disable_verified,r.reason,r.reference);
+    }
+    if(motor_service_realtime()) {
+        if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
+    } else { puts(reply); fflush(stdout); }
+    return true;
+}
+
+void studio_dispatch(const char *line)
+{
+    const char *comma = strchr(line, ',');
+    if (!comma) return;
+    size_t len = (size_t)(comma - line);
+    const char *p = comma + 1;
+    uint32_t id = 0, a = 0, b = 0;
+    if (!decimal(&p, &id) || !id) return;
+    if(sync_dispatch(line,len,id,p)) return;
+    bool hello = len == 5 && !memcmp(line, "HELLO", len);
+    bool detect = len == 6 && !memcmp(line, "DETECT", len);
+    bool recover = len == 11 && !memcmp(line, "CAN_RECOVER", len);
+    bool fault_disable = len == 13 && !memcmp(line, "FAULT_DISABLE", len);
+    bool apply = len == 10 && !memcmp(line, "APPLY_NODE", len);
+    bool save = len == 9 && !memcmp(line, "SAVE_NODE", len);
+    bool init = len == 10 && !memcmp(line, "MOTOR_INIT", len);
+    bool prepare = len == 12 && !memcmp(line,"MODE_PREPARE",len);
+    bool start = len == 10 && !memcmp(line,"MODE_START",len);
+    bool stop = len == 9 && !memcmp(line,"MODE_STOP",len);
+    bool status = len == 11 && !memcmp(line,"MODE_STATUS",len);
+    bool end = len == 8 && !memcmp(line,"MODE_END",len);
+    bool profile_clear = len == 13 && !memcmp(line,"PROFILE_CLEAR",len);
+    bool profile_step = len == 12 && !memcmp(line,"PROFILE_STEP",len);
+    bool scan = len == 8 && !memcmp(line,"BUS_SCAN",len);
+    bool select = len == 11 && !memcmp(line,"SELECT_NODE",len);
+    uint32_t token=0;
+    bool dynamic=false, auxiliary=false;
+    if (status && observation_output && *p==',') {
+        ++p;
+        if (!decimal(&p,&token) || !token) return;
+        if (*p==',') {
+            uint32_t rate=0;
+            ++p;
+            if (!decimal(&p,&rate) || rate!=20) return;
+            if (*p==',') {
+                uint32_t extra=0;
+                ++p;
+                if (!decimal(&p,&extra) || extra!=1) return;
+                auxiliary=true;
+            }
+            if (*p) return;
+            dynamic=true;
+        }
+    }
+    if (motor_service_realtime()) {
+        char reply[160];
+        const char *e=NULL;
+        if(*p || !(status || stop || end)) e="MODE_RUNNING";
+        else if(stop) e=motor_service_mode_stop();
+        else if(end) e=motor_service_mode_end();
+        if(e) snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",ERR,%s",id,e);
+        else {
+            MotorModeStatus s={0};
+            motor_service_mode_status(&s);
+            snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",MODE_STATE,%u,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%s",
+                id,(unsigned)s.state,(unsigned)s.mode,s.step,s.total,
+                s.position,s.velocity,s.statusword,s.reason);
+        }
+        if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
+        else if(!e && status) send_observation(token,false,false);
+        return;
+    }
+    if (acquisition_handler && acquisition_handler(line, (unsigned)len, id, p)) return;
+    if (profile_clear || profile_step) {
+        /* Loads the custom Mode 3 table; does not end the motor session. */
+        uint32_t index=0, speed=0, hold=0;
+        uint32_t node=0, max_rpm=0;
+        bool configured=false;
+
+        if (profile_clear && *p==',') {
+            ++p;
+            if (!decimal(&p,&node) || !node || node>126 ||
+                *p++ != ',' || !decimal(&p,&max_rpm)) return;
+            configured=true;
+        }
+        bool reverse=false;
+        if (profile_step) {
+            if (*p++ != ',' || !decimal(&p,&index) || *p++ != ',') return;
+            if (*p=='-') { reverse=true; ++p; }
+            if (!decimal(&p,&speed) || speed>MOTOR_CANOPEN_MAX_RPM || *p++ != ',' || !decimal(&p,&hold)) return;
+        }
+        if (*p) return;
+        const char *e=profile_clear ?
+            (configured ?
+                motor_service_profile_configure((uint8_t)node,max_rpm) :
+                motor_service_profile_clear()) :
+            motor_service_profile_step((unsigned)index,reverse ? -(int32_t)speed : (int32_t)speed,hold);
+        unsigned count=0;
+        uint32_t total=0;
+        motor_service_profile_status(&count,&total);
+        if (e) printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e);
+        else printf("STUDIO,3,%" PRIu32 ",PROFILE,%u,%" PRIu32 "\n",id,count,total);
+        fflush(stdout);
+        return;
+    }
+    if (apply || save || init || prepare || fault_disable || select) {
+        if (*p++ != ',' || !decimal(&p, &a) || a < 1 || a > 126) return;
+        if (apply && (*p++ != ',' || !decimal(&p, &b) || b < 1 || b > 126)) return;
+    }
+    MotorSettling settling = {0};
+    if (prepare && (a==1 || a==3)) {
+        if (*p++ != ',' || !decimal(&p,&settling.timeout_ms) ||
+            *p++ != ',' || !decimal(&p,&settling.samples) ||
+            *p++ != ',' || !decimal(&p,&settling.interval_ms)) {
+            printf("STUDIO,3,%" PRIu32 ",ERR,SETTLING_SETTINGS_REQUIRED\n",id);
+            fflush(stdout);
+            return;
+        }
+    }
+    /* Optional step count selects the staged custom Mode 3 table. */
+    uint32_t profile_count=0;
+    if (prepare && a==3 && *p==',') {
+        ++p;
+        if (!decimal(&p,&profile_count) || !profile_count) return;
+    }
+    MotorInitSettings settings = {0};
+    if (init) {
+        uint32_t *fields[] = {&settings.producer, &settings.consumer_timeout,
+            &settings.current_limit, &settings.profile_velocity, &settings.profile_acceleration};
+        for (size_t i = 0; i < sizeof fields / sizeof fields[0]; ++i)
+            if (*p++ != ',' || !decimal(&p, fields[i])) return;
+        if(*p==',') {
+            ++p;
+            if(!decimal(&p,&settings.pending_clearance_confirmed) ||
+                settings.pending_clearance_confirmed>1) return;
+            if(*p==',') {
+                ++p;
+                if(!decimal(&p,&settings.nominal_voltage) ||
+                   (settings.nominal_voltage!=24 && settings.nominal_voltage!=36)) return;
+            }
+        }
+    }
+    if (*p || !(hello || detect || recover || fault_disable || apply || save || init || prepare || start || stop || status || end || scan || select)) return;
+    if(fault_disable) {
+        MotorInitReport r={0};
+        const char *e=motor_service_fault_disable((uint8_t)a,&r);
+        if(e) {
+            motor_service_report_transport();
+            printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e);
+        } else printf("STUDIO,3,%" PRIu32 ",FAULT_DISABLED\n",id);
+        fflush(stdout);
+        return;
+    }
+    if (prepare || end) {
+        if (dynamic_enabled) pending_observation.active=false;
+        dynamic_enabled=dynamic_terminal=false;
+        auxiliary_pending=false;
+        motor_service_dynamic_auxiliary(false);
+    }
+    /* Follows the host's latest status request; off when it is not recording. */
+    if (status) motor_service_dynamic_auxiliary(auxiliary);
+    if (prepare || start || stop || status || end) {
+        const char *e=prepare?(profile_count?
+                motor_service_mode_prepare_profile(&settling,(unsigned)profile_count):
+                motor_service_mode_prepare((uint8_t)a,(a==1 || a==3)?&settling:NULL)):
+            start?motor_service_mode_start():stop?motor_service_mode_stop():
+            end?motor_service_mode_end():NULL;
+        MotorModeStatus s={0};
+        if (e) printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e);
+        else {
+            motor_service_mode_status(&s);
+            printf("STUDIO,3,%" PRIu32 ",MODE_STATE,%u,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32 ",%s\n",
+                id,(unsigned)s.state,(unsigned)s.mode,s.step,s.total,
+                s.position,s.velocity,s.statusword,s.reason);
+        }
+        fflush(stdout);
+        if (!e && status) send_observation(token,s.state==5 || s.state==6 || s.state==7,
+            dynamic && (s.mode==1 || s.mode==3));
+        return;
+    }
+    if (!init) {
+        const char *e=motor_service_mode_end();
+        if (e) { printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e); fflush(stdout); return; }
+    }
+    if (scan || select) {
+        MotorBusNode nodes[MOTOR_BUS_MAX_NODES];
+        unsigned count=0;
+        const char *e=scan ? motor_service_bus_scan(nodes,&count) : motor_service_select_node((uint8_t)a);
+        if (e) printf("STUDIO,3,%" PRIu32 ",ERR,%s\n",id,e);
+        else if (select) printf("STUDIO,3,%" PRIu32 ",SELECTED,%u\n",id,(unsigned)a);
+        else {
+            printf("STUDIO,3,%" PRIu32 ",NODES,%u",id,count);
+            for (unsigned i=0;i<count;++i) printf(",%u,%u",(unsigned)nodes[i].node,(unsigned)nodes[i].nmt);
+            puts("");
+        }
+        fflush(stdout);
+        return;
+    }
+    if (hello) {
+        if (acquisition_handler)
+            printf("STUDIO_CAP,3,%" PRIu32 ",AQ1\n",id);
+        if(observation_output) {
+            printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE1\n",id);
+            printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE20\n",id);
+            printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE_AUX1\n",id);
+        }
+        printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_CONFIG_LIMIT1\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP5\n",id);
+        printf("STUDIO,3,%" PRIu32 ",READY\n", id);
+        fflush(stdout);
+        return;
+    }
+    if (recover) {
+        const char *e = motor_service_recover_transport();
+        if (e) printf("STUDIO,3,%" PRIu32 ",ERR,%s\n", id, e);
+        else printf("STUDIO,3,%" PRIu32 ",RECOVERED\n", id);
+        fflush(stdout);
+        return;
+    }
+    if (init) {
+        MotorInitReport r = {0};
+        const char *e = motor_service_initialize((uint8_t)a, &settings, &r);
+        if (e) {
+            motor_service_report_transport();
+            printf("STUDIO,3,%" PRIu32 ",ERR,%s\n", id, e);
+        } else {
+            const uint32_t values[] = {r.node, r.nmt, r.mode, r.cw, r.sw, r.pwm, r.alarm,
+                r.sync, r.cache, r.velocity_target, r.position, r.velocity, r.current,
+                r.producer, r.consumer, r.current_limit, r.voltage,
+                r.profile_velocity, r.profile_acceleration, r.disable_writes};
+            printf("STUDIO,3,%" PRIu32 ",INITIALIZED", id);
+            for (size_t i = 0; i < sizeof values / sizeof values[0]; ++i)
+                printf(",%" PRIu32, values[i]);
+            puts("");
+        }
+        fflush(stdout);
+        return;
+    }
+    MotorDetection r = {0};
+    const char *e = apply ? motor_service_apply_node((uint8_t)a, (uint8_t)b, &r) :
+        save ? motor_service_save_node((uint8_t)a, &r) :
+        motor_service_detect(&r);
+    if (e) {
+        motor_service_report_transport();
+        printf("STUDIO,3,%" PRIu32 ",ERR,%s\n", id, e);
+    } else {
+        printf("STUDIO,3,%" PRIu32 ",OK,%u,%u,%u,%u,%u,%u,%u,%u\n",
+            id, (unsigned)r.node, (unsigned)r.nmt, (unsigned)r.configured_node,
+            (unsigned)r.controlword, (unsigned)r.statusword, (unsigned)r.mode,
+            (unsigned)r.save_flag, (unsigned)r.phase);
+    }
+    fflush(stdout);
+}

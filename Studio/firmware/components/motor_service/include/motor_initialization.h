@@ -22,6 +22,8 @@ typedef struct {
     uint32_t pending_clearance_confirmed;
     /* Explicit nameplate supply selection, 0 = legacy 36 V. */
     uint32_t nominal_voltage;
+    /* Optional volatile controller configuration; zero preserves gains. */
+    uint32_t configure_gains, velocity_kp, velocity_ti_ms, position_kp;
 } MotorInitSettings;
 
 /* All operations use the same single-owner correlated SDO transport. */

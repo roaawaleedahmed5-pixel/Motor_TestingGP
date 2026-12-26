@@ -29,6 +29,14 @@ def test_activity_log_widget_lifecycle():
         widget.view_mode.setCurrentIndex(0)
         assert widget.table.topLevelItemCount() == 1
         app.processEvents()
+        widget.clear_button.click()
+        assert widget.table.topLevelItemCount() == 0
+        assert not widget.history.events
+        assert not widget.history.raw
+        widget.view_mode.setCurrentIndex(1)
+        assert widget.table.topLevelItemCount() == 0
+        widget.capture("> HELLO,1")
+        assert widget.table.topLevelItemCount() == 1
     finally:
         widget.close()
         widget.deleteLater()

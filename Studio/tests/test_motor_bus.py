@@ -47,6 +47,8 @@ def test_simulated_bus(simulator, scenario):
         assert fields["ack"]==("1" if "_ack_" in scenario else "0")
         assert fields["tx_attempts"]==fields["tx_ok"]
         assert "stage=TPDO" in result.stdout and "tx_confirmed=1" in result.stdout
+        assert "SYNC_AXIS_FAULT," in result.stdout
+        assert "SYNC_AXIS_TERMINAL," in result.stdout
 
 
 def test_desktop_and_firmware_limits_agree():

@@ -1,0 +1,55 @@
+{
+  "node_id": 3,
+  "objects": [],
+  "decoded_mappings": {},
+  "candidate_specifications": [
+    "AVATAR M series CANopen manual v1.6",
+    "MOTOR_SN2 EDS"
+  ],
+  "signals": {
+    "position": {
+      "candidate_unit": "counts",
+      "candidate_divisor": 1,
+      "conversion_verified": false
+    },
+    "velocity": {
+      "candidate_unit": "rpm",
+      "candidate_divisor": 10,
+      "conversion_verified": false
+    },
+    "current": {
+      "candidate_unit": "A",
+      "candidate_divisor": 2000,
+      "conversion_verified": false
+    },
+    "voltage": {
+      "candidate_unit": "V",
+      "candidate_divisor": 327,
+      "conversion_verified": false
+    },
+    "temperature": {
+      "candidate_unit": "degC",
+      "candidate_divisor": 1,
+      "conversion_verified": false
+    },
+    "pwm": {
+      "candidate_unit": null,
+      "candidate_divisor": null,
+      "conversion_verified": false
+    },
+    "statusword": {
+      "candidate_unit": null,
+      "candidate_divisor": null,
+      "conversion_verified": false
+    },
+    "alarm": {
+      "candidate_unit": null,
+      "candidate_divisor": null,
+      "conversion_verified": false
+    }
+  },
+  "encoder_reference_frame": null,
+  "mechanical_gearing_verified": false,
+  "current_semantics": null,
+  "pwm_scale_verified": false
+}

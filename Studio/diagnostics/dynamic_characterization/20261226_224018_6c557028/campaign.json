@@ -1,0 +1,141 @@
+{
+  "campaign": {
+    "nodes": [
+      2,
+      3
+    ],
+    "angles": [
+      360.0,
+      360.0
+    ],
+    "tracking_deg": null,
+    "speeds": [
+      100,
+      300,
+      600
+    ],
+    "periods": [
+      2,
+      4
+    ],
+    "repetitions": 1
+  },
+  "settings": {
+    "producer": 1000,
+    "consumer_timeout": 2000,
+    "current_limit": 3503,
+    "profile_velocity": 100,
+    "profile_acceleration": 1000,
+    "nominal_voltage": 36
+  },
+  "experiments": [
+    {
+      "number": 1,
+      "repetition": 1,
+      "profile": {
+        "nodes": [
+          2,
+          3
+        ],
+        "offsets": [
+          3309568,
+          3309568
+        ],
+        "duration_ms": 199984,
+        "period_ms": 2,
+        "desired_rpm": 100,
+        "tracking_deg": null
+      }
+    },
+    {
+      "number": 2,
+      "repetition": 1,
+      "profile": {
+        "nodes": [
+          2,
+          3
+        ],
+        "offsets": [
+          3309568,
+          3309568
+        ],
+        "duration_ms": 199984,
+        "period_ms": 4,
+        "desired_rpm": 100,
+        "tracking_deg": null
+      }
+    },
+    {
+      "number": 3,
+      "repetition": 1,
+      "profile": {
+        "nodes": [
+          2,
+          3
+        ],
+        "offsets": [
+          3309568,
+          3309568
+        ],
+        "duration_ms": 66660,
+        "period_ms": 2,
+        "desired_rpm": 300,
+        "tracking_deg": null
+      }
+    },
+    {
+      "number": 4,
+      "repetition": 1,
+      "profile": {
+        "nodes": [
+          2,
+          3
+        ],
+        "offsets": [
+          3309568,
+          3309568
+        ],
+        "duration_ms": 66664,
+        "period_ms": 4,
+        "desired_rpm": 300,
+        "tracking_deg": null
+      }
+    },
+    {
+      "number": 5,
+      "repetition": 1,
+      "profile": {
+        "nodes": [
+          2,
+          3
+        ],
+        "offsets": [
+          3309568,
+          3309568
+        ],
+        "duration_ms": 33332,
+        "period_ms": 2,
+        "desired_rpm": 600,
+        "tracking_deg": null
+      }
+    },
+    {
+      "number": 6,
+      "repetition": 1,
+      "profile": {
+        "nodes": [
+          2,
+          3
+        ],
+        "offsets": [
+          3309568,
+          3309568
+        ],
+        "duration_ms": 33336,
+        "period_ms": 4,
+        "desired_rpm": 600,
+        "tracking_deg": null
+      }
+    }
+  ]
+}

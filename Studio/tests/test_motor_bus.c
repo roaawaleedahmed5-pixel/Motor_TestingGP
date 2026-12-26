@@ -30,6 +30,8 @@ static unsigned sync_count, rpdo_count, expected_group, controller_heartbeats;
 static unsigned group_period_ms=2;
 static MotorCanEvidence can_evidence;
 static bool inject_ack_error;
+static int64_t watchdog_expiry_us;
+static unsigned watchdog_expirations;
 static bool final_noise(const Motor *m)
 {
     return m->final_noise_case && sync_count*group_period_ms>=5400 &&
@@ -51,6 +53,17 @@ static uint32_t status_of(const Motor *m) {
 static void advance(int64_t us)
 {
     clock_us+=us;
+
+    if(watchdog_expiry_us && clock_us>=watchdog_expiry_us) {
+        watchdog_expiry_us=0;
+
+        for(unsigned i=0;i<expected_group;++i) {
+            assert(motors[i].cw==0);
+            motors[i].nmt=4;
+            motors[i].alarm=0x20;
+            ++watchdog_expirations;
+        }
+    }
     for (unsigned i=0;i<motor_count;++i) {
         Motor *m=&motors[i];
         double goal=m->cw==15 && m->mode==3 ? (double)(int32_t)m->target_velocity*10 : 0;
@@ -330,7 +343,7 @@ int main(int argc,char **argv)
             .profile_velocity=100,.profile_acceleration=1000,.nominal_voltage=24,.pending_clearance_confirmed=1};
         for(unsigned i=0;i<expected_group;++i) {
             settings.nominal_voltage=motors[i].node<=3?36:24;
-            same(motor_service_sync_axis(motors[i].node,large?3309568:(i%2?-2000:1000),&settings,1500),NULL);
+            same(motor_service_sync_axis(motors[i].node,large?3309568:(i%2?-2000:1000),&settings,1500,2048),NULL);
         }
         if(!strcmp(scenario,"sync_settle")) motors[1].velocity_noise_case=1;
         if(!strcmp(scenario,"sync_moving")) motors[1].velocity_noise_case=2;
@@ -402,20 +415,25 @@ int main(int argc,char **argv)
         else if(!strcmp(scenario,"sync_peer")) { /* pending state depends on arrival phase */ }
         else for(unsigned i=0;i<expected_group;++i) assert(motors[i].pdo_type==255 && !motors[i].sync);
         if(!strcmp(scenario,"sync_repeat")) {
-            /* A normal run stops the shared heartbeat. Model the documented
-             * disabled watchdog state before a second Prepare, no rescan. */
+            /* Reproduce delayed watchdog expiry during the next
+             * passive heartbeat acquisition, without rescanning. */
             for(unsigned i=0;i<expected_group;++i) {
-                motors[i].nmt=4;motors[i].alarm=0x20;
+                assert(motors[i].cw==0);
+                assert(motors[i].nmt==5);
+                motors[i].next_heartbeat=clock_us+100000;
             }
+
+            watchdog_expiry_us=clock_us+2000000;
             sync_count=rpdo_count=0;
             same(motor_service_sync_clear(4000,2),NULL);
             for(unsigned i=0;i<expected_group;++i)
-                same(motor_service_sync_axis(motors[i].node,2000,&settings,1500),NULL);
+                same(motor_service_sync_axis(motors[i].node,2000,&settings,1500,2048),NULL);
             same(motor_service_sync_prepare(),NULL);
             for(unsigned i=0;i<10;++i) {
                 motor_service_idle();motor_service_sync_status(0,&status);
                 if(status.state!=1) break;
             }
+            assert(watchdog_expirations==expected_group);
             assert(status.state==2 && status.prepared==expected_group);
         assert(status.total==(duration+1600)/period);
             same(motor_service_sync_start(),NULL);

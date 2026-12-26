@@ -14,6 +14,10 @@
 #include "driverlib/gpio.h"
 #include "driverlib/pin_map.h"
 #include "driverlib/uart.h"
+#include "driverlib/interrupt.h"
+#include "inc/hw_ints.h"
+#include "inc/hw_uart.h"
+#include <stdatomic.h>
 #include "driverlib/timer.h"
 
 #define C(reg) HWREG(CAN0_BASE + CAN_O_##reg)
@@ -60,11 +64,102 @@ static unsigned last_sts, last_err;
 void tiva_set_uart_poll(TivaUartPollFn fn) { uart_poll_fn = fn; }
 void tiva_set_uart_ingress(TivaUartPollFn fn) { uart_ingress_fn = fn; }
 
+/* Single producer (ISR), single consumer (Studio scheduler). */
+#define UART_RX_CAPACITY 1024U
+#define UART_RX_MASK (UART_RX_CAPACITY - 1U)
+#define UART_RX_SOFTWARE_OVERFLOW 0x100U
+
+static unsigned char uart_rx_ring[UART_RX_CAPACITY];
+static atomic_uint uart_rx_head;
+static atomic_uint uart_rx_tail;
+static atomic_uint uart_rx_errors;
+
+void StudioUART0Handler(void)
+{
+    uint32_t flags = UARTIntStatus(UART0_BASE, true);
+    UARTIntClear(UART0_BASE, flags);
+
+    unsigned errors = UARTRxErrorGet(UART0_BASE);
+    if (errors) {
+        atomic_fetch_or(&uart_rx_errors, errors);
+        UARTRxErrorClear(UART0_BASE);
+    }
+
+    /* Bound interrupt work to the hardware FIFO capacity. */
+    for (unsigned i = 0; i < 16U; ++i) {
+        if (!UARTCharsAvail(UART0_BASE)) break;
+
+        uint32_t raw = HWREG(UART0_BASE + UART_O_DR);
+
+        if (raw & 0xF00U) {
+            atomic_fetch_or(&uart_rx_errors,
+                            (raw >> 8) & 0xFU);
+            continue;
+        }
+
+        unsigned head = atomic_load_explicit(
+            &uart_rx_head, memory_order_relaxed);
+
+        unsigned next = (head + 1U) & UART_RX_MASK;
+
+        if (next == atomic_load_explicit(
+                &uart_rx_tail, memory_order_acquire)) {
+            atomic_fetch_or(&uart_rx_errors,
+                            UART_RX_SOFTWARE_OVERFLOW);
+            continue;
+        }
+
+        uart_rx_ring[head] = (unsigned char)raw;
+
+        atomic_store_explicit(
+            &uart_rx_head, next, memory_order_release);
+    }
+}
+
+unsigned tiva_uart_rx_errors(void)
+{
+    return atomic_exchange(&uart_rx_errors, 0U);
+}
+
 bool tiva_uart_getc(int *ch)
 {
-    if (!UARTCharsAvail(UART0_BASE)) return false;
-    *ch = UARTCharGetNonBlocking(UART0_BASE);
-    return *ch >= 0;
+    unsigned tail = atomic_load_explicit(
+        &uart_rx_tail, memory_order_relaxed);
+
+    if (tail == atomic_load_explicit(
+            &uart_rx_head, memory_order_acquire))
+        return false;
+
+    *ch = uart_rx_ring[tail];
+
+    atomic_store_explicit(
+        &uart_rx_tail,
+        (tail + 1U) & UART_RX_MASK,
+        memory_order_release);
+
+    return true;
+}
+
+static void uart_rx_interrupt_init(void)
+{
+    UARTIntDisable(UART0_BASE, 0xFFFFFFFFU);
+    UARTFIFOEnable(UART0_BASE);
+
+    UARTFIFOLevelSet(
+        UART0_BASE, UART_FIFO_TX1_8, UART_FIFO_RX1_8);
+
+    UARTRxErrorClear(UART0_BASE);
+    UARTIntClear(UART0_BASE, 0xFFFFFFFFU);
+
+    IntPrioritySet(INT_UART0, 0x80U);
+
+    UARTIntEnable(UART0_BASE,
+        UART_INT_RX | UART_INT_RT |
+        UART_INT_OE | UART_INT_BE |
+        UART_INT_PE | UART_INT_FE);
+
+    IntEnable(INT_UART0);
+    IntMasterEnable();
 }
 
 /* Only the cooperative Studio owner accesses this ring (no ISR or other task).
@@ -611,6 +706,8 @@ MotorServicePlatform tiva_platform_init(void)
     GPIOPinTypeUART(GPIO_PORTA_BASE, GPIO_PIN_0 | GPIO_PIN_1);
     UARTConfigSetExpClk(UART0_BASE, CLOCK_MHZ * 1000000U, 115200U,
         UART_CONFIG_WLEN_8 | UART_CONFIG_STOP_ONE | UART_CONFIG_PAR_NONE);
+    UARTFIFOEnable(UART0_BASE);
+    UARTRxErrorClear(UART0_BASE);
     setvbuf(stdout, NULL, _IONBF, 0);
 
     (void)SysCtlPeripheralEnable(SYSCTL_PERIPH_TIMER0);
@@ -624,6 +721,7 @@ MotorServicePlatform tiva_platform_init(void)
     (void)SysCtlPeripheralEnable(SYSCTL_PERIPH_CAN0);
     (void)wait_peripheral(SYSCTL_PERIPH_CAN0);
     (void)configure_can0();
+    uart_rx_interrupt_init();
 
     return (MotorServicePlatform){
         .can = {

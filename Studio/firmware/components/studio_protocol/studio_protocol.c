@@ -272,7 +272,7 @@ static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
         ++p; if(!decimal(&p,&period_ms)) e="SYNC_ARGUMENT";
     }
     if(!e && add) {
-        uint32_t magnitude=0, max_rpm=0;
+        uint32_t magnitude=0, max_rpm=0, tracking_limit=0;
         bool negative=false;
         MotorInitSettings settings={0};
         if(*p++!=',') e="SYNC_ARGUMENT";
@@ -283,11 +283,31 @@ static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
         }
         uint32_t *fields[]={&settings.nominal_voltage,&settings.producer,&settings.consumer_timeout,
             &settings.current_limit,&settings.profile_velocity,&settings.profile_acceleration,
-            &settings.pending_clearance_confirmed,&max_rpm};
+            &settings.pending_clearance_confirmed,&max_rpm,&tracking_limit};
         for(unsigned i=0;!e && i<sizeof fields/sizeof fields[0];++i)
             if(*p++!=',' || !decimal(&p,fields[i])) e="SYNC_ARGUMENT";
+        if(!e && strcmp(p,",READ_GAINS")==0) {
+            settings.configure_gains=2;
+            p += strlen(p);
+        } else if(!e && *p==',') {
+            uint32_t *gains[]={
+                &settings.velocity_kp,
+                &settings.velocity_ti_ms,
+                &settings.position_kp
+            };
+            settings.configure_gains=1;
+            for(unsigned i=0;!e && i<3;++i)
+                if(*p++!=',' || !decimal(&p,gains[i]))
+                    e="SYNC_GAIN_ARGUMENT";
+            if(!e && (settings.velocity_kp>10000 ||
+                settings.velocity_ti_ms<2 ||
+                settings.velocity_ti_ms>2000 ||
+                settings.position_kp<60 ||
+                settings.position_kp>30000))
+                e="SYNC_GAIN_RANGE";
+        }
         if(!e && (*p || settings.pending_clearance_confirmed>1)) e="SYNC_ARGUMENT";
-        if(!e) e=motor_service_sync_axis((uint8_t)a,negative?-(int32_t)magnitude:(int32_t)magnitude,&settings,max_rpm);
+        if(!e) e=motor_service_sync_axis((uint8_t)a,negative?-(int32_t)magnitude:(int32_t)magnitude,&settings,max_rpm,tracking_limit);
     } else if(!e) {
         if(*p) e="SYNC_ARGUMENT";
         else if(clear) e=motor_service_sync_clear(a,period_ms);
@@ -511,7 +531,8 @@ void studio_dispatch(const char *line)
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_CONFIG_LIMIT1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
-        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP4\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP5\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GAINS1\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);
         return;

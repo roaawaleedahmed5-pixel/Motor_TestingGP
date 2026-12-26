@@ -28,17 +28,7 @@ static const char *sync_observe_other(const CanFrame *f)
     if(base==0x580U || base==0x600U) return "SDO_CORRELATION";
     const char *error=NULL;
     if(base==0x700U) {
-        uint8_t nmt=f->data[0];
-        if(f->dlc!=1 || (nmt!=4 && nmt!=5 && nmt!=127))
-            error="SYNC_HEARTBEAT_STATE";
-        else if(axis->obs.heartbeats && nmt!=axis->obs.nmt &&
-            !(axis->status.state==MODE_OFF && axis->obs.nmt==4 && (nmt==5 || nmt==127)))
-            error="SYNC_HEARTBEAT_CHANGED";
-        else {
-            axis->obs.nmt=nmt;
-            axis->obs.last_heartbeat=now();
-            ++axis->obs.heartbeats;
-        }
+        error=observe_heartbeat(&axis->obs,f);
     } else if(base==0x080U) error="SYNC_EMERGENCY";
     else if((base==0x180U || base==0x280U || base==0x480U) && f->dlc==6) {
         uint16_t sw=f->data[4]|((uint16_t)f->data[5]<<8);
@@ -58,9 +48,32 @@ static const char *sync_observe_other(const CanFrame *f)
     return NULL;
 }
 
+/* Controller heartbeat restoration affects every selected axis.
+ * Authorize recovery transitions only for unprepared, unarmed axes.
+ * The shared initialization FSM still qualifies each drive. */
+static void sync_authorize_heartbeat_recovery(void)
+{
+    if(sync_run.state!=MODE_READY) return;
+
+    for(unsigned i=0;i<sync_run.count;++i) {
+        MotorTest *axis=&sync_run.axes[i];
+
+        if(i>=sync_run.prepared &&
+           axis->status.state==MODE_OFF &&
+           !axis->armed &&
+           axis->obs.heartbeats &&
+           axis->obs.nmt==4) {
+            axis->obs.recovery_pending=true;
+        }
+    }
+}
+
 static const char *sync_heartbeat(void)
 {
-    if(test.heartbeat) sync_run.heartbeat=true;
+    if(test.heartbeat && !sync_run.heartbeat) {
+        sync_authorize_heartbeat_recovery();
+        sync_run.heartbeat=true;
+    }
     if(!sync_run.heartbeat) return NULL;
     if(lock_reason || !platform.transport_clean()) return lock("MODE_TRANSPORT");
     if(now()<sync_run.heartbeat_due) return NULL;
@@ -93,10 +106,10 @@ const char *motor_service_sync_clear(uint32_t duration,uint32_t period_ms)
     fflush(stdout);
     return NULL;
 }
-const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings,uint32_t max_rpm)
+const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings,uint32_t max_rpm,uint32_t tracking_limit)
 {
     if(sync_run.active) return "MODE_RUNNING";
-    if(!sync_run.duration || !settings || !max_rpm || max_rpm>INT32_MAX/10U || sync_run.count>=MOTOR_BUS_MAX_NODES ||
+    if(!sync_run.duration || !settings || !tracking_limit || tracking_limit>INT32_MAX || !max_rpm || max_rpm>INT32_MAX/10U || sync_run.count>=MOTOR_BUS_MAX_NODES ||
        sync_index(node)>=0) return "SYNC_ARGUMENT";
     /* Signed position arithmetic must fit even with the tracking reserve.
      * The actual reference is checked during preparation. */
@@ -112,6 +125,7 @@ const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitS
     sync_run.axes[i].settings=*settings;
     sync_run.offsets[i]=offset;
     sync_run.max_rpm[i]=max_rpm;
+    sync_run.tracking_limit[i]=tracking_limit;
     return NULL;
 }
 const char *motor_service_sync_prepare(void)
@@ -231,13 +245,20 @@ static bool sync_feedback(void *ctx,unsigned i,int32_t actual,uint16_t sw,uint64
 {
     (void)ctx;(void)sw;(void)ts;
     int64_t travel=distance(actual,sync_run.axes[i].reference);
+    uint64_t error=(uint64_t)distance(actual,sync_run.stream.axes[i].applied_target);
+    ++sync_run.tracking[i].samples;
+    sync_run.tracking[i].sum+=error;
+    sync_run.tracking[i].sum_squared+=(double)error*(double)error;
+    if(error>sync_run.tracking[i].peak)
+        sync_run.tracking[i].peak=error;
+
     /* Initial hold must remain stationary. At the final hold, require
      * strict rest for COMPLETE, not as an immediate abort before settling.
      * Tracking and excursion supervision remain active on every cycle. */
     bool initial_hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/sync_run.period_ms;
     return travel<=motion_group_travel_limit(sync_run.offsets[i]) &&
         (!initial_hold || travel<=MOTION_HOLD_COUNTS) &&
-        distance(actual,sync_run.stream.axes[i].applied_target)<=MOTION_TRACKING_COUNTS;
+        distance(actual,sync_run.stream.axes[i].applied_target)<=sync_run.tracking_limit[i];
 }
 static uint64_t sync_now(void *ctx) { (void)ctx; return (uint64_t)now(); }
 
@@ -306,6 +327,17 @@ static void sync_finish(const char *reason,bool stopped)
     MotorCanEvidence fault_can={0};
     if(platform.capture_can_evidence) platform.capture_can_evidence(&fault_can);
     const bool was_streaming=sync_run.state==MODE_RUNNING && !sync_run.arming;
+    const bool fault_transport_clean=platform.transport_clean();
+    const char *fault_peer=sync_run.peer_error;
+    uint8_t fault_nmt[MOTOR_BUS_MAX_NODES]={0};
+    int64_t fault_hb[MOTOR_BUS_MAX_NODES]={0};
+
+    for(unsigned i=0;i<sync_run.count;++i) {
+        fault_nmt[i]=sync_run.axes[i].obs.nmt;
+        if(sync_run.axes[i].obs.heartbeats)
+            fault_hb[i]=sync_run.axes[i].obs.last_heartbeat;
+    }
+
     sync_run.state=MODE_STOPPING;
     sync_run.cleanup=true;
     /* First disable every armed axis. Never spend settling time on one
@@ -344,9 +376,29 @@ static void sync_finish(const char *reason,bool stopped)
             (unsigned long)sync_run.timing.missed_lead);
         for(unsigned i=0;i<g->count;++i) {
             const StudioSyncAxis *a=&g->axes[i];
+            printf("SYNC_TRACK_STATS,node=%u,samples=%lu,peak_counts=%llu,sum_counts=%llu,mean_squared_counts=%.3f\n",
+                (unsigned)a->node,
+                (unsigned long)sync_run.tracking[i].samples,
+                (unsigned long long)sync_run.tracking[i].peak,
+                (unsigned long long)sync_run.tracking[i].sum,
+                sync_run.tracking[i].samples ?
+                    sync_run.tracking[i].sum_squared/sync_run.tracking[i].samples : 0.0);
+
             printf("SYNC_AXIS_TIMING,node=%u,replies=%lu,last_reply_us=%lu,max_reply_us=%lu,last_feedback_us=%llu\n",
                 (unsigned)a->node,(unsigned long)a->replies,(unsigned long)a->last_reply_us,
                 (unsigned long)a->max_reply_us,(unsigned long long)a->feedback_us);
+
+            if(reason) {
+                printf("SYNC_AXIS_FAULT,node=%u,nmt=%u,hb_age_us=%lld,feedback_age_us=%lld,valid=%u,target=%ld,actual=%ld,sw=%04X\\n",
+                    (unsigned)a->node,
+                    (unsigned)fault_nmt[i],
+                    (long long)(fault_hb[i]?terminal_us-fault_hb[i]:-1),
+                    (long long)(a->feedback_us?terminal_us-(int64_t)a->feedback_us:-1),
+                    (unsigned)(a->feedback_us!=0),
+                    (long)a->feedback_target,
+                    (long)a->actual_position,
+                    (unsigned)a->statusword);
+            }
         }
         if(reason && platform.capture_can_evidence) {
             const MotorCanEvidence *b=&sync_run.cycle_can,*f=&fault_can;
@@ -369,8 +421,8 @@ static void sync_finish(const char *reason,bool stopped)
             (long long)((int64_t)g->fault_time_us-(int64_t)g->fault_tx_done_us),
             (long long)((int64_t)g->fault_time_us-(int64_t)g->fault_deadline_us),
             g->fault_rx_result,(unsigned)g->fault_rx_id,(unsigned long long)g->fault_rx_us,
-            g->fault_rx_remaining,sync_run.peer_error?sync_run.peer_error:"NONE",
-            (unsigned)platform.transport_clean());
+            g->fault_rx_remaining,fault_peer?fault_peer:"NONE",
+            (unsigned)fault_transport_clean);
         if(g->fault_rx_id && g->fault_rx_dlc)
             printf("SYNC_TPDO_FRAME,node=%u,dlc=%u,statusword=%04X,actual=%ld\n",
                 (unsigned)g->fault_node,(unsigned)g->fault_rx_dlc,
@@ -430,10 +482,73 @@ static void sync_finish(const char *reason,bool stopped)
      * remains the fallback when a correlated disable cannot be obtained. */
     sync_run.state=reason?MODE_FAULT:stopped?MODE_STOPPED:MODE_COMPLETE;
     sync_run.reason=reason?reason:stopped?"STOPPED":"COMPLETE";
+
+    if(reason) {
+        for(unsigned i=0;i<sync_run.count;++i) {
+            printf("SYNC_AXIS_TERMINAL,node=%u,disabled=%u,armed=%u,m7_configured=%u,reason=%s\\n",
+                (unsigned)sync_run.axes[i].obs.node,
+                (unsigned)sync_run.disabled[i],
+                (unsigned)sync_run.axes[i].armed,
+                (unsigned)sync_run.axes[i].m7_configured,
+                reason);
+        }
+        fflush(stdout);
+    }
+
     sync_run.active=sync_run.heartbeat=sync_run.cleanup=sync_run.arming=false;
     current_test=&single_test;
     bus.selected=0;
     atomic_store(&stop_requested,false);
+}
+
+/* Acquire stable heartbeat evidence before initialization.
+ * No recovery commands or motor configuration writes here. */
+static const char *sync_acquire_heartbeats(void)
+{
+    const char *error=NULL;
+    bool stable=false;
+
+    if(sync_run.heartbeat || sync_run.prepared)
+        return "HEARTBEAT_ACQUISITION_STATE";
+
+    for(unsigned i=0;i<sync_run.count;++i)
+        if(sync_run.axes[i].armed ||
+           sync_run.axes[i].heartbeat)
+            return "HEARTBEAT_ACQUISITION_STATE";
+
+    for(unsigned i=0;i<sync_run.count;++i) {
+        Observation *o=&sync_run.axes[i].obs;
+        o->heartbeats=0;
+        heartbeat_acquisition[i]=o;
+    }
+
+    const int64_t deadline=now()+6500000LL;
+
+    while(now()<deadline) {
+        if(atomic_load(&stop_requested)) {
+            error="STOP_REQUESTED";
+            break;
+        }
+
+        error=drain(&test.obs,true);
+        if(error) break;
+
+        stable=true;
+        for(unsigned i=0;i<sync_run.count;++i) {
+            Observation *o=&sync_run.axes[i].obs;
+            if(!fresh(o) || o->heartbeats<3)
+                stable=false;
+        }
+
+        if(stable) break;
+        platform.wait();
+    }
+
+    for(unsigned i=0;i<MOTOR_BUS_MAX_NODES;++i)
+        heartbeat_acquisition[i]=NULL;
+
+    if(error) return error;
+    return stable?NULL:"HEARTBEAT_MISSING";
 }
 
 static void sync_tick(void)
@@ -449,21 +564,11 @@ static void sync_tick(void)
         if(i==0) {
             /* Refresh the actual heartbeat history after editing the GUI;
              * scan data may be old, so do not treat it as live evidence. */
-            int64_t deadline=now()+3500000;
-            for(unsigned j=0;j<sync_run.count;++j) sync_run.axes[j].obs.heartbeats=0;
-            while(now()<deadline) {
-                if((e=drain(&test.obs,true))) { sync_finish(e,false); return; }
-                bool all=true;
-                for(unsigned j=0;j<sync_run.count;++j)
-                    if(!fresh(&sync_run.axes[j].obs) || sync_run.axes[j].obs.heartbeats<3) all=false;
-                if(all) break;
-                if(atomic_load(&stop_requested)) { sync_finish(NULL,true); return; }
-                platform.wait();
+            e=sync_acquire_heartbeats();
+            if(e) {
+                sync_finish(e,atomic_load(&stop_requested));
+                return;
             }
-            for(unsigned j=0;j<sync_run.count;++j)
-                if(!fresh(&sync_run.axes[j].obs) || sync_run.axes[j].obs.heartbeats<3) {
-                    sync_finish("HEARTBEAT_MISSING",false); return;
-                }
             /* Node 127 heartbeat is broadcast. Qualify every selected
              * entry before any heartbeat can restore the watchdog. Known
              * retained watchdog-enable signatures may use the existing
@@ -533,6 +638,8 @@ static void sync_tick(void)
             sync_finish(stop?NULL:e?e:sync_run.peer_error?sync_run.peer_error:peer_check(),stop);
             return;
         }
+        /* Recovery authorization belongs to initialization only. */
+        test.obs.recovery_pending=false;
         sync_run.disabled[i]=true;
         ++sync_run.prepared;
         if(++sync_run.index==sync_run.count) {
@@ -620,3 +727,5 @@ static void sync_tick(void)
             sync_finish("MODE7_PRE_DISABLE_STATIONARY",false);
     }
 }
+
+#include "sync_characterization.inc"

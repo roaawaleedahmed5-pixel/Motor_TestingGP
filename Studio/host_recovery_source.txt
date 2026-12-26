@@ -1,0 +1,462 @@
+﻿=== src/robot_studio/communication/connection.py ===
+"""Single-owner serial session and non-blocking response lifecycle.
+
+All methods run in the serial worker's thread. No receive loop monopolizes
+the Qt event loop. Motor services retain the same request interface.
+"""
+
+from dataclasses import dataclass
+import secrets
+import time
+
+from .protocol import DeviceError, ProtocolError, hello_command, parse_ready, ready_request_id
+from .serial_transport import SerialTransport, available_ports
+
+
+@dataclass(frozen=True)
+class PendingRequest:
+    request_id: int
+    parser: object
+    deadline: float
+    connecting: bool = False
+
+
+@dataclass(frozen=True)
+class Completion:
+    value: object
+
+
+class Connection:
+    def __init__(self, log):
+        self.log = log
+        self._transport = None
+        self._port = None
+        self._ready = False
+        self.capabilities = set()
+        self._pending = None
+        self._next_port_check = 0.0
+
+    @property
+    def connected(self):
+        return self._ready
+
+    @property
+    def pending(self):
+        return self._pending is not None
+
+    def close(self):
+        transport, self._transport = self._transport, None
+        self._ready = False
+        self.capabilities.clear()
+        self._port = None
+        self._pending = None
+        if transport is not None:
+            transport.close()
+
+    def _check_line(self, line, connecting=False):
+        if line.startswith("STUDIO_INIT_ERROR"):
+            raise ProtocolError("MCU initialization failed")
+        if line.startswith("STUDIO_LINK_FAULT,"):
+            raise ProtocolError("MCU link fault: " + line)
+        if line.startswith("STUDIO_READY,"):
+            raise ProtocolError("Old Studio firmware; flash protocol v3")
+        if line.startswith(("Guru Meditation", "assert failed:", "abort()")):
+            raise ProtocolError("MCU fault: " + line)
+        if not connecting and line.startswith(("STUDIO_BOOT,", "rst:")):
+            raise ProtocolError("MCU reset: " + line)
+
+    def _begin(self, command, parser, timeout, connecting=False):
+        if self.pending:
+            raise ProtocolError("A request is already pending")
+        request_id = secrets.randbelow(0xFFFFFFFF) + 1
+        message = command(request_id)
+        self.log("> " + message)
+        self._transport.send_line(message)
+        self._pending = PendingRequest(
+            request_id, parser, time.monotonic() + timeout, connecting)
+
+    def connect(self, port):
+        self.close()
+        try:
+            self._transport = SerialTransport(port)
+            self._port = port
+            self._next_port_check = time.monotonic() + 0.5
+            self._begin(hello_command, parse_ready, 5, connecting=True)
+        except Exception:
+            self.close()
+            raise
+
+    def request(self, command, parser, timeout):
+        if not self._ready:
+            raise ProtocolError("Studio firmware handshake required")
+        if self.pending:
+            raise ProtocolError("A request is already pending")
+        try:
+            self._begin(command, parser, timeout)
+        except Exception:
+            self.close()
+            raise
+
+    def poll(self):
+        """Bounded, non-blocking RX work; return Completion once per request.
+
+        None means no completed request. A Completion may contain None (e.g.
+        successful HELLO). Errors retain the previous session semantics.
+        """
+        if self._transport is None:
+            return None
+        try:
+            now = time.monotonic()
+            if now >= self._next_port_check:
+                self._next_port_check = now + 0.5
+                if self._port not in available_ports():
+                    raise OSError("Serial device disconnected")
+            if self._pending is not None and now >= self._pending.deadline:
+                raise TimeoutError("Timed out waiting for a controller response")
+            for _ in range(16):
+                line = self._transport.poll_line()
+                if line is None:
+                    break
+                self.log(line)
+                pending = self._pending
+                self._check_line(line, pending is not None and pending.connecting)
+                if pending and pending.connecting:
+                    prefix = f"STUDIO_CAP,3,{pending.request_id},"
+                    if line.startswith(prefix):
+                        capability = line[len(prefix):]
+                        if capability in {"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1", "AQ1",
+                                          "MODE3_SPEED166", "MODE3_CONFIG_LIMIT1", "BUS_SCAN1", "SYNC_GROUP5"}:
+                            self.capabilities.add(capability)
+                if not line.startswith("STUDIO,"):
+                    continue
+                if pending is None:
+                    raise ProtocolError("Unsolicited response while idle")
+                if pending.connecting and ready_request_id(line) != pending.request_id:
+                    self.log("Ignored stale READY response")
+                    continue
+                if time.monotonic() >= pending.deadline:
+                    raise TimeoutError("Timed out waiting for a controller response")
+                try:
+                    value = pending.parser(line, pending.request_id)
+                except DeviceError:
+                    self._pending = None
+                    if pending.connecting:
+                        self.close()
+                    raise
+                self._pending = None
+                if pending.connecting:
+                    self._ready = True
+                return Completion(value)
+            return None
+        except DeviceError:
+            raise
+        except Exception:
+            self.close()
+            raise
+=== src/robot_studio/communication/serial_transport.py ===
+"""Byte transport. No command semantics or GUI dependencies."""
+
+import serial
+from serial.tools import list_ports
+
+
+def available_ports():
+    return [port.device for port in list_ports.comports()]
+
+
+class SerialTransport:
+    def __init__(self, port):
+        self._serial = serial.Serial(
+            port=None, baudrate=115200, timeout=0, write_timeout=1,
+            rtscts=False, dsrdtr=False,
+        )
+        self._serial.dtr = False
+        self._serial.rts = False
+        self._serial.port = port
+        self._buffer = bytearray()
+        self._serial.open()
+        try:
+            # Discard pre-connection bytes only; HELLO identifies a fresh reply.
+            self._serial.reset_input_buffer()
+        except Exception:
+            self._serial.close()
+            raise
+
+    def close(self):
+        self._serial.close()
+
+    def send_line(self, line):
+        if "\r" in line or "\n" in line:
+            raise ValueError("Embedded line delimiter")
+        data = (line + "\n").encode("ascii")
+        if len(data) > 160:
+            raise ValueError("Command exceeds 159 characters")
+        if self._serial.write(data) != len(data):
+            raise OSError("Incomplete serial write")
+
+    def _take_line(self):
+        split = self._buffer.find(b"\n")
+        if split > 4096 or (split < 0 and len(self._buffer) > 4096):
+            raise OSError(f"Serial line overflow (buffer={len(self._buffer)} bytes; "
+                          f"prefix={bytes(self._buffer[:48])!r})")
+        if split < 0:
+            return None
+        raw = bytes(self._buffer[:split])
+        del self._buffer[:split + 1]
+        return raw.rstrip(b"\r").decode("utf-8", errors="strict")
+
+    def poll_line(self):
+        """Consume at most one bounded chunk; do not wait for new bytes."""
+        line = self._take_line()
+        if line is not None:
+            return line
+        waiting = self._serial.in_waiting
+        if waiting:
+            self._buffer.extend(self._serial.read(min(256, waiting)))
+        return self._take_line()
+=== src/robot_studio/worker.py ===
+"""Application coordinator; queued Qt slots and a single serial owner."""
+import time
+
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from .communication.connection import Connection
+from .communication.protocol import (
+    DeviceError, recover_command, parse_recovery,
+    fault_disable_command, parse_fault_disabled,
+)
+from .modules.motor_testing.service import MotorService
+from .modules.mode_testing.service import ModeTestingService
+from .modules.sync_testing.service import SyncTestingService
+
+
+class Worker(QObject):
+    completed = Signal(str, object)
+    failed = Signal(str, str, bool)
+    log = Signal(str)
+    mode_status = Signal(object)
+    bus_nodes = Signal(object)
+    sync_status = Signal(object)
+    sync_telemetry = Signal(str)
+    sync_terminal_collected = Signal()
+    experiment_observation = Signal(str, object, object, object)
+
+    def __init__(self):
+        super().__init__()
+        self._connection = Connection(self._log_line)
+        self._observation_token = None
+        self._observed_mode = None
+        self._motor = MotorService(self._connection)
+        self._modes = ModeTestingService(self._connection)
+        self._sync = SyncTestingService(self._connection)
+        self._sync_session = False
+        self._sync_phase = 0
+        self._sync_index = 0
+        self._sync_terminal = set()
+        self._timer = None
+        self._action = None
+        self._mode_session = False
+        self._queued = None
+        self._chain = []
+        self._next_status = 0.0
+
+    def _observe(self, kind, value):
+        self.experiment_observation.emit(kind, value, time.monotonic_ns(), time.time_ns())
+
+    def _log_line(self, line):
+        if line.startswith(("SYNC_", "TIVA_CAN_STATUS,")):
+            self.sync_telemetry.emit(line)
+        self.log.emit(line)
+        if self._observation_token is not None:
+            self._observe("raw", line)
+
+    @Slot(object)
+    def set_observation_token(self, token):
+        self._observation_token = token
+
+    @Slot()
+    def start_monitor(self):
+        self._timer = QTimer(self)
+        self._timer.setInterval(10)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+
+    def _failure(self, action, exc):
+        self._action = None
+        self._chain = []
+        queued, self._queued = self._queued, None
+        if not isinstance(exc, DeviceError):
+            self._mode_session = False
+            self._sync_session = False
+            try:
+                self._connection.close()
+            except Exception as close_error:
+                self.log.emit(str(close_error))
+        elif action == "sync_status":
+            self._sync_session = False
+            self._connection.close()
+        elif action not in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
+            self._mode_session = False
+        self.failed.emit(queued[0] if queued else action, str(exc), self._connection.connected)
+
+    @Slot()
+    def _poll(self):
+        try:
+            completion = self._connection.poll()
+            if completion is not None and self._chain:
+                # One action, several requests: bus scan then detect, or a custom table.
+                if self._action == "detect" and completion.value is not None:
+                    self.bus_nodes.emit(completion.value)
+                self._chain.pop(0)()
+                return
+            if completion is not None:
+                action, self._action = self._action, None
+                if action is None:
+                    raise RuntimeError("Response without an active operation")
+                if action == "initialize_motor":
+                    self._mode_session = True
+                    self._next_status = 0.0
+                if action.startswith("mode_"):
+                    self._observed_mode = completion.value.mode
+                if self._observation_token is not None and action.startswith("mode_"):
+                    self._observe("status", completion.value)
+                if action in ("sync_prepare", "sync_start", "sync_stop", "sync_status"):
+                    value = completion.value
+                    if action == "sync_prepare":
+                        self._sync_terminal.clear()
+                        self._sync_index = 0
+                    self._sync_phase = value.state
+                    self.sync_status.emit(value)
+                    if value.state in (1, 2, 3, 4):
+                        self._sync_session = True
+                    else:
+                        self._sync_terminal.add(value.node)
+                        self._sync_session = len(self._sync_terminal) < value.count
+                    if value.count:
+                        self._sync_index = (self._sync_index + 1) % value.count
+                    if action != "sync_status":
+                        self.completed.emit(action, value)
+                    if value.state in (5, 6, 7) and not self._sync_session:
+                        self.sync_terminal_collected.emit()
+                elif action == "mode_status":
+                    self.mode_status.emit(completion.value)
+                    self._mode_session = (completion.value.state not in (0, 6) or
+                                          completion.value.reason=="RECOVERABLE_TIMING_FAULT")
+                elif action and action.startswith("mode_"):
+                    self._mode_session = (completion.value.state not in (0,6) or
+                                          completion.value.reason=="RECOVERABLE_TIMING_FAULT")
+                    self.completed.emit(action, completion.value)
+                elif action == "disconnect":
+                    self._connection.close()
+                    self._mode_session = False
+                    self.completed.emit(action, None)
+                elif action == "connect":
+                    self.completed.emit(action, frozenset(self._connection.capabilities))
+                else:
+                    self.completed.emit(action, completion.value)
+                if self._queued is not None:
+                    queued, self._queued = self._queued, None
+                    self.execute(*queued)
+            elif (self._sync_session and not self._connection.pending and
+                  self._action is None and time.monotonic() >= self._next_status):
+                self._next_status = time.monotonic() + 0.10
+                self._action = "sync_status"
+                self._sync.request("STATUS", self._sync_index, timeout=85 if self._sync_phase==1 else 5)
+            elif (self._mode_session and not self._connection.pending and
+                  self._action is None and time.monotonic() >= self._next_status):
+                self._next_status = time.monotonic() + 0.25
+                self._action = "mode_status"
+                token = (self._observation_token
+                         if "MODE_OBSERVE1" in self._connection.capabilities else None)
+                rate = (20 if token is not None and self._observed_mode in (1, 3)
+                        and "MODE_OBSERVE20" in self._connection.capabilities else None)
+                extra = rate == 20 and "MODE_OBSERVE_AUX1" in self._connection.capabilities
+                self._modes.operation("STATUS", observation_token=token, observation_rate=rate,
+                                      observation_auxiliary=extra)
+        except Exception as exc:
+            self._failure(self._action or "connection", exc)
+
+    @Slot()
+    def shutdown(self):
+        if self._timer is not None:
+            self._timer.stop()
+        self._action = None
+        self._queued = None
+        self._chain = []
+        self._mode_session = False
+        try:
+            self._connection.close()
+        except Exception as exc:
+            self.log.emit(str(exc))
+
+    @Slot(str, str, object)
+    def execute(self, action, port, args):
+        if self._action in ("mode_status", "sync_status") and self._queued is None:
+            self._queued = (action, port, args)
+            return
+        if self._action is not None or self._connection.pending:
+            # The GUI must receive a terminal outcome for every submitted
+            # operation. Do not silently leave its busy flag latched.
+            self.failed.emit(action, "Another serial operation is pending", self._connection.connected)
+            return
+        if action.startswith("sync_") and self._mode_session:
+            self.failed.emit(action, "End motor session before scanning", self._connection.connected)
+            return
+        if self._sync_session and action not in ("sync_start", "sync_stop"):
+            self.failed.emit(action, "Group session in progress", self._connection.connected)
+            return
+        self._action = action
+        if action not in ("initialize_motor", "mode_prepare", "mode_start", "mode_stop", "mode_end", "disconnect"):
+            self._mode_session = False
+        try:
+            if action == "connect":
+                self._connection.connect(port)
+            elif action == "disconnect":
+                if self._mode_session:
+                    self._modes.operation("END")
+                    return
+                self._connection.close()
+                self._action = None
+                self.completed.emit(action, None)
+                return
+            elif action == "recover_can":
+                self._connection.request(recover_command, parse_recovery, 10)
+            elif action == "fault_disable":
+                self._connection.request(
+                    lambda request_id: fault_disable_command(request_id, *args),
+                    parse_fault_disabled, 45)
+            elif action == "apply_node":
+                self._motor.apply_node(*args)
+            elif action == "save_node":
+                self._motor.save_node(*args)
+            elif action == "initialize_motor":
+                self._modes.initialize(*args)
+            elif action == "mode_prepare" and len(args) > 2 and args[2] is not None:
+                self._chain = self._modes.profile_requests(*args)
+                self._chain.pop(0)()
+            elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
+                self._modes.operation(action[5:].upper(), *args)
+            elif action in ("sync_prepare", "sync_start", "sync_stop"):
+                if "SYNC_GROUP5" not in self._connection.capabilities:
+                    raise DeviceError("SYNC_GROUP_UNSUPPORTED")
+                if action == "sync_prepare":
+                    self._chain = self._sync.prepare_requests(*args)
+                    self._chain.pop(0)()
+                else:
+                    self._sync.request("START" if action == "sync_start" else "STOP")
+            elif action == "sync_scan":
+                if "BUS_SCAN1" not in self._connection.capabilities:
+                    raise DeviceError("BUS_SCAN_UNSUPPORTED")
+                self._motor.scan()
+            elif action == "detect":
+                if "BUS_SCAN1" in self._connection.capabilities:
+                    wanted = args[0] if args else None
+                    self._chain = [lambda: self._motor.select(wanted), self._motor.detect]
+                    self._motor.scan()
+                else:
+                    self._motor.detect()
+            else:
+                raise RuntimeError("Invalid action")
+            if not self._connection.pending:
+                raise RuntimeError("Operation did not start a request")
+        except Exception as exc:
+            self._failure(action, exc)

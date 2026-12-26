@@ -19,6 +19,7 @@ from .modules.experiments.view import ExperimentsView
 from .modules.simple.view import SimpleView
 from .modules.acquisition.view import AcquisitionView
 from .modules.sync_testing.view import SyncTestingView
+from .modules.dynamic_characterization.integration import CampaignIntegration
 
 
 class MainWindow(QMainWindow):
@@ -106,12 +107,13 @@ class MainWindow(QMainWindow):
         self.worker.experiment_observation.connect(self.experiments.observe)
         self.experiments_view.clear_token.connect(self._clear_capture_token)
         self.experiments_view.setup_copied.connect(self._show_copied_setup)
-        self.stop_button.clicked.connect(lambda: self.sync_view.stop.click() if self.sync_view.active else self.mode_view.stop_button.click())
+        self.stop_button.clicked.connect(lambda: self._start("sync_stop") if self.sync_view.active or self.campaign.active else self.mode_view.stop_button.click())
         self.worker.completed.connect(self._completed)
         self.worker.failed.connect(self._failed)
         self.worker.log.connect(self.log.capture)
         self.worker.mode_status.connect(self._mode_status)
         self.worker.sync_status.connect(self._sync_status)
+        self.campaign = CampaignIntegration(self)
         self.worker.bus_nodes.connect(self.simple_view.set_motors)
         self.worker.bus_nodes.connect(self.sync_view.set_motors)
         self.thread.started.connect(self.worker.start_monitor)
@@ -168,7 +170,8 @@ class MainWindow(QMainWindow):
         self.activity_button.setChecked(visible)
         self.log.setVisible(visible)
         # Run Test has its own large STOP; every other tab gets this one.
-        self.stop_button.setVisible(self.tabs.currentWidget() is not self.simple_view)
+        self.stop_button.setVisible(self.tabs.currentWidget() is not self.simple_view
+                                    or (hasattr(self, 'campaign') and self.campaign.active))
 
     def _refresh_ports(self):
         selected = self.ports.currentText()
@@ -184,7 +187,8 @@ class MainWindow(QMainWindow):
 
     def _controls(self):
         capturing = self.acquisition_view.running
-        group_active = self.sync_view.active
+        campaign_active = self.campaign.active
+        group_active = self.sync_view.active or campaign_active
         self.acquisition_view.set_context(self.ports.currentText(), self._connected or self._busy)
         self.ports.setEnabled(not self._connected and not self._busy and not capturing)
         self.refresh.setEnabled(not self._connected and not self._busy and not capturing)
@@ -207,8 +211,12 @@ class MainWindow(QMainWindow):
                                           self._motion_state, self._capabilities)
         self.sync_view.set_context(self._connected, not capturing
                                    and self._motion_state == 0 and "BUS_SCAN1" in self._capabilities,
-                                   "SYNC_GROUP4" in self._capabilities, self._busy)
+                                   "SYNC_GROUP5" in self._capabilities, self._busy or campaign_active)
+        self.campaign.refresh()
+        if campaign_active:
+            self.sync_view.stop.setEnabled(self._connected)
         self.stop_button.setEnabled(self.sync_view.stop.isEnabled() if group_active else self.mode_view.stop_button.isEnabled())
+        self.stop_button.setVisible(campaign_active or self.tabs.currentWidget() is not self.simple_view)
         self.tabs.setTabEnabled(self.tabs.indexOf(self.acquisition_view), not group_active)
         self.simple_view.capabilities = self._capabilities
         self.simple_view.set_context(self._mode_node, self._connected, self._busy or group_active,
@@ -357,7 +365,11 @@ class MainWindow(QMainWindow):
         self.observation_token.emit(token)
         view.follow_live()
 
-    def _start(self, action, args=()):
+    def _start(self, action, args=(), *, campaign_internal=False):
+        if self.campaign.active and not campaign_internal:
+            if action == "sync_stop":
+                self.campaign.cancel()
+            return
         if self._busy:
             return
         if self.sync_view.active and action not in ("sync_start", "sync_stop"):
@@ -540,7 +552,7 @@ class MainWindow(QMainWindow):
             self.status.setText("A capture is running; wait for it to finish before closing.")
             event.ignore()
             return
-        if self._busy or self._motion_state in (3,4) or self.sync_view.active:
+        if self._busy or self._motion_state in (3,4) or self.sync_view.active or self.campaign.active:
             self.status.setText("Operation in progress; stop the motor before closing.")
             event.ignore()
             return

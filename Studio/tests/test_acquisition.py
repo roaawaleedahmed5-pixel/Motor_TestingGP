@@ -164,6 +164,16 @@ def test_cli_keeps_failed_mandatory_request_and_diagnostics(monkeypatch, tmp_pat
         def request(self, command, parser, timeout):
             message = command(17)
             self.log("> " + message)
+            if message.startswith("BUS_SCAN,"):
+                self.response = Completion(
+                    parser("STUDIO,3,17,NODES,1,5,4", 17)
+                )
+                return
+            if message.startswith("SELECT_NODE,"):
+                self.response = Completion(
+                    parser("STUDIO,3,17,SELECTED,5", 17)
+                )
+                return
             if message.startswith("AQ_OPEN"):
                 self.response = Completion(parser("STUDIO,3,17,AQ_OK", 17))
                 return
@@ -232,7 +242,7 @@ def test_survey_uses_sparse_record_bounds_and_array_counts():
     assert {index: [sub for idx, sub in records if idx == index] for index in bounds} == {
         0x1800: [0, 1, 2, 3, 5], 0x1801: [0, 1, 2], 0x1802: [0], 0x1803: [0, 1, 2, 3, 5],
         0x1A00: [0, 1, 2], 0x1A01: [0], 0x1A02: [0, 1, 2, 3], 0x1A03: [0],
-        0x1016: [0, 1, 2], 0x1018: [0, 1, 2], 0x60F9: [0, 1], 0x60FB: [0, 1, 2],
+        0x1016: [0, 1, 2], 0x1018: [0, 1, 2], 0x60F9: [1, 2], 0x60FB: [1, 2],
     }
     assert records[0x1800, 1]["category"] == "acquisition_configuration"
     assert records[0x1800, 3]["category"] == records[0x1800, 5]["category"] == "optional_configuration"

@@ -18,6 +18,9 @@ class PendingRequest:
     parser: object
     deadline: float
     connecting: bool = False
+    command: object = None
+    timeout: float = 0.0
+    retries: int = 0
 
 
 @dataclass(frozen=True)
@@ -34,6 +37,7 @@ class Connection:
         self.capabilities = set()
         self._pending = None
         self._next_port_check = 0.0
+        self._retired_requests = set()
 
     @property
     def connected(self):
@@ -47,6 +51,7 @@ class Connection:
         transport, self._transport = self._transport, None
         self._ready = False
         self.capabilities.clear()
+        self._retired_requests.clear()
         self._port = None
         self._pending = None
         if transport is not None:
@@ -64,15 +69,18 @@ class Connection:
         if not connecting and line.startswith(("STUDIO_BOOT,", "rst:")):
             raise ProtocolError("MCU reset: " + line)
 
-    def _begin(self, command, parser, timeout, connecting=False):
+    def _begin(self, command, parser, timeout, connecting=False, retries=0):
         if self.pending:
             raise ProtocolError("A request is already pending")
         request_id = secrets.randbelow(0xFFFFFFFF) + 1
+        while request_id in self._retired_requests:
+            request_id = secrets.randbelow(0xFFFFFFFF) + 1
         message = command(request_id)
         self.log("> " + message)
         self._transport.send_line(message)
         self._pending = PendingRequest(
-            request_id, parser, time.monotonic() + timeout, connecting)
+            request_id, parser, time.monotonic() + timeout,
+            connecting, command, timeout, retries)
 
     def connect(self, port):
         self.close()
@@ -85,16 +93,32 @@ class Connection:
             self.close()
             raise
 
-    def request(self, command, parser, timeout):
+    def request(self, command, parser, timeout, *, retries=0):
         if not self._ready:
             raise ProtocolError("Studio firmware handshake required")
         if self.pending:
             raise ProtocolError("A request is already pending")
         try:
-            self._begin(command, parser, timeout)
+            self._begin(command, parser, timeout, retries=retries)
         except Exception:
             self.close()
             raise
+
+    def _retry_expired(self):
+        pending = self._pending
+        if pending is None or time.monotonic() < pending.deadline:
+            return
+
+        if not pending.retries or pending.connecting:
+            raise TimeoutError(
+                "Timed out waiting for a controller response")
+
+        self._retired_requests.add(pending.request_id)
+        self._pending = None
+        self.log(f"Retrying read-only request {pending.request_id}")
+        self._begin(
+            pending.command, pending.parser, pending.timeout,
+            retries=pending.retries - 1)
 
     def poll(self):
         """Bounded, non-blocking RX work; return Completion once per request.
@@ -110,8 +134,7 @@ class Connection:
                 self._next_port_check = now + 0.5
                 if self._port not in available_ports():
                     raise OSError("Serial device disconnected")
-            if self._pending is not None and now >= self._pending.deadline:
-                raise TimeoutError("Timed out waiting for a controller response")
+
             for _ in range(16):
                 line = self._transport.poll_line()
                 if line is None:
@@ -124,17 +147,22 @@ class Connection:
                     if line.startswith(prefix):
                         capability = line[len(prefix):]
                         if capability in {"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1", "AQ1",
-                                          "MODE3_SPEED166", "MODE3_CONFIG_LIMIT1", "BUS_SCAN1", "SYNC_GROUP4"}:
+                                          "MODE3_SPEED166", "MODE3_CONFIG_LIMIT1", "BUS_SCAN1", "SYNC_GROUP5", "SYNC_GAINS1"}:
                             self.capabilities.add(capability)
                 if not line.startswith("STUDIO,"):
                     continue
+                fields = line.split(",", 3)
+                if len(fields) >= 3 and fields[2].isdigit():
+                    response_id = int(fields[2])
+                    if response_id in self._retired_requests:
+                        self.log(f"Ignored retired response {response_id}")
+                        continue
+
                 if pending is None:
                     raise ProtocolError("Unsolicited response while idle")
                 if pending.connecting and ready_request_id(line) != pending.request_id:
                     self.log("Ignored stale READY response")
                     continue
-                if time.monotonic() >= pending.deadline:
-                    raise TimeoutError("Timed out waiting for a controller response")
                 try:
                     value = pending.parser(line, pending.request_id)
                 except DeviceError:
@@ -146,6 +174,7 @@ class Connection:
                 if pending.connecting:
                     self._ready = True
                 return Completion(value)
+            self._retry_expired()
             return None
         except DeviceError:
             raise

@@ -75,7 +75,7 @@ OBJECT_GROUPS = (
         *((i, 0) for i in (0x6040, 0x6041, 0x2613, 0x260E, 0x2612, 0x6081, 0x6083, 0x1017)),
         (0x1016, 0),
     )),
-    ("optional_configuration", ((0x60F9, 0), (0x60FB, 0))),
+    ("optional_configuration", ((0x60F9, 1), (0x60F9, 2), (0x60FB, 1), (0x60FB, 2))),
     ("optional_metadata", (
         *((i, 0) for i in (0x1000, 0x260A, 0x260B, 0x1018)),
         *((i, 0) for i in (0x1008, 0x1009, 0x100A)),
@@ -957,6 +957,22 @@ def run(port, node, output, *, capture=False, rate=10, duration_ms=400, timer=No
             expect_ok("AQ_STREAM_INFO")
         if aligned:
             expect_ok("AQ_ALIGN_INFO")
+        if not capture:
+            discovered = request("BUS_SCAN", timeout=10)
+            if len(discovered) < 2 or discovered[0] != "NODES":
+                raise ProtocolError("Invalid bus discovery response")
+
+            count = int(discovered[1])
+            if len(discovered) != 2 + 2 * count:
+                raise ProtocolError("Incomplete bus discovery response")
+
+            nodes = tuple(int(n) for n in discovered[2::2])
+            if node not in nodes:
+                raise ProtocolError(f"Node {node} not detected")
+
+            if request("SELECT_NODE", node) != ["SELECTED", str(node)]:
+                raise ProtocolError("Node selection failed")
+
         expect_ok("AQ_OPEN", node)
         survey(read_request, node, objects)
         if capture:

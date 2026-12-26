@@ -1,0 +1,2674 @@
+﻿=== TIVA SERIAL SCHEDULER ===
+/* Tiva C entry point for GP Robot Studio using shared Studio protocol & motor_service. */
+#include <stdbool.h>
+#include <inttypes.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "tiva_platform.h"
+#include "motor_service.h"
+#include "aq_stream_wire.h"
+#include "studio_protocol.h"
+
+#define COMMAND_QUEUE_DEPTH 4U
+#define STUDIO_COMMAND_CAPACITY 160U
+
+typedef struct {
+    char text[STUDIO_COMMAND_CAPACITY];
+} StudioCommand;
+
+static StudioCommand cmd_queue[COMMAND_QUEUE_DEPTH];
+static unsigned cmd_head, cmd_tail, cmd_count;
+static bool queue_fault;
+static MotorAqFrame aq_frames[MOTOR_AQ_CAPACITY];
+static uint32_t aq_stream_token;
+
+static char rx_line[STUDIO_COMMAND_CAPACITY];
+static unsigned rx_len;
+static bool rx_overflow;
+
+/* A guarded disable runs before AQ_START. Its transcript can stream without
+ * allocating another preparation buffer or delaying a capture window. */
+typedef struct {
+    uint32_t id;
+    unsigned sequence;
+    TivaCanSnapshot before;
+} AqDisableTrace;
+static AqDisableTrace *aq_disable_trace;
+
+static void poll_uart_ingress(void)
+{
+    int c = 0;
+    for (unsigned i = 0; i < 64U && tiva_uart_getc(&c); ++i) {
+        if (c == '\r' || c == '\n') {
+            if (rx_len && !rx_overflow && !queue_fault) {
+                rx_line[rx_len] = '\0';
+                if (!strncmp(rx_line, "MODE_STOP,", 10) || !strncmp(rx_line, "SYNC_STOP,", 10)) motor_service_signal_stop();
+                if (cmd_count >= COMMAND_QUEUE_DEPTH) {
+                    queue_fault = true;
+                    if (aq_disable_trace) motor_service_signal_stop();
+                } else {
+                    memcpy(cmd_queue[cmd_head].text, rx_line, rx_len + 1U);
+                    cmd_head = (cmd_head + 1U) % COMMAND_QUEUE_DEPTH;
+                    cmd_count++;
+                }
+            }
+            rx_len = 0U;
+            rx_overflow = false;
+        } else if (rx_len + 1U < sizeof(rx_line) && !rx_overflow && c >= 32 && c <= 126) {
+            rx_line[rx_len++] = (char)c;
+        } else {
+            rx_overflow = true;
+        }
+    }
+}
+
+static void poll_uart(void)
+{
+    poll_uart_ingress();
+    /* RX (including Stop) stays first; TX work is bounded and never waits. */
+    tiva_uart_tx_poll();
+}
+
+static bool realtime_output(const char *line)
+{
+    if (tiva_uart_tx_enqueue_line(line)) return true;
+    /* The protocol also signals Stop on a rejected reply. Reuse the existing
+     * link-overflow containment path; never truncate a response or rearm. */
+    queue_fault = true;
+    return false;
+}
+
+static bool observation_output(const char *line)
+{
+    return !queue_fault && !cmd_count && tiva_uart_tx_enqueue_optional(line);
+}
+
+static bool aq_arg(const char **p, unsigned *value, unsigned max)
+{
+    if (**p != ',') return false;
+    ++*p;
+    if (**p < '0' || **p > '9') return false;
+    unsigned result = 0;
+    do {
+        unsigned digit = (unsigned)(**p - '0');
+        if (result > max / 10U || (result == max / 10U && digit > max % 10U))
+            return false;
+        result = result * 10U + digit;
+        ++*p;
+    } while (**p >= '0' && **p <= '9');
+    *value = result;
+    return true;
+}
+
+static void aq_reply(uint32_t id, const char *kind, const char *payload)
+{
+    char line[180];
+    snprintf(line,sizeof line,"STUDIO,3,%" PRIu32 ",%s%s%s",
+        id,kind,payload?",":"",payload?payload:"");
+    if (motor_service_aq_active()) (void)realtime_output(line);
+    else { puts(line); fflush(stdout); }
+}
+
+static void aq_frame_hex(const CanFrame *f, char hex[17])
+{
+    static const char digits[] = "0123456789abcdef";
+    for (unsigned i=0; i < f->dlc; ++i) {
+        hex[i*2U] = digits[f->data[i] >> 4];
+        hex[i*2U+1U] = digits[f->data[i] & 15U];
+    }
+    hex[f->dlc*2U] = 0;
+}
+
+static int64_t aq_server_abort_code(const MotorAqRead *reply)
+{
+    if (!reply->aborted) return -1;
+    const uint8_t *d = reply->frame.data;
+    return d[4] | ((uint32_t)d[5] << 8) | ((uint32_t)d[6] << 16) | ((uint32_t)d[7] << 24);
+}
+
+static void aq_frame_reply(uint32_t id, const char *kind, unsigned seq,
+                           int64_t timestamp_us, const CanFrame *f, int size,
+                           const char *status)
+{
+    char line[120], hex[17];
+    aq_frame_hex(f,hex);
+    snprintf(line,sizeof line,"%u,%lld,%u,%u,%s,%d,%s",seq,(long long)timestamp_us,
+        (unsigned)f->id,(unsigned)f->dlc,hex,size,status);
+    aq_reply(id,kind,line);
+}
+
+static void aq_read_reply(uint32_t id, uint16_t index, uint8_t sub)
+{
+    MotorAqRead reply;
+    tiva_report_aq_sdo_can(id,"before");
+    const char *error = motor_service_aq_read(index,sub,&reply);
+    tiva_report_aq_sdo_can(id,"after");
+    const char *result = reply.aborted ? "ABORT" : reply.segmented ? "SEGMENTED" :
+        reply.size_known ? "EXPEDITED" : "UNKNOWN_SIZE";
+    printf("AQ_SDO_TRACE,3,%" PRIu32 ",%u,%u,%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%s\n",
+        id,(unsigned)index,(unsigned)sub,(long long)reply.request_us,(long long)reply.timestamp_us,
+        (long long)reply.late_response_us,(unsigned)reply.timed_out,(long long)aq_server_abort_code(&reply),
+        reply.client_abort_code,error?error:reply.retired?"RETIRED":reply.timed_out?"TIMED_OUT":result);
+    if (error) aq_reply(id,"ERR",error);
+    else if (reply.timed_out || reply.retired)
+        aq_reply(id,"AQ_TIMEOUT",reply.retired?"RETIRED":"RECOVERED");
+    else aq_frame_reply(id,"AQ_SDO",0U,reply.timestamp_us,&reply.frame,
+                        reply.size_known ? (int)reply.size : -1,result);
+}
+
+/* Staged in RAM during preparation. Print only after capture stops or
+ * preparation fails, so tracing cannot stretch the capture window. */
+#define AQ_PREPARATION_CAPACITY 16U
+static struct {
+    MotorAqPreparation step;
+    TivaCanSnapshot before, after;
+} aq_preparation[AQ_PREPARATION_CAPACITY];
+static unsigned aq_preparation_count, aq_preparation_dropped;
+
+static void print_preparation(const char *prefix, uint32_t id, unsigned seq,
+                              const MotorAqPreparation *s, const TivaCanSnapshot *before,
+                              const TivaCanSnapshot *after)
+{
+    const MotorAqRead *r = &s->response;
+    char hex[17];
+    aq_frame_hex(&r->frame,hex);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",before,",id);
+    tiva_print_can_fields(before);
+    printf("AQ_PREP_CAN,3,%" PRIu32 ",after,",id);
+    tiva_print_can_fields(after);
+    printf("%s,3,%" PRIu32 ",AQ_PREP,%u,%u,%u,%u,%s,%u,%" PRIu32 ",%" PRIu32 ",%" PRIu32
+           ",%lld,%lld,%lld,%u,%lld,%" PRIu32 ",%d,%u,%s,%s\n",
+           prefix,id,seq,(unsigned)s->index,(unsigned)s->sub,(unsigned)s->rule,s->check,
+           (unsigned)s->width,s->mask,s->expected,s->alternate,
+           s->actual_valid?(long long)s->actual:-1LL,(long long)r->request_us,(long long)r->timestamp_us,
+           (unsigned)r->timed_out,(long long)aq_server_abort_code(r),r->client_abort_code,
+           r->size_known?(int)r->size:-1,(unsigned)r->frame.id,hex,s->error?s->error:"OK");
+    fflush(stdout);
+}
+
+static void note_preparation(const MotorAqPreparation *step, bool after)
+{
+    if (aq_disable_trace) {
+        if (!after) aq_disable_trace->before = tiva_can_snapshot();
+        else {
+            TivaCanSnapshot snapshot = tiva_can_snapshot();
+            print_preparation("AQ_DISABLE_STEP",aq_disable_trace->id,
+                aq_disable_trace->sequence++,step,&aq_disable_trace->before,&snapshot);
+        }
+        return;
+    }
+    unsigned n = aq_preparation_count;
+    if (n == AQ_PREPARATION_CAPACITY) {
+        if (after) ++aq_preparation_dropped;
+        return;
+    }
+    if (!after) aq_preparation[n].before = tiva_can_snapshot();
+    else {
+        aq_preparation[n].step = *step;
+        aq_preparation[n].after = tiva_can_snapshot();
+        ++aq_preparation_count;
+    }
+}
+
+static const char *aq_guarded_disable(uint32_t id, bool torque_inhibited, bool authorized)
+{
+    AqDisableTrace trace = {.id=id};
+    aq_disable_trace = &trace;
+    const char *error = motor_service_aq_guarded_disable(torque_inhibited,authorized);
+    aq_disable_trace = NULL;
+    return error;
+}
+
+/* At most one bounded batch per main-loop iteration, after CAN servicing.
+ * Cursor advances only after a complete line is accepted. */
+static void aq_stream_poll(void)
+{
+    if (!aq_stream_token || queue_fault || cmd_count || !tiva_uart_tx_stream_ready()) return;
+    MotorAqFrame batch[MOTOR_AQ_STREAM_BATCH];
+    unsigned n=motor_service_aq_stream_peek(batch,MOTOR_AQ_STREAM_BATCH);
+    if (!n) return;
+    char line[AQ_STREAM_LINE_CAP];
+    if (!aq_stream_wire_encode(line,aq_stream_token,motor_service_aq_stream_cursor(),
+                               motor_service_aq_status().started_us,batch,n)) {
+        queue_fault=true;
+        aq_stream_token=0;
+        return;
+    }
+    if (tiva_uart_tx_enqueue_line(line))
+        (void)motor_service_aq_stream_consume(n);
+}
+
+static bool acquisition_command(const char *verb, unsigned length, uint32_t id, const char *p)
+{
+    if (length < 3 || memcmp(verb,"AQ_",3)) {
+        /* Ordinary Studio requests retain the existing dispatch and safety
+         * checks. A takeover ends qualification before they touch the bus. */
+        motor_service_aq_close();
+        return false;
+    }
+#define AQ_VERB(literal) (length == sizeof(literal)-1U && !memcmp(verb,literal,length))
+    const char *error = "AQ_ARGUMENTS";
+    unsigned a, b, c, d, slot = 0, timer = 0;
+    if (AQ_VERB("AQ_STREAM_PING") && aq_arg(&p,&a,UINT32_MAX) && !*p) {
+        if (!aq_stream_token || a!=aq_stream_token || !motor_service_aq_stream_keepalive()) {
+            aq_reply(id,"ERR","AQ_STREAM_TOKEN");
+        } else {
+            char payload[120];
+            TivaCanSnapshot snapshot=tiva_can_snapshot();
+            snprintf(payload,sizeof payload,"%u,%u,%u,%u,%u,%u,%u,%u,%u,%u",
+                (unsigned)motor_service_aq_active(),motor_service_aq_stream_cursor(),motor_service_aq_status().count,
+                motor_service_aq_stream_peak(),snapshot.ack,snapshot.err&255U,
+                (snapshot.err>>8)&127U,snapshot.tx_ok,(unsigned)snapshot.fault,(unsigned)snapshot.rx_overrun);
+            aq_reply(id,"AQ_STREAM_STATE",payload);
+        }
+        return true;
+    }
+    if (AQ_VERB("AQ_STATUS") && !*p) {
+        MotorAqStatus status = motor_service_aq_status();
+        if (!motor_service_aq_active())
+            printf("AQ_PREP_INFO,3,%" PRIu32 ",%u,%u\n",
+                   id,aq_preparation_count,aq_preparation_dropped);
+        char payload[145];
+        snprintf(payload,sizeof payload,"%lld,%lld,%u,%u,%s,%u,%u,%u,%u,%s",
+            (long long)status.started_us,(long long)status.ended_us,
+            status.count,status.dropped,status.reason,(unsigned)status.timer_index,
+            (unsigned)status.timer_before,(unsigned)status.timer_requested,
+            (unsigned)status.timer_readback,status.timer_restore?status.timer_restore:"UNKNOWN");
+        aq_reply(id,"AQ_STATUS",payload);
+        return true;
+    }
+    if (AQ_VERB("AQ_CLOSE") && !*p) {
+        motor_service_aq_close();
+        aq_reply(id,"AQ_OK",NULL);
+        return true;
+    }
+    if (motor_service_aq_active()) error = "AQ_CAPTURING";
+    else if (AQ_VERB("AQ_OPEN") && aq_arg(&p,&a,126) && !*p) {
+        aq_preparation_count = aq_preparation_dropped = 0;
+        error = motor_service_aq_open((uint8_t)a);
+        if (!error) aq_stream_token=0;
+    } else if (AQ_VERB("AQ_DISABLE") && aq_arg(&p,&a,1) && aq_arg(&p,&b,1) && !*p) {
+        error = aq_guarded_disable(id,a == 1U,b == 1U);
+    } else if ((AQ_VERB("AQ_HYBRID_INFO") || AQ_VERB("AQ_STREAM_INFO") || AQ_VERB("AQ_ALIGN_INFO")) && !*p) {
+        error = NULL;
+    } else if ((AQ_VERB("AQ_STREAM") || AQ_VERB("AQ_ALIGN")) && aq_arg(&p,&a,100) && aq_arg(&p,&b,MOTOR_AQ_STREAM_MAX_MS) &&
+             aq_arg(&p,&c,MOTOR_AQ_STREAM_MAX_FPS) && aq_arg(&p,&d,1) &&
+             aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000) && !*p) {
+        aq_preparation_count=aq_preparation_dropped=0;
+        error=d!=1U ? "AQ_INHIBITION_REQUIRED" : AQ_VERB("AQ_ALIGN") ?
+            motor_service_aq_start_aligned(a,b,c,slot,timer) : motor_service_aq_start_stream(a,b,c,slot,timer);
+        if (!error) {
+            aq_stream_token=id;
+            char payload[32];
+            snprintf(payload,sizeof payload,"%lld",(long long)motor_service_aq_status().started_us);
+            aq_reply(id,"AQ_STREAM_READY",payload);
+            return true;
+        }
+    } else if ((AQ_VERB("AQ_START") || AQ_VERB("AQ_HYBRID")) && aq_arg(&p,&a,500) && aq_arg(&p,&b,2000) &&
+             aq_arg(&p,&c,2200) && aq_arg(&p,&d,1) &&
+             (!*p || (aq_arg(&p,&slot,3) && aq_arg(&p,&timer,1000))) && !*p) {
+        aq_preparation_count = aq_preparation_dropped = 0;
+        error = d != 1U ? "AQ_INHIBITION_REQUIRED" :
+            AQ_VERB("AQ_HYBRID") ? motor_service_aq_start_hybrid(a,b,c,slot,timer) :
+            motor_service_aq_start(a,b,c,slot,timer);
+    } else if (AQ_VERB("AQ_PREP") && aq_arg(&p,&a,AQ_PREPARATION_CAPACITY-1U) && !*p) {
+        if (a < aq_preparation_count) {
+            print_preparation("STUDIO",id,a,&aq_preparation[a].step,
+                              &aq_preparation[a].before,&aq_preparation[a].after);
+            return true;
+        }
+        error = "AQ_PREP_MISSING";
+    } else if (AQ_VERB("AQ_READ") && aq_arg(&p,&a,65535) && aq_arg(&p,&b,255) && !*p) {
+        aq_read_reply(id,(uint16_t)a,(uint8_t)b);
+        return true;
+    } else if (AQ_VERB("AQ_FRAME") && aq_arg(&p,&a,MOTOR_AQ_CAPACITY-1U) && !*p) {
+        CanFrame frame;
+        int64_t received_us;
+        if (motor_service_aq_frame(a,&received_us,&frame)) {
+            aq_frame_reply(id,"AQ_FRAME",a,received_us,&frame,-1,"RX");
+            return true;
+        }
+        error = "AQ_FRAME_MISSING";
+    } else if (AQ_VERB("AQ_DIAG") && !*p) {
+        motor_service_report_transport();
+        error = NULL;
+    }
+    aq_reply(id,error?"ERR":"AQ_OK",error);
+    return true;
+#undef AQ_VERB
+}
+
+
+/* Shared telemetry budget: 100 samples/s across selected axes.
+ * Optional traffic must never block a mandatory protocol response.
+ */
+static void sync_trace_poll(int64_t timestamp_us)
+{
+    static int64_t next_us;
+    static unsigned axis;
+    static uint32_t sequence;
+
+    if (!motor_service_sync_active()) {
+        axis = 0;
+        sequence = 0;
+        next_us = 0;
+        return;
+    }
+
+    if (timestamp_us < next_us)
+        return;
+
+    next_us = timestamp_us + 10000;
+
+    MotorSyncTrace sample;
+
+    if (!motor_service_sync_trace(axis, &sample)) {
+        axis = 0;
+        if (!motor_service_sync_trace(axis, &sample))
+            return;
+    }
+
+    ++axis;
+    ++sequence;
+
+    if (queue_fault || cmd_count || !tiva_uart_tx_stream_ready())
+        return;
+
+    char line[112];
+
+    int n = snprintf(line, sizeof line,
+        "SYNC_TRACE,%lu,%u,%llu,%ld,%ld",
+        (unsigned long)sequence,
+        (unsigned)sample.node,
+        (unsigned long long)sample.timestamp_us,
+        (long)sample.target,
+        (long)sample.actual);
+
+    if (n > 0 && (unsigned)n < sizeof line)
+        (void)observation_output(line);
+}
+
+int main(void)
+{
+    MotorServicePlatform platform = tiva_platform_init();
+    tiva_set_uart_poll(poll_uart);
+    tiva_set_uart_ingress(poll_uart_ingress);
+    if (!motor_service_init(&platform)) {
+        puts("STUDIO_INIT_ERROR");
+        fflush(stdout);
+        for (;;) {}
+    }
+    studio_set_realtime_output(realtime_output);
+    studio_set_observation_output(observation_output);
+    if (motor_service_aq_enable(aq_frames,MOTOR_AQ_CAPACITY)) {
+        motor_service_aq_set_preparation_observer(note_preparation);
+        studio_set_acquisition_handler(acquisition_command);
+    }
+    puts("STUDIO_BOOT,3");
+    fflush(stdout);
+
+    for (;;) {
+        poll_uart();
+        if (queue_fault) {
+            motor_service_aq_close();
+            if (motor_service_realtime()) motor_service_signal_stop();
+            (void)motor_service_mode_end();
+            motor_service_idle();
+            // Never execute delayed commands. Report once per overflow and recover
+            // so a fresh host handshake can reconnect without resetting the MCU.
+            puts("STUDIO_LINK_FAULT,COMMAND_QUEUE_OVERFLOW");
+            fflush(stdout);
+            cmd_head = cmd_tail = cmd_count = 0U;
+            rx_len = 0U;
+            rx_overflow = false;
+            queue_fault = false;
+        } else if (cmd_count) {
+            StudioCommand cmd = cmd_queue[cmd_tail];
+            cmd_tail = (cmd_tail + 1U) % COMMAND_QUEUE_DEPTH;
+            cmd_count--;
+            bool realtime = motor_service_realtime();
+            int64_t started = realtime ? platform.now_us() : 0;
+            studio_dispatch(cmd.text);
+            if (realtime) motor_service_note_dispatch(platform.now_us() - started);
+        }
+        if (!cmd_count && !queue_fault) studio_observation_poll();
+        motor_service_idle();
+        aq_stream_poll();
+        sync_trace_poll(platform.now_us());
+        if (!motor_service_realtime() && !motor_service_aq_active()) platform.wait();
+    }
+}
+=== TELEMETRY ===
+/* Read-only snapshot of synchronized trajectory feedback.
+ * Does not renew the host lease or perform CAN transactions.
+ */
+bool motor_service_sync_trace(unsigned index, MotorSyncTrace *out)
+{
+    if (!out || !sync_run.active ||
+        sync_run.state != MODE_RUNNING ||
+        sync_run.arming || index >= sync_run.count)
+        return false;
+
+    const StudioSyncAxis *a = &sync_run.stream.axes[index];
+
+    if (!a->feedback_us)
+        return false;
+
+    *out = (MotorSyncTrace){
+        .node = a->node,
+        .timestamp_us = a->feedback_us,
+        .target = a->feedback_target,
+        .actual = a->actual_position
+    };
+
+    return true;
+}
+=== HOST AND CHARACTERIZATION MODULES ===
+=== src/robot_studio/communication/connection.py ===
+"""Single-owner serial session and non-blocking response lifecycle.
+
+All methods run in the serial worker's thread. No receive loop monopolizes
+the Qt event loop. Motor services retain the same request interface.
+"""
+
+from dataclasses import dataclass
+import secrets
+import time
+
+from .protocol import DeviceError, ProtocolError, hello_command, parse_ready, ready_request_id
+from .serial_transport import SerialTransport, available_ports
+
+
+@dataclass(frozen=True)
+class PendingRequest:
+    request_id: int
+    parser: object
+    deadline: float
+    connecting: bool = False
+
+
+@dataclass(frozen=True)
+class Completion:
+    value: object
+
+
+class Connection:
+    def __init__(self, log):
+        self.log = log
+        self._transport = None
+        self._port = None
+        self._ready = False
+        self.capabilities = set()
+        self._pending = None
+        self._next_port_check = 0.0
+
+    @property
+    def connected(self):
+        return self._ready
+
+    @property
+    def pending(self):
+        return self._pending is not None
+
+    def close(self):
+        transport, self._transport = self._transport, None
+        self._ready = False
+        self.capabilities.clear()
+        self._port = None
+        self._pending = None
+        if transport is not None:
+            transport.close()
+
+    def _check_line(self, line, connecting=False):
+        if line.startswith("STUDIO_INIT_ERROR"):
+            raise ProtocolError("MCU initialization failed")
+        if line.startswith("STUDIO_LINK_FAULT,"):
+            raise ProtocolError("MCU link fault: " + line)
+        if line.startswith("STUDIO_READY,"):
+            raise ProtocolError("Old Studio firmware; flash protocol v3")
+        if line.startswith(("Guru Meditation", "assert failed:", "abort()")):
+            raise ProtocolError("MCU fault: " + line)
+        if not connecting and line.startswith(("STUDIO_BOOT,", "rst:")):
+            raise ProtocolError("MCU reset: " + line)
+
+    def _begin(self, command, parser, timeout, connecting=False):
+        if self.pending:
+            raise ProtocolError("A request is already pending")
+        request_id = secrets.randbelow(0xFFFFFFFF) + 1
+        message = command(request_id)
+        self.log("> " + message)
+        self._transport.send_line(message)
+        self._pending = PendingRequest(
+            request_id, parser, time.monotonic() + timeout, connecting)
+
+    def connect(self, port):
+        self.close()
+        try:
+            self._transport = SerialTransport(port)
+            self._port = port
+            self._next_port_check = time.monotonic() + 0.5
+            self._begin(hello_command, parse_ready, 5, connecting=True)
+        except Exception:
+            self.close()
+            raise
+
+    def request(self, command, parser, timeout):
+        if not self._ready:
+            raise ProtocolError("Studio firmware handshake required")
+        if self.pending:
+            raise ProtocolError("A request is already pending")
+        try:
+            self._begin(command, parser, timeout)
+        except Exception:
+            self.close()
+            raise
+
+    def poll(self):
+        """Bounded, non-blocking RX work; return Completion once per request.
+
+        None means no completed request. A Completion may contain None (e.g.
+        successful HELLO). Errors retain the previous session semantics.
+        """
+        if self._transport is None:
+            return None
+        try:
+            now = time.monotonic()
+            if now >= self._next_port_check:
+                self._next_port_check = now + 0.5
+                if self._port not in available_ports():
+                    raise OSError("Serial device disconnected")
+            if self._pending is not None and now >= self._pending.deadline:
+                raise TimeoutError("Timed out waiting for a controller response")
+            for _ in range(16):
+                line = self._transport.poll_line()
+                if line is None:
+                    break
+                self.log(line)
+                pending = self._pending
+                self._check_line(line, pending is not None and pending.connecting)
+                if pending and pending.connecting:
+                    prefix = f"STUDIO_CAP,3,{pending.request_id},"
+                    if line.startswith(prefix):
+                        capability = line[len(prefix):]
+                        if capability in {"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1", "AQ1",
+                                          "MODE3_SPEED166", "MODE3_CONFIG_LIMIT1", "BUS_SCAN1", "SYNC_GROUP5"}:
+                            self.capabilities.add(capability)
+                if not line.startswith("STUDIO,"):
+                    continue
+                if pending is None:
+                    raise ProtocolError("Unsolicited response while idle")
+                if pending.connecting and ready_request_id(line) != pending.request_id:
+                    self.log("Ignored stale READY response")
+                    continue
+                if time.monotonic() >= pending.deadline:
+                    raise TimeoutError("Timed out waiting for a controller response")
+                try:
+                    value = pending.parser(line, pending.request_id)
+                except DeviceError:
+                    self._pending = None
+                    if pending.connecting:
+                        self.close()
+                    raise
+                self._pending = None
+                if pending.connecting:
+                    self._ready = True
+                return Completion(value)
+            return None
+        except DeviceError:
+            raise
+        except Exception:
+            self.close()
+            raise
+=== src/robot_studio/communication/serial_transport.py ===
+"""Byte transport. No command semantics or GUI dependencies."""
+
+import serial
+from serial.tools import list_ports
+
+
+def available_ports():
+    return [port.device for port in list_ports.comports()]
+
+
+class SerialTransport:
+    def __init__(self, port):
+        self._serial = serial.Serial(
+            port=None, baudrate=115200, timeout=0, write_timeout=1,
+            rtscts=False, dsrdtr=False,
+        )
+        self._serial.dtr = False
+        self._serial.rts = False
+        self._serial.port = port
+        self._buffer = bytearray()
+        self._serial.open()
+        try:
+            # Discard pre-connection bytes only; HELLO identifies a fresh reply.
+            self._serial.reset_input_buffer()
+        except Exception:
+            self._serial.close()
+            raise
+
+    def close(self):
+        self._serial.close()
+
+    def send_line(self, line):
+        if "\r" in line or "\n" in line:
+            raise ValueError("Embedded line delimiter")
+        data = (line + "\n").encode("ascii")
+        if len(data) > 160:
+            raise ValueError("Command exceeds 159 characters")
+        if self._serial.write(data) != len(data):
+            raise OSError("Incomplete serial write")
+
+    def _take_line(self):
+        split = self._buffer.find(b"\n")
+        if split > 4096 or (split < 0 and len(self._buffer) > 4096):
+            raise OSError(f"Serial line overflow (buffer={len(self._buffer)} bytes; "
+                          f"prefix={bytes(self._buffer[:48])!r})")
+        if split < 0:
+            return None
+        raw = bytes(self._buffer[:split])
+        del self._buffer[:split + 1]
+        return raw.rstrip(b"\r").decode("utf-8", errors="strict")
+
+    def poll_line(self):
+        """Consume at most one bounded chunk; do not wait for new bytes."""
+        line = self._take_line()
+        if line is not None:
+            return line
+        waiting = self._serial.in_waiting
+        if waiting:
+            self._buffer.extend(self._serial.read(min(256, waiting)))
+        return self._take_line()
+=== src/robot_studio/main_window.py ===
+from dataclasses import asdict
+from importlib.metadata import version
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QStandardPaths, QThread, Signal, Qt
+from PySide6.QtWidgets import (
+    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
+    QPushButton, QMessageBox, QTabWidget, QSplitter, QGroupBox,
+)
+
+from .communication.serial_transport import available_ports
+from .worker import Worker
+from .modules.motor_testing.view import MotorTestingView
+from .modules.mode_testing.view import ModeTestingView
+from .modules.activity_log.view import ActivityLogView
+from .modules.experiments.session import ExperimentSession
+from .modules.experiments.view import ExperimentsView
+from .modules.simple.view import SimpleView
+from .modules.acquisition.view import AcquisitionView
+from .modules.sync_testing.view import SyncTestingView
+from .modules.dynamic_characterization.integration import CampaignIntegration
+
+
+class MainWindow(QMainWindow):
+    request = Signal(str, str, object)
+    observation_token = Signal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("GP Robot Studio")
+        self.resize(1100, 760)
+        self._connected = False
+        self._busy = False
+        self._active_action = None
+        self._active_args = ()
+        self._result = None
+        self._mode_node = None
+        self._motion_state = 0
+        self._capabilities = frozenset()
+        self._connection_session = None
+        self._initialized_report = None
+        self._detection_report = None
+        self._prepared_args = ()
+        self._last_mode = None
+        self._problem = ""
+        root = QStandardPaths.writableLocation(QStandardPaths.StandardLocation.AppLocalDataLocation)
+        self.experiments = ExperimentSession(Path(root) / "experiments")
+        central = QWidget()
+        layout = QVBoxLayout(central)
+        row = QHBoxLayout()
+        self.ports = QComboBox()
+        self.refresh = QPushButton("Refresh")
+        self.connect_button = QPushButton("Connect")
+        row.addWidget(QLabel("Serial port"))
+        row.addWidget(self.ports, 1)
+        row.addWidget(self.refresh)
+        row.addWidget(self.connect_button)
+        self.stop_button = QPushButton("STOP")
+        self.stop_button.setStyleSheet("QPushButton:enabled { background: #c0392b; color: white; font-weight: bold; }")
+        row.addWidget(self.stop_button)
+        self.activity_button = QPushButton("Activity log")
+        self.activity_button.setCheckable(True)
+        self.activity_button.setChecked(True)
+        row.addWidget(self.activity_button)
+        layout.addLayout(row)
+        self.status = QLabel("Disconnected")
+        layout.addWidget(self.status)
+        self.view = MotorTestingView()
+        self.mode_view = ModeTestingView()
+        self.tabs = QTabWidget()
+        self.experiments_view = ExperimentsView(self.experiments, self.mode_view)
+        self.simple_view = SimpleView(self.experiments, self.mode_view, self.experiments_view)
+        self.acquisition_view = AcquisitionView()
+        self.settings_page = self._settings_page()
+        self.tabs.addTab(self.simple_view, "Run Test")
+        self.tabs.addTab(self.experiments_view, "Results")
+        self.tabs.addTab(self.acquisition_view, "Standstill Capture")
+        self.tabs.addTab(self.settings_page, "Motor Settings")
+        self.sync_view = SyncTestingView()
+        self.tabs.addTab(self.sync_view, "Sync Testing")
+        self.sync_view.scan_requested.connect(lambda: self._start("sync_scan"))
+        self.sync_view.prepare_requested.connect(self._sync_prepare)
+        self.sync_view.start_requested.connect(lambda: self._start("sync_start"))
+        self.sync_view.stop_requested.connect(lambda: self._start("sync_stop"))
+        self.log = ActivityLogView()
+        splitter = QSplitter(Qt.Orientation.Vertical)
+        splitter.addWidget(self.tabs)
+        splitter.addWidget(self.log)
+        self._activity_hidden = {self.experiments_view}    # pages where the log starts closed
+        self.activity_button.toggled.connect(self._set_activity_visibility)
+        self.tabs.currentChanged.connect(self._show_activity_for_tab)
+        self._show_activity_for_tab(0)
+        self.simple_view.detect_requested.connect(self._detect)
+        self.simple_view.end_requested.connect(lambda: self._start("mode_end"))
+        splitter.setStretchFactor(0, 2)
+        splitter.setStretchFactor(1, 1)
+        splitter.setChildrenCollapsible(False)
+        layout.addWidget(splitter, 1)
+        self.setCentralWidget(central)
+
+        self.thread = QThread(self)
+        self.worker = Worker()
+        self.worker.moveToThread(self.thread)
+        self.request.connect(self.worker.execute)
+        self.observation_token.connect(self.worker.set_observation_token)
+        self.worker.experiment_observation.connect(self.experiments.observe)
+        self.experiments_view.clear_token.connect(self._clear_capture_token)
+        self.experiments_view.setup_copied.connect(self._show_copied_setup)
+        self.stop_button.clicked.connect(lambda: self._start("sync_stop") if self.sync_view.active or self.campaign.active else self.mode_view.stop_button.click())
+        self.worker.completed.connect(self._completed)
+        self.worker.failed.connect(self._failed)
+        self.worker.log.connect(self.log.capture)
+        self.worker.mode_status.connect(self._mode_status)
+        self.worker.sync_status.connect(self._sync_status)
+        self.campaign = CampaignIntegration(self)
+        self.worker.bus_nodes.connect(self.simple_view.set_motors)
+        self.worker.bus_nodes.connect(self.sync_view.set_motors)
+        self.thread.started.connect(self.worker.start_monitor)
+        self.thread.finished.connect(self.worker.shutdown)
+        self.thread.finished.connect(self.worker.deleteLater)
+        self.thread.start()
+
+        self.acquisition_view.running_changed.connect(self._controls)
+        self.ports.currentTextChanged.connect(lambda _: self._controls())
+        self.refresh.clicked.connect(self._refresh_ports)
+        self.connect_button.clicked.connect(self._toggle_connection)
+        self.recover_button.clicked.connect(self._recover_can)
+        self.fault_disable_button.clicked.connect(self._fault_disable)
+        self.view.detect_requested.connect(self._detect)
+        self.view.apply_requested.connect(self._apply_node)
+        self.view.save_requested.connect(self._save_node)
+        self.view.new_node.valueChanged.connect(self._controls)
+        self.mode_view.initialize_requested.connect(self._initialize_motor)
+        self.mode_view.prepare_requested.connect(lambda: self._start('mode_prepare',self.mode_view.prepare_args()))
+        self.mode_view.start_requested.connect(lambda: self._start('mode_start'))
+        self.mode_view.stop_requested.connect(lambda: self._start('mode_stop'))
+        self.mode_view.settings_changed.connect(self._settings_changed)
+        self.mode_view.profile_changed.connect(self._controls)
+        self._refresh_ports()
+
+    def _settings_page(self):
+        """Node ID, motor settings and recovery: needed rarely, kept together."""
+        page = QWidget()
+        columns = QHBoxLayout(page)
+        left = QVBoxLayout()
+        left.addWidget(self.view)
+        recovery = QGroupBox("Recovery after a CAN or motor fault")
+        buttons = QHBoxLayout(recovery)
+        self.recover_button = QPushButton("Recover CAN")
+        self.fault_disable_button = QPushButton("Fault Disable")
+        buttons.addWidget(self.recover_button)
+        buttons.addWidget(self.fault_disable_button)
+        left.addWidget(recovery)
+        left.addStretch()
+        columns.addLayout(left, 1)
+        columns.addWidget(self.mode_view, 1)
+        return page
+
+    def _show_copied_setup(self):
+        self.tabs.setCurrentWidget(self.simple_view)
+        self.status.setText("Settings copied from the saved run; check them, then Initialize.")
+
+    def _set_activity_visibility(self, visible):
+        (self._activity_hidden.discard if visible else self._activity_hidden.add)(self.tabs.currentWidget())
+        self.log.setVisible(visible)
+
+    def _show_activity_for_tab(self, _):
+        visible = self.tabs.currentWidget() not in self._activity_hidden
+        self.activity_button.setChecked(visible)
+        self.log.setVisible(visible)
+        # Run Test has its own large STOP; every other tab gets this one.
+        self.stop_button.setVisible(self.tabs.currentWidget() is not self.simple_view
+                                    or (hasattr(self, 'campaign') and self.campaign.active))
+
+    def _refresh_ports(self):
+        selected = self.ports.currentText()
+        self.ports.clear()
+        try:
+            self.ports.addItems(available_ports())
+        except Exception as exc:
+            self.status.setText(str(exc))
+        index = self.ports.findText(selected)
+        if index >= 0:
+            self.ports.setCurrentIndex(index)
+        self._controls()
+
+    def _controls(self):
+        capturing = self.acquisition_view.running
+        campaign_active = self.campaign.active
+        group_active = self.sync_view.active or campaign_active
+        self.acquisition_view.set_context(self.ports.currentText(), self._connected or self._busy)
+        self.ports.setEnabled(not self._connected and not self._busy and not capturing)
+        self.refresh.setEnabled(not self._connected and not self._busy and not capturing)
+        moving = self._motion_state in (3,4) or group_active
+        self.connect_button.setEnabled(not self._busy and not moving and not capturing and (
+            self._connected or self.ports.count() > 0))
+        self.connect_button.setText("Disconnect" if self._connected else "Connect")
+        self.view.detect_button.setEnabled(self._connected and not self._busy and not moving)
+        self.recover_button.setEnabled(self._connected and not self._busy and not moving)
+        ready = self._connected and not self._busy and not moving and self._result is not None
+        self.fault_disable_button.setEnabled(bool(
+            ready and self._result.phase in (0, 3) and self._result.nmt == 4))
+        edit = ready and self._result.phase in (0, 3)
+        self.view.new_node.setEnabled(bool(edit))
+        self.view.apply_button.setEnabled(bool(edit and self.view.new_node.value() != self._result.configured_node))
+        self.view.save_button.setEnabled(bool(ready and self._result.phase == 1))
+        self.mode_view.set_context(self._mode_node,
+                                   self._connected and not self._busy and not group_active)
+        self.experiments_view.set_context(self._mode_node, self._connected, self._busy or group_active,
+                                          self._motion_state, self._capabilities)
+        self.sync_view.set_context(self._connected, not capturing
+                                   and self._motion_state == 0 and "BUS_SCAN1" in self._capabilities,
+                                   "SYNC_GROUP5" in self._capabilities, self._busy or campaign_active)
+        self.campaign.refresh()
+        if campaign_active:
+            self.sync_view.stop.setEnabled(self._connected)
+        self.stop_button.setEnabled(self.sync_view.stop.isEnabled() if group_active else self.mode_view.stop_button.isEnabled())
+        self.stop_button.setVisible(campaign_active or self.tabs.currentWidget() is not self.simple_view)
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.acquisition_view), not group_active)
+        self.simple_view.capabilities = self._capabilities
+        self.simple_view.set_context(self._mode_node, self._connected, self._busy or group_active,
+                                     self._motion_state, self._last_mode, self._problem)
+
+    def _sync_status(self, result):
+        self.sync_view.show_status(result)
+        self.status.setText(self.sync_view.status.text())
+        self._controls()
+
+    def _sync_prepare(self, profile):
+        if not self.sync_view.prepare.isEnabled():
+            return
+        # Same pending-demand attestation as existing Initialize, once for the group.
+        if self._confirm("Initialize selected motors",
+                         "Confirm each selected motor matches its configured supply, is secured, "
+                         "has known entry and independently qualified pending-demand clearance, "
+                         "with independent torque isolation and a sole CAN controller. "
+                         "Apply temporary common configuration and prepare Mode 7?"):
+            self._start("sync_prepare", (profile, self.mode_view.settings(), True))
+
+    def _detect(self):
+        node = self.simple_view.chosen_motor()
+        self._start("detect", () if node is None else (node,))
+
+    def _toggle_connection(self):
+        self._start("disconnect" if self._connected else "connect")
+
+    def _recover_can(self):
+        answer = QMessageBox.question(
+            self, "Recover CAN transport",
+            "Confirm that CAN wiring is restored, the actuator is secured "
+            "and independent physical torque isolation is maintained. "
+            "Recover the CAN controller only?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer == QMessageBox.StandardButton.Yes:
+            self._start("recover_can")
+
+    def _fault_disable(self):
+        if self._result is None or self._result.nmt != 4:
+            return
+        node = self._result.node
+        if self._confirm("Fault disable",
+            f"Node {node}: confirm the secured, unloaded actuator is continuously "
+            "independently torque isolated, with rated supply and sole controller. "
+            "Request terminal disable only? This does not clear retained targets "
+            "or authorize motor restart."):
+            self._start("fault_disable", (node,))
+
+    def _confirm(self, title, message):
+        return QMessageBox.question(
+            self, title, message,
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        ) == QMessageBox.StandardButton.Yes
+
+    def _apply_node(self):
+        if self._result is None or self._result.phase not in (0, 3):
+            return
+        target = self.view.new_node.value()
+        if self._confirm("Apply node ID",
+            "Confirm one secured, unloaded motor, independent physical torque "
+            "isolation and a sole CAN controller. Apply the new address without saving?"):
+            self._start("apply_node", (self._result.node, target))
+
+    def _save_node(self):
+        if self._result is None or self._result.phase != 1:
+            return
+        if self._confirm("Save motor parameters",
+            "The save flag can persist ALL current motor parameters, not just the address. "
+            "Confirm the same motor remains connected, torque isolation is maintained, "
+            "and its current configuration is reviewed. Save now?"):
+            self._start("save_node", (self._result.configured_node,))
+
+    def _initialize_motor(self):
+        if self._mode_node is None:
+            return
+        settings = self.mode_view.settings()
+        if self._confirm("Initialize motor",
+            f"Confirm the actuator nameplate matches the selected {settings.nominal_voltage} V profile. "
+            "Confirm a single secured, unloaded motor with known cold, healthy disabled, "
+            "or verified clean shutdown followed by heartbeat loss. For retained Mode 7, "
+            "independent qualification of pending-demand clearance is required; matching "
+            "PDO counts or register readbacks alone do not establish it. Confirm rated supply, "
+            "sole controller and continuous independent physical torque isolation. "
+            "Confirm pending-demand clearance and apply the temporary common configuration?"):
+            self._start("initialize_motor", (self._mode_node, settings, True))
+
+    def _settings_changed(self):
+        self._controls()
+        self.status.setText("Common settings match verified initialization"
+                            if self.mode_view.common_settings_match() else
+                            "Common settings changed; initialize again to apply.")
+
+    def _mode_status(self, result):
+        # A poll queued before Detect/Initialize/Disconnect belongs to the
+        # old session. Its result must not overwrite the new operation.
+        if self._active_action and not self._active_action.startswith("mode_"):
+            return
+        self._motion_state = result.state
+        self._last_mode = result
+        self.mode_view.show_mode_state(result)
+        self.log.observe_mode(result, self._mode_node)
+        if result.state == 6:
+            self.status.setText("Mode fault: " + result.reason +
+                ("; initialize again" if result.reason.startswith("RECOVERABLE_TIMING_") else ""))
+        elif result.state == 2:
+            self.status.setText("Mode prepared; drive disabled")
+        elif result.state in (3,4,5,7):
+            self.status.setText({3:"Mode running",4:"Stopping motor",5:"Test complete; drive disabled",7:"Stopped; drive disabled"}[result.state])
+        self._controls()
+
+    def _clear_capture_token(self):
+        self.observation_token.emit(None)
+
+    def _finish_capture(self, state, reason):
+        if self.experiments.capturing:
+            self.experiments.finish(state, reason)
+            self._clear_capture_token()
+
+    def _begin_capture(self, args, boundary):
+        view = self.experiments_view
+        if not view.record.isChecked() or not args or self._mode_node is None:
+            return
+        token = self.experiments.begin({
+            "name": view.run_name.text().strip() or f"Mode {args[0]} regression",
+            "notes": view.notes.text(),
+            "type": "custom velocity profile" if len(args) > 2 else "fixed regression",
+            "profile": [{"speed_rpm": rpm, "hold_ms": hold} for rpm, hold in args[2].steps] if len(args) > 2 else None,
+            "node": self._mode_node, "mode": args[0],
+            "settling": asdict(args[1]) if len(args) > 1 else None,
+            "initialization": asdict(self._initialized_report) if self._initialized_report else None,
+            "requested_initialization": asdict(self.mode_view.settings()),
+            "detection": asdict(self._detection_report) if self._detection_report else None,
+            "desktop_version": version("robot-studio"), "firmware_revision": None,
+            "connection_session": self._connection_session, "protocol_version": 3,
+            "capabilities": sorted(self._capabilities),
+            "status_poll_period_ms": 250,
+            "native_observation_target_hz": (20 if args[0] in (1, 3) and
+                                             "MODE_OBSERVE20" in self._capabilities else 5),
+            "encoder_resolution": None, "gear_ratio": None,
+            "units": {"position": "counts", "velocity": "raw", "current": "raw", "voltage": "raw"},
+        }, boundary)
+        self.observation_token.emit(token)
+        view.follow_live()
+
+    def _start(self, action, args=(), *, campaign_internal=False):
+        if self.campaign.active and not campaign_internal:
+            if action == "sync_stop":
+                self.campaign.cancel()
+            return
+        if self._busy:
+            return
+        if self.sync_view.active and action not in ("sync_start", "sync_stop"):
+            return
+        if action == "sync_scan" and not self.sync_view.scan.isEnabled():
+            return
+        if action == "mode_prepare" and not self.mode_view.prepare_button.isEnabled():
+            return
+        if action == "mode_start" and not self.mode_view.start_button.isEnabled():
+            return
+        if action == "mode_prepare":
+            self._finish_capture("interrupted", "New preparation requested")
+            self._begin_capture(args, "MODE_PREPARE")
+        elif action == "mode_start":
+            if not self.experiments.capturing:
+                self._begin_capture(self._prepared_args, "MODE_START")
+            self.experiments.start_requested = True
+            if self.experiments.capturing and self.tabs.currentWidget() is self.experiments_view:
+                self.experiments_view.follow_live()
+                self.experiments_view.tabs.setCurrentWidget(self.experiments_view.live_page)
+        elif not action.startswith("mode_"):
+            self._finish_capture("interrupted", action)
+        self.experiments.event("OPERATOR_REQUEST", action=action)
+        self._busy = True
+        self._problem = ""
+        self._active_action, self._active_args = action, tuple(args)
+        if action == "mode_prepare" or not action.startswith("mode_"):
+            self.log.history.reset_mode()
+        if action == "mode_prepare":
+            self.mode_view.invalidate_preparation()
+        if not action.startswith("mode_"):
+            self._initialized_report = None
+            self._prepared_args = ()
+            if action != "initialize_motor":
+                self._detection_report = None
+            self._result = None
+            self._mode_node = None
+            self._motion_state = 0
+            self._last_mode = None
+            self.view.clear()
+            self.mode_view.clear()
+        self.status.setText({"connect": "Connecting...", "disconnect": "Disconnecting...",
+                             "detect": "Detecting motor...", "sync_scan": "Scanning motors...",
+                             "sync_prepare": "Preparing motor group...", "sync_start": "Starting group...",
+                             "sync_stop": "Stopping motor group...",
+                             "recover_can": "Recovering CAN...",
+                             "fault_disable": "Verifying fault disable...",
+                             "apply_node": "Applying address...", "save_node": "Saving parameters...",
+                             "initialize_motor": "Initializing motor...", "mode_prepare": "Preparing mode...",
+                             "mode_start": "Starting mode...", "mode_stop": "Stopping mode...",
+                             "mode_end": "Ending motor session..."}[action])
+        if action == "mode_prepare" and args and args[0] == 7:
+            self.status.setText("Preparing Mode 7...")
+        detail = self.status.text()
+        if action == "mode_prepare" and args:
+            detail = f"Mode {args[0]} preparation"
+            if len(args) > 1:
+                s = args[1]
+                detail += f" | settling {s.timeout_ms} ms, {s.samples} samples, {s.interval_ms} ms interval"
+        elif action == "initialize_motor" and args:
+            detail = f"Node {args[0]} initialization"
+        self.log.append_event("INFO", "Request", detail)
+        self._controls()
+        self.request.emit(action, self.ports.currentText(), args)
+
+    def _completed(self, action, result):
+        if action != self._active_action:
+            self.log.append_event("WARN", "Stale completion ignored", action)
+            return
+        submitted_args = self._active_args
+        self._active_action, self._active_args = None, ()
+        self._busy = False
+        if action == "connect":
+            self._connected = True
+            self._connection_session = uuid4().hex
+            self._capabilities = result
+            self.simple_view.set_motors(())
+            self.sync_view.set_motors(())
+            self.status.setText("Connected to Studio firmware v3")
+        elif action == "disconnect":
+            self._connected = False
+            self._connection_session = None
+            self._capabilities = frozenset()
+            self.status.setText("Disconnected")
+        elif action == "sync_scan":
+            self.simple_view.set_motors(result)
+            self.sync_view.set_motors(result)
+            self.status.setText(f"Scan complete: {len(result)} motor(s)")
+        elif action in ("sync_prepare", "sync_start", "sync_stop"):
+            self.sync_view.show_status(result)
+            self.status.setText(self.sync_view.status.text())
+        elif action == "recover_can":
+            self.status.setText("CAN transport qualified; motor lock may remain; detect separately")
+        elif action == "fault_disable":
+            self.status.setText("Disable registers verified; pending-demand clearance unverified")
+        elif action.startswith("mode_"):
+            if action == "mode_prepare":
+                self._prepared_args = submitted_args
+                self.mode_view.mark_prepared(result, submitted_args)
+            if action == "mode_start":
+                self.experiments.event("START_ACKNOWLEDGED",
+                                       meaning="Firmware accepted request; motion unverified")
+            self._mode_status(result)
+            if action == "mode_start" and result.state == 3:
+                self.status.setText("Start accepted; awaiting motor feedback")
+            if action == "mode_end":
+                self._prepared_args = ()
+                self._initialized_report = None
+                self._finish_capture("ended", result.reason)
+                if result.state == 0:
+                    self.status.setText("Motor session ended")
+        elif action == "initialize_motor":
+            self._initialized_report = result
+            self._motion_state = 1
+            self._mode_node = result.node
+            self.status.setText("Common configuration verified; drive not enabled")
+        else:
+            self._result = result
+            self._detection_report = result
+            self._mode_node = result.node if result.phase in (0, 3) else None
+            self.view.show_detection(result)
+            self.status.setText({1: "Address applied; Save separately",
+                                 2: "Saved; repower required",
+                                 3: "New address verified"}.get(result.phase, "Detection complete"))
+        if action == "initialize_motor":
+            self.mode_view.show_initialization(result)
+            self.log.append_event("PASS", "Motor initialized",
+                f"Node {result.node} | NMT {result.nmt} | heartbeat {result.producer} ms | "
+                f"consumer {result.consumer & 0xffff} ms | current limit {result.current_limit} raw | "
+                f"CW 0x{result.cw:04X} | SW 0x{result.sw:04X} | SYNC {result.sync}")
+        elif action in ("detect", "apply_node", "save_node"):
+            self.log.append_event("PASS", self.status.text(),
+                f"Node {result.node} | configured {result.configured_node} | NMT {result.nmt} | "
+                f"mode {result.mode} | SW 0x{result.statusword:04X}")
+        elif not action.startswith("mode_"):
+            self.log.append_event("INFO", self.status.text())
+        self._controls()
+        if action == "save_node":
+            QMessageBox.information(self, "Node address saved",
+                "Safely repower the motor to activate the saved node ID. "
+                "Keep the ESP32 running and maintain independent physical torque isolation. "
+                "Then press Detect Motor to verify the change.")
+
+    def _failed(self, action, message, connected):
+        if message == "CHOOSE_MOTOR":
+            message = "Several motors are on the bus. Choose the motor to test, then click Detect motor"
+        self._active_action, self._active_args = None, ()
+        self._busy = False
+        self._connected = connected
+        self._problem = message
+        if action.startswith("sync_"):
+            self.sync_view.status.setText("Error: " + message)
+        if action == "sync_scan":
+            self.sync_view.set_motors(())
+            self.simple_view.set_motors(())
+        self.experiments.event("FAILURE", action=action, reason=message)
+        if not connected or action in ("mode_prepare", "mode_start", "mode_status", "mode_end"):
+            self._finish_capture("interrupted", message)
+        if not connected:
+            self._capabilities = frozenset()
+            self._connection_session = None
+        if connected and action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
+            self.mode_view.invalidate_preparation()
+            self.status.setText("Error: " + message)
+            self.log.append_event("ERROR", action.replace("_", " ").capitalize(), message)
+            self._controls()
+            return
+        self._motion_state = 0
+        self._last_mode = None
+        self._result = None
+        self._mode_node = None
+        self.view.clear()
+        self.mode_view.clear()
+        self.status.setText("Error: " + message)
+        self.log.append_event("ERROR", action.replace("_", " ").capitalize(), message)
+        self._controls()
+
+    def closeEvent(self, event):
+        if self.acquisition_view.running:
+            self.status.setText("A capture is running; wait for it to finish before closing.")
+            event.ignore()
+            return
+        if self._busy or self._motion_state in (3,4) or self.sync_view.active or self.campaign.active:
+            self.status.setText("Operation in progress; stop the motor before closing.")
+            event.ignore()
+            return
+        self._finish_capture("interrupted", "Studio closed")
+        self.thread.quit()
+        self.thread.wait()
+        if self.experiments.recorder is not None:
+            self.experiments.recorder.done.wait(2.0)
+        event.accept()
+=== src/robot_studio/modules/dynamic_characterization/__init__.py ===
+=== src/robot_studio/modules/dynamic_characterization/analytics.py ===
+"""Firmware-derived dynamic characterization metrics."""
+
+import math
+import csv
+import json
+from pathlib import Path
+
+from ..sync_testing.service import counts_to_degrees
+
+
+def parse_diagnostic(line):
+    kind, _, payload = line.strip().partition(",")
+    if kind not in (
+        "SYNC_TRACK_STATS",
+        "SYNC_AXIS_TIMING",
+        "SYNC_TIMING",
+        "SYNC_CAN_AT_FAULT",
+        "SYNC_TPDO_DIAG",
+        "TIVA_CAN_STATUS",
+    ):
+        return None
+
+    fields = {}
+    for item in payload.split(","):
+        key, sep, value = item.partition("=")
+        if sep:
+            fields[key] = value
+
+    return kind, fields
+
+
+def tracking_metrics(fields):
+    node = int(fields["node"])
+    samples = int(fields["samples"])
+    if samples <= 0:
+        return None
+
+    peak = int(fields["peak_counts"])
+    mean = int(fields["sum_counts"]) / samples
+    rms = math.sqrt(float(fields["mean_squared_counts"]))
+
+    return {
+        "node": node,
+        "samples": samples,
+        "peak_counts": peak,
+        "mean_counts": mean,
+        "rms_counts": rms,
+        "peak_deg": counts_to_degrees(node, peak),
+        "mean_deg": counts_to_degrees(node, mean),
+        "rms_deg": counts_to_degrees(node, rms),
+    }
+
+
+def export_results(folder, results):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    (folder / "results.json").write_text(
+        json.dumps(results, indent=2),
+        encoding="utf-8",
+    )
+
+    if results:
+        columns = sorted({
+            key for row in results for key in row
+        })
+        with (folder / "summary.csv").open(
+            "w", newline="", encoding="utf-8"
+        ) as file:
+            writer = csv.DictWriter(file, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(results)
+=== src/robot_studio/modules/dynamic_characterization/controller.py ===
+"""Event-driven campaign orchestration using the existing worker."""
+
+from PySide6.QtCore import QObject, QTimer, Signal
+
+from .executor import CampaignExecutor
+
+
+class CampaignController(QObject):
+    prepare_requested = Signal(object)
+    prepared = Signal()
+    stop_requested = Signal()
+    progress_changed = Signal(str)
+    finished = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.executor = None
+        self._cancelled = False
+        self._terminal_ready = False
+        self._prepared_notified = False
+
+        self._telemetry_timer = QTimer(self)
+        self._telemetry_timer.setSingleShot(True)
+        self._telemetry_timer.setInterval(5000)
+        self._telemetry_timer.timeout.connect(self._telemetry_timeout)
+
+    @property
+    def active(self):
+        return self.executor is not None and self.executor.active
+
+    def start(self, campaign, folder):
+        if self.active:
+            raise RuntimeError("Campaign already active")
+
+        self.executor = CampaignExecutor(campaign, folder)
+        self._cancelled = False
+        self._prepare_next()
+
+    def _prepare_next(self):
+        self._terminal_ready = False
+        self._prepared_notified = False
+        profile = self.executor.begin()
+        index, total = self.executor.progress
+
+        self.progress_changed.emit(
+            f"Experiment {index + 1}/{total} | "
+            f"{profile.desired_rpm} RPM | "
+            f"{profile.period_ms} ms | Preparing"
+        )
+
+        self.prepare_requested.emit(profile)
+
+    def observe_log(self, line):
+        if not self.active:
+            return
+
+        try:
+            self.executor.observe_log(line)
+        except (ValueError, KeyError, OverflowError) as exc:
+            self.progress_changed.emit(
+                f"Invalid telemetry: {exc}"
+            )
+
+        self._evaluate()
+
+    def observe_status(self, status):
+        if not self.active:
+            return
+
+        if status.node not in self.executor.current.profile.nodes:
+            return
+
+        self.executor.observe_status(status)
+
+        if status.state == 3 and self.executor.phase == "preparing":
+            self.executor.mark_running()
+            self.progress_changed.emit("Experiment running")
+
+    def operation_ready(self, status):
+        if not self.active or self._cancelled:
+            return
+
+        if (
+            status.state == 2
+            and status.prepared == status.count
+            and self.executor.phase == "preparing"
+            and not self._prepared_notified
+        ):
+            self._prepared_notified = True
+            self.progress_changed.emit(
+                "Prepared; awaiting start authorization"
+            )
+            self.prepared.emit()
+
+    def terminal_collected(self):
+        if not self.active:
+            return
+
+        self._terminal_ready = True
+        self._evaluate()
+
+        if self.active and self._terminal_ready:
+            self._telemetry_timer.start()
+
+    def _evaluate(self):
+        if not self.active or not self._terminal_ready:
+            return
+
+        if self._cancelled:
+            self._finish("cancelled")
+            return
+
+        outcome = self.executor.outcome()
+
+        if outcome is not None:
+            self._finish(outcome)
+
+    def _telemetry_timeout(self):
+        if self.active and self._terminal_ready:
+            self._finish("incomplete_telemetry")
+
+    def cancel(self):
+        if not self.active:
+            return
+
+        self._cancelled = True
+        self.progress_changed.emit("Cancellation requested")
+
+        if self._terminal_ready:
+            self._finish("cancelled")
+        else:
+            self.stop_requested.emit()
+
+    def fail(self, reason):
+        if not self.active:
+            return
+
+        self.progress_changed.emit(str(reason))
+        self._finish("communication_failure")
+
+    def _finish(self, outcome):
+        self._telemetry_timer.stop()
+        self._terminal_ready = False
+
+        try:
+            advance = self.executor.finish(outcome)
+        except Exception as exc:
+            self.executor.phase = "failed"
+            self.finished.emit(f"Export failed: {exc}")
+            return
+
+        if advance and not self._cancelled:
+            self._prepare_next()
+        else:
+            self.finished.emit(outcome)
+=== src/robot_studio/modules/dynamic_characterization/dynamic_characterization.py ===
+"""Reusable Mode 7 dynamic characterization campaign."""
+
+from dataclasses import dataclass
+from itertools import product
+
+from ..sync_testing.service import (
+    SyncProfile,
+    degrees_to_counts,
+    minimum_duration_ms,
+    MODE7_DURATION_MARGIN,
+)
+
+
+@dataclass(frozen=True)
+class Experiment:
+    number: int
+    repetition: int
+    profile: SyncProfile
+
+
+@dataclass(frozen=True)
+class Campaign:
+    nodes: tuple[int, ...]
+    angles: tuple[float, ...]
+    tracking_deg: float
+    speeds: tuple[int, ...] = (100, 300, 600)
+    periods: tuple[int, ...] = (2, 4)
+    repetitions: int = 1
+
+    def experiments(self):
+        if self.repetitions < 1:
+            raise ValueError("At least one repetition required")
+
+        offsets = tuple(
+            degrees_to_counts(node, angle)
+            for node, angle in zip(self.nodes, self.angles)
+        )
+
+        experiments = []
+
+        for rpm, period, repetition in product(
+            self.speeds,
+            self.periods,
+            range(1, self.repetitions + 1),
+        ):
+            duration = minimum_duration_ms(
+                self.nodes,
+                offsets,
+                MODE7_DURATION_MARGIN,
+                period,
+                rpm,
+            )
+
+            profile = SyncProfile.from_degrees(
+                self.nodes,
+                self.angles,
+                duration,
+                period,
+                rpm,
+                self.tracking_deg,
+            )
+
+            experiments.append(
+                Experiment(len(experiments) + 1, repetition, profile)
+            )
+
+        return tuple(experiments)
+=== src/robot_studio/modules/dynamic_characterization/executor.py ===
+from pathlib import Path
+from .recorder import TrajectoryRecorder
+import json
+"""Event-driven characterization campaign state."""
+
+from dataclasses import asdict
+
+from .analytics import (
+    parse_diagnostic,
+    tracking_metrics,
+    export_results,
+)
+
+
+class CampaignExecutor:
+    def __init__(self, campaign, folder):
+        self.plan = campaign.experiments()
+        self.folder = Path(folder)
+        self.index = 0
+        self.results = []
+        self.terminal = {}
+        self.metrics = {}
+        self.diagnostics = []
+        self.recorder = TrajectoryRecorder()
+        self.phase = "idle"
+
+    @property
+    def current(self):
+        return self.plan[self.index]
+
+    @property
+    def active(self):
+        return self.phase in ("preparing", "running")
+
+    @property
+    def progress(self):
+        return self.index, len(self.plan)
+
+    def mark_running(self):
+        if self.phase != "preparing":
+            raise RuntimeError("Campaign is not preparing")
+        self.phase = "running"
+
+    def begin(self):
+        if self.phase != "idle":
+            raise RuntimeError("Campaign cannot begin in " + self.phase)
+        self.recorder.reset()
+        self.terminal.clear()
+        self.metrics.clear()
+        self.diagnostics.clear()
+        self.phase = "preparing"
+        return self.current.profile
+
+    def observe_log(self, line):
+        if self.phase in ("preparing", "running"):
+            self.recorder.observe(line)
+        if self.phase not in ("preparing", "running"):
+            return
+
+        diagnostic = parse_diagnostic(line)
+        if diagnostic is None:
+            return
+
+        kind, fields = diagnostic
+        self.diagnostics.append(line)
+
+        if kind == "SYNC_TRACK_STATS":
+            result = tracking_metrics(fields)
+            if result is not None:
+                self.metrics[result["node"]] = result
+
+    def observe_status(self, status):
+        if not self.active:
+            return
+
+        if status.node not in self.current.profile.nodes:
+            return
+
+        if status.state in (5, 6, 7):
+            self.terminal[status.node] = status
+
+    def outcome(self):
+        nodes = set(self.current.profile.nodes)
+
+        if not nodes.issubset(self.terminal):
+            return None
+
+        if any(s.state != 5 or not s.disable_verified
+               for s in self.terminal.values()):
+            return "failed"
+
+        if not nodes.issubset(self.metrics):
+            return None
+
+        return "complete"
+
+    def finish(self, outcome):
+        folder = Path(self.folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        prefix = f"experiment_{self.current.number:03d}"
+        self.recorder.export(folder / f"{prefix}_trajectory.csv")
+        (folder / f"{prefix}_quality.json").write_text(
+            json.dumps(self.recorder.quality(), indent=2),
+            encoding="utf-8"
+        )
+        experiment = self.current
+        profile = experiment.profile
+
+        for node in profile.nodes:
+            status = self.terminal.get(node)
+
+            row = {
+                "experiment": experiment.number,
+                "repetition": experiment.repetition,
+                "node": node,
+                "desired_rpm": profile.desired_rpm,
+                "period_ms": profile.period_ms,
+                "duration_ms": profile.duration_ms,
+                "tracking_tolerance_deg": profile.tracking_deg,
+                "outcome": outcome,
+                **self.metrics.get(node, {}),
+            }
+
+            if status is not None:
+                row.update({
+                    "terminal_state": status.state,
+                    "disable_verified": status.disable_verified,
+                    "reason": status.reason,
+                    "cycles": status.cycles,
+                })
+
+                if status.feedback_valid and status.reference is not None:
+                    row["return_error_counts"] = (
+                        status.actual - status.reference
+                    )
+
+            self.results.append(row)
+
+        self.folder.mkdir(parents=True, exist_ok=True)
+
+        (self.folder / f"experiment_{experiment.number:03d}.log").write_text(
+            "\n".join(self.diagnostics),
+            encoding="utf-8",
+        )
+
+        export_results(self.folder, self.results)
+
+        if outcome != "complete":
+            self.phase = "failed"
+            return False
+
+        self.index += 1
+
+        if self.index == len(self.plan):
+            self.phase = "complete"
+            return False
+
+        self.phase = "idle"
+        return True
+=== src/robot_studio/modules/dynamic_characterization/integration.py ===
+"""Connect the characterization campaign to the existing Studio serial owner."""
+from dataclasses import asdict
+from datetime import datetime
+import json
+from pathlib import Path
+from uuid import uuid4
+
+from PySide6.QtCore import QObject, QTimer, Slot
+from PySide6.QtWidgets import QGroupBox, QGridLayout, QLabel, QLineEdit, QPushButton, QSpinBox
+
+from .controller import CampaignController
+from .dynamic_characterization import Campaign
+from ..sync_testing.service import MODE7_HOLD_MS
+
+
+class CampaignPanel(QGroupBox):
+    def __init__(self, parent=None):
+        super().__init__("Dynamic characterization", parent)
+        layout = QGridLayout(self)
+        self.speeds = QLineEdit(",".join(map(str, Campaign.speeds)))
+        self.periods = QLineEdit(",".join(map(str, Campaign.periods)))
+        self.reps = QSpinBox()
+        self.reps.setRange(1, 2147483647)
+        self.reps.setValue(Campaign.repetitions)
+        self.run = QPushButton("Run characterization")
+        self.run.setEnabled(False)
+        self.status = QLabel("Select motors and angles in the table above.")
+        self.status.setWordWrap(True)
+        layout.addWidget(QLabel("Rotor RPMs"), 0, 0)
+        layout.addWidget(self.speeds, 0, 1)
+        layout.addWidget(QLabel("Periods (ms)"), 0, 2)
+        layout.addWidget(self.periods, 0, 3)
+        layout.addWidget(QLabel("Repeats"), 0, 4)
+        layout.addWidget(self.reps, 0, 5)
+        layout.addWidget(self.run, 1, 0, 1, 2)
+        layout.addWidget(self.status, 1, 2, 1, 4)
+
+    def campaign(self, view):
+        selected = view.selected_angles()
+        speeds = tuple(int(v.strip()) for v in self.speeds.text().split(","))
+        periods = tuple(int(v.strip()) for v in self.periods.text().split(","))
+        return Campaign(tuple(n for n, _ in selected),
+                        tuple(a for _, a in selected),
+                        view.tracking.value() or None,
+                        speeds, periods, self.reps.value())
+
+    def refresh(self, ready, active):
+        self.run.setEnabled(ready and not active)
+        for widget in (self.speeds, self.periods, self.reps):
+            widget.setEnabled(not active)
+
+
+class CampaignIntegration(QObject):
+    def __init__(self, window):
+        super().__init__(window)
+        self.window = window
+        self.panel = window.sync_view.campaign_panel
+        self.controller = CampaignController()
+        self._pending = None
+        self._sent_prepare = False
+        self._cancel_requested = False
+        self._settings = None
+        self._folder = None
+        self.panel.run.clicked.connect(self.start)
+        self.controller.prepare_requested.connect(self._prepare)
+        self.controller.prepared.connect(self._start_motion)
+        self.controller.stop_requested.connect(self._stop)
+        self.controller.progress_changed.connect(self.panel.status.setText)
+        self.controller.finished.connect(self._finished)
+        window.worker.sync_telemetry.connect(self._log)
+        window.worker.sync_status.connect(self._status)
+        window.worker.sync_terminal_collected.connect(self._terminal)
+        window.worker.failed.connect(self._failure)
+
+    @property
+    def active(self):
+        return self.controller.active
+
+    def refresh(self):
+        self.panel.refresh(self.window.sync_view.prepare.isEnabled(), self.active)
+        if self.active and self._pending is not None:
+            QTimer.singleShot(0, self._dispatch)
+
+    @Slot()
+    def start(self):
+        w = self.window
+        if self.active or not w.sync_view.prepare.isEnabled():
+            return
+        try:
+            campaign = self.panel.campaign(w.sync_view)
+            plan = campaign.experiments()
+            if not plan:
+                raise ValueError("Select motors, speeds and periods")
+            settings = w.mode_view.settings()
+            seconds = sum(e.profile.duration_ms + 2 * MODE7_HOLD_MS for e in plan) / 1000
+            if not w._confirm(
+                "Run characterization",
+                f"{len(plan)} experiments; planned motion {seconds/60:.1f} min, plus preparation. "
+                "The selected motors repeat the entered out-and-back angles. "
+                "Confirm the existing motor initialization and motion prerequisites "
+                "for the entire supervised sequence, including known entry, configured "
+                "supply, independent pending-demand clearance, torque isolation during "
+                "preparation, secured actuators, and sole CAN controller. "
+                "Further experiments follow only verified clean completion. Stop All cancels."):
+                return
+            folder = Path(__file__).resolve().parents[4] / "diagnostics" / "dynamic_characterization"
+            self._folder = folder / (datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8])
+            self._folder.mkdir(parents=True, exist_ok=False)
+            self._settings = settings
+            (self._folder / "campaign.json").write_text(json.dumps({
+                "campaign": asdict(campaign),
+                "settings": asdict(settings),
+                "experiments": [asdict(e) for e in plan],
+            }, indent=2), encoding="utf-8")
+            self._cancel_requested = False
+            self.controller.start(campaign, self._folder)
+            w._controls()
+        except (ValueError, OSError, RuntimeError) as exc:
+            self.panel.status.setText(str(exc))
+
+    def _prepare(self, profile):
+        self._sent_prepare = False
+        self._pending = ("sync_prepare", (profile, self._settings, True))
+        self.refresh()
+
+    def _start_motion(self):
+        self._pending = ("sync_start", ())
+        self.refresh()
+
+    def cancel(self):
+        if self.active and not self._cancel_requested:
+            self._cancel_requested = True
+            self.controller.cancel()
+
+    def _stop(self):
+        if not self._sent_prepare:
+            self._pending = None
+            self.controller.terminal_collected()
+            return
+        self._pending = ("sync_stop", ())
+        self.refresh()
+
+    @Slot(str)
+    def _log(self, line):
+        self.controller.observe_log(line)
+
+    @Slot()
+    def _terminal(self):
+        self.controller.terminal_collected()
+
+    @Slot(object)
+    def _status(self, result):
+        self.controller.observe_status(result)
+        self.controller.operation_ready(result)
+
+    @Slot()
+    def _dispatch(self):
+        w = self.window
+        if not self.active or self._pending is None or w._busy or not w._connected:
+            return
+        action, args = self._pending
+        if action == "sync_prepare":
+            if w.sync_view.active:
+                return
+            self._sent_prepare = True
+        elif action == "sync_start" and (self._cancel_requested or w.sync_view.state != 2):
+            return
+        elif action == "sync_stop" and not w.sync_view.active:
+            return
+        self._pending = None
+        w._start(action, args, campaign_internal=True)
+
+    @Slot(str, str, bool)
+    def _failure(self, action, message, connected):
+        if not self.active:
+            return
+        self._pending = None
+        self.controller.fail(message)
+        if connected and self.window.sync_view.active and action != "sync_stop":
+            self.window._start("sync_stop")
+
+    def _finished(self, message):
+        self._pending = None
+        self.panel.status.setText(f"{message} | {self._folder}")
+        self.window._controls()
+=== src/robot_studio/modules/dynamic_characterization/recorder.py ===
+"""Laptop-side synchronized trajectory recording."""
+
+import csv
+from pathlib import Path
+
+from ..sync_testing.service import counts_to_degrees
+
+
+class TrajectoryRecorder:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.samples = []
+        self.last_sequence = 0
+        self.missing = 0
+        self.invalid = 0
+        self.origin_us = None
+        self.last_timestamp = {}
+
+    def observe(self, line):
+        if not line.startswith("SYNC_TRACE,"):
+            return False
+
+        try:
+            sequence, node, stamp, target, actual = map(
+                int, line.strip().split(",")[1:]
+            )
+            error_deg = counts_to_degrees(node, target - actual)
+        except (ValueError, KeyError):
+            self.invalid += 1
+            return False
+
+        if sequence <= self.last_sequence:
+            self.invalid += 1
+            return False
+
+        self.missing += sequence - self.last_sequence - 1
+        self.last_sequence = sequence
+
+        if stamp <= self.last_timestamp.get(node, -1):
+            self.invalid += 1
+            return False
+
+        self.last_timestamp[node] = stamp
+
+        if self.origin_us is None:
+            self.origin_us = stamp
+
+        self.samples.append({
+            "sequence": sequence,
+            "node": node,
+            "timestamp_us": stamp,
+            "time_s": (stamp - self.origin_us) / 1e6,
+            "target_counts": target,
+            "actual_counts": actual,
+            "error_counts": target - actual,
+            "error_deg": error_deg,
+        })
+
+        return True
+
+    def quality(self):
+        return {
+            "received": len(self.samples),
+            "missing": self.missing,
+            "invalid": self.invalid,
+        }
+
+    def export(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        fields = [
+            "sequence", "node", "timestamp_us", "time_s",
+            "target_counts", "actual_counts",
+            "error_counts", "error_deg",
+        ]
+
+        with path.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(self.samples)
+=== src/robot_studio/modules/sync_testing/__init__.py ===
+"""Multi-axis synchronization commissioning."""
+=== src/robot_studio/modules/sync_testing/service.py ===
+"""Offline group profile planning; no serial or GUI dependencies."""
+from dataclasses import dataclass
+import math
+from ...motor_config import MOTOR_CONFIG, ENCODER_COUNTS_PER_MOTOR_REV
+
+# Group duration is independent of the fixed single-axis regression.
+MODE7_MIN_ROUND_TRIP_MS = 4000
+MODE7_MAX_ROUND_TRIP_MS = (2**31 - 1) // 4 * 4
+MODE7_PERIODS_MS = (2, 4)
+MODE7_DEFAULT_PERIOD_MS = 2
+MODE7_DURATION_STEP_MS = 4
+MODE7_HOLD_MS = 800
+# Existing Mode 7 velocity supervision, expressed in motor-shaft RPM.
+MODE7_DEFAULT_RPM = 600
+# Automatic timing reserves 10% extra duration against the existing speed threshold.
+MODE7_DURATION_MARGIN = 1.10
+
+def counts_per_output_rev(node):
+    config = MOTOR_CONFIG[node]
+    return config.get("counts_per_output_rev",
+                      ENCODER_COUNTS_PER_MOTOR_REV * config["gear_ratio"])
+
+
+def degrees_to_counts(node, degrees):
+    return round(degrees * counts_per_output_rev(node) / 360)
+
+
+def counts_to_degrees(node, counts):
+    return counts * 360 / counts_per_output_rev(node)
+
+
+def minimum_duration_ms(nodes, offsets, duration_margin=1.0, period_ms=2, desired_rpm=MODE7_DEFAULT_RPM):
+    # Cubic smoothstep has 1.5x average peak velocity; there are two legs.
+    # Include the existing group speed supervision, not the fixed amplitude.
+    duration = max((abs(offset) * 180000 / counts_per_output_rev(node)
+                    * MOTOR_CONFIG[node]["gear_ratio"] / min(desired_rpm, MOTOR_CONFIG[node]["max_rpm"])
+                    for node, offset in zip(nodes, offsets)), default=0)
+    step = 2 * period_ms
+    return max(MODE7_MIN_ROUND_TRIP_MS, math.ceil(duration * duration_margin / step) * step)
+
+
+@dataclass(frozen=True)
+class SyncProfile:
+    """A common-duration out-and-back trajectory in relative encoder counts."""
+    nodes: tuple[int, ...]
+    offsets: tuple[int, ...]
+    duration_ms: int
+    period_ms: int = 2
+    desired_rpm: int = MODE7_DEFAULT_RPM
+    tracking_deg: float | None = None
+
+    def __post_init__(self):
+        if not 2 <= len(self.nodes) <= len(MOTOR_CONFIG):
+            raise ValueError("Select at least two configured motors")
+        if len(set(self.nodes)) != len(self.nodes) or any(n not in MOTOR_CONFIG for n in self.nodes):
+            raise ValueError("Motor IDs must be unique and configured")
+        if len(self.offsets) != len(self.nodes) or any(type(v) is not int or not -(2**31-1) <= v < 2**31 for v in self.offsets):
+            raise ValueError("Provide one signed encoder-count offset per motor")
+        if type(self.period_ms) is not int or self.period_ms not in MODE7_PERIODS_MS:
+            raise ValueError("Select a 2 ms or 4 ms synchronization period")
+        if not 0 < self.desired_rpm <= min(MOTOR_CONFIG[n]["max_rpm"] for n in self.nodes):
+            raise ValueError("Desired RPM must be within selected motor ratings")
+        if self.tracking_deg is not None:
+            if not math.isfinite(self.tracking_deg) or self.tracking_deg <= 0:
+                raise ValueError("Enter a positive tracking tolerance")
+            if any(not 1 <= degrees_to_counts(n, self.tracking_deg) <= 2147483647
+                   for n in self.nodes):
+                raise ValueError("Tracking tolerance exceeds encoder representation")
+        step = 2 * self.period_ms
+        if (type(self.duration_ms) is not int or not MODE7_MIN_ROUND_TRIP_MS <= self.duration_ms <= MODE7_MAX_ROUND_TRIP_MS
+                or self.duration_ms % step):
+            raise ValueError(f"Use a round-trip duration of at least 4000 ms in {step} ms increments")
+
+    @classmethod
+    def from_degrees(cls, nodes, degrees, duration_ms, period_ms=2, desired_rpm=MODE7_DEFAULT_RPM, tracking_deg=None):
+        nodes, degrees = tuple(nodes), tuple(degrees)
+        if len(nodes) != len(degrees) or any(n not in MOTOR_CONFIG for n in nodes):
+            raise ValueError("Select configured motors and supply their output angles")
+        if any(not math.isfinite(a)
+               for n, a in zip(nodes, degrees)):
+            raise ValueError("Angle must be finite")
+        return cls(nodes, tuple(degrees_to_counts(n,a) for n,a in zip(nodes,degrees)), duration_ms, period_ms, desired_rpm, tracking_deg)
+
+    @property
+    def minimum_duration(self):
+        return minimum_duration_ms(self.nodes, self.offsets, period_ms=self.period_ms, desired_rpm=self.desired_rpm)
+
+    @property
+    def automatic_duration(self):
+        return minimum_duration_ms(self.nodes, self.offsets, MODE7_DURATION_MARGIN, self.period_ms, self.desired_rpm)
+
+    def at(self, elapsed_ms):
+        """Offline smoothstep profile; no motor commands or timing guarantee."""
+        x = min(1.0, max(0.0, elapsed_ms / self.duration_ms))
+        u = 2 * x if x <= 0.5 else 2 * (1 - x)
+        scale = u * u * (3 - 2 * u)
+        return tuple(round(offset * scale) for offset in self.offsets)
+
+
+@dataclass(frozen=True)
+class SyncStatus:
+    state: int
+    count: int
+    prepared: int
+    cycles: int
+    total: int
+    node: int
+    target: int
+    actual: int
+    statusword: int
+    feedback_valid: bool
+    disable_verified: bool
+    reason: str
+    reference: int | None = None
+
+
+def parse_sync_status(line, request_id):
+    from ...communication.protocol import _response_parts, _uint, ProtocolError
+    parts = _response_parts(line, request_id)
+    if len(parts) not in (16, 17) or parts[3] != "SYNC_STATE":
+        raise ProtocolError("Invalid synchronization response")
+    def signed(value):
+        try:
+            n = int(value)
+        except ValueError as exc:
+            raise ProtocolError("Invalid synchronization position") from exc
+        if not -(2**31) <= n < 2**31:
+            raise ProtocolError("Invalid synchronization position")
+        return n
+    state, count, prepared, cycles, total, node = (
+        _uint(v, limit) for v, limit in zip(parts[4:10], (7, 6, 6, 2**32-1, 2**32-1, 126))
+    )
+    if prepared > count or cycles > total:
+        raise ProtocolError("Invalid group progress")
+    return SyncStatus(state, count, prepared, cycles, total, node,
+                      signed(parts[10]), signed(parts[11]), _uint(parts[12], 65535),
+                      bool(_uint(parts[13], 1)), bool(_uint(parts[14], 1)), parts[15],
+                      signed(parts[16]) if len(parts) == 17 else None)
+
+
+class SyncTestingService:
+    """Only the shared serial worker owns the connection."""
+    def __init__(self, connection):
+        self.connection = connection
+
+    def request(self, name, *fields, timeout=5):
+        from ...communication.protocol import _command
+        self.connection.request(
+            lambda rid: ",".join((_command("SYNC_" + name, rid), *(str(f) for f in fields))),
+            parse_sync_status, timeout)
+
+    def prepare_requests(self, profile, settings, confirmed):
+        from dataclasses import replace
+        def add(node, offset):
+            axis = replace(settings, nominal_voltage=MOTOR_CONFIG[node]["voltage"])
+            fields = (node, offset, axis.nominal_voltage, *axis.values(), int(confirmed), MOTOR_CONFIG[node]["max_rpm"],
+                      2048 if profile.tracking_deg is None else
+                      degrees_to_counts(node, profile.tracking_deg))
+            return lambda: self.request("ADD", *fields)
+        return [lambda: self.request("CLEAR", profile.duration_ms, profile.period_ms),
+                *(add(node, offset) for node, offset in zip(profile.nodes, profile.offsets)),
+                lambda: self.request("PREPARE")]
+=== src/robot_studio/modules/sync_testing/view.py ===
+"""Group discovery, trajectory preview and live synchronized testing."""
+from PySide6.QtCore import Signal
+from PySide6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QTableWidget,
+    QTableWidgetItem, QCheckBox, QComboBox, QSpinBox, QDoubleSpinBox, QHeaderView, QAbstractItemView,
+)
+from ...motor_config import MOTOR_CONFIG
+from ..dynamic_characterization.integration import CampaignPanel
+from .service import (SyncProfile, counts_to_degrees, MODE7_MIN_ROUND_TRIP_MS,
+                      MODE7_MAX_ROUND_TRIP_MS, MODE7_DURATION_STEP_MS, MODE7_HOLD_MS,
+                      MODE7_DEFAULT_RPM, MODE7_PERIODS_MS, MODE7_DEFAULT_PERIOD_MS)
+
+
+class SyncTestingView(QWidget):
+    scan_requested = Signal()
+    prepare_requested = Signal(object)
+    start_requested = Signal()
+    stop_requested = Signal()
+
+    def __init__(self):
+        super().__init__()
+        layout = QVBoxLayout(self)
+        self.scan = QPushButton("Scan motors")
+        self.scan.clicked.connect(self.scan_requested.emit)
+        self.scan.setEnabled(False)
+        layout.addWidget(self.scan)
+        self.status = QLabel("Connect and scan the bus.")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.table = QTableWidget(0, 8)
+        self.table.setHorizontalHeaderLabels(["Select", "Node", "NMT at scan", "Supply", "Joint offset (آ°)", "Target (آ°)", "Actual (آ°)", "Drive status"])
+        # Keep signed angle inputs readable even when the window is narrow.
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.Interactive)
+        for col, width in enumerate((55, 52, 94, 75, 145, 126, 126, 178)):
+            header.resizeSection(col, width)
+        header.setStretchLastSection(True)
+        self.table.horizontalHeaderItem(2).setToolTip(
+            "NMT state at the last bus scan, not live drive enable status.")
+        self.table.horizontalHeaderItem(7).setToolTip(
+            "Latest reported drive enable state. Register-verified disable takes precedence over older feedback.")
+        self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        layout.addWidget(self.table, 1)
+        row = QHBoxLayout()
+        row.addWidget(QLabel("Round-trip duration (ms)"))
+        self.duration = QSpinBox()
+        self.duration.setRange(MODE7_MIN_ROUND_TRIP_MS, MODE7_MAX_ROUND_TRIP_MS)
+        self.duration.setSingleStep(MODE7_DURATION_STEP_MS)
+        self.duration.setValue(MODE7_MIN_ROUND_TRIP_MS)
+        row.addWidget(self.duration)
+        self.auto_duration = QCheckBox("Auto duration")
+        self.auto_duration.setChecked(True)
+        self.auto_duration.toggled.connect(self._timing_mode_changed)
+        row.addWidget(self.auto_duration)
+        self.preview = QPushButton("Preview profile")
+        self.preview.clicked.connect(self._preview)
+        row.addWidget(self.preview)
+        layout.addLayout(row)
+        timing = QHBoxLayout()
+        timing.addWidget(QLabel("Synchronization period"))
+        self.period = QComboBox()
+        for ms in MODE7_PERIODS_MS:
+            self.period.addItem(f"{ms} ms ({1000//ms} Hz)", ms)
+        self.period.setCurrentIndex(self.period.findData(MODE7_DEFAULT_PERIOD_MS))
+        timing.addWidget(self.period)
+        timing.addWidget(QLabel("Desired rotor RPM"))
+        self.speed = QSpinBox()
+        self.speed.setRange(1, max(c["max_rpm"] for c in MOTOR_CONFIG.values()))
+        self.speed.setValue(MODE7_DEFAULT_RPM)
+        timing.addWidget(self.speed)
+        self.speed.valueChanged.connect(self._angle_changed)
+        timing.addStretch()
+        tracking_row = QHBoxLayout()
+        tracking_row.addWidget(QLabel("Tracking tolerance (output degrees)"))
+        self.tracking = QDoubleSpinBox()
+        self.tracking.setDecimals(4)
+        self.tracking.setRange(0, 233597)
+        self.tracking.setSpecialValueText("Legacy regression")
+        self.tracking.setValue(0)
+        tracking_row.addWidget(self.tracking)
+        layout.addLayout(tracking_row)
+        layout.addLayout(timing)
+        self.period.currentIndexChanged.connect(self._period_changed)
+        self.status_note=QLabel(f"Joint angle from starting position; returns to start. User-selected rotor speed; {MODE7_HOLD_MS} ms holds. Auto duration includes 10% time margin.")
+        self.status_note.setWordWrap(True)
+        layout.addWidget(self.status_note)
+        actions=QHBoxLayout()
+        self.prepare=QPushButton("Initialize + prepare")
+        self.start=QPushButton("Start")
+        self.stop=QPushButton("Stop All")
+        self.prepare.clicked.connect(self._prepare)
+        self.start.clicked.connect(self.start_requested.emit)
+        self.stop.clicked.connect(self.stop_requested.emit)
+        for button in (self.prepare,self.start,self.stop):
+            button.setEnabled(False)
+            actions.addWidget(button)
+        layout.addLayout(actions)
+        self.campaign_panel = CampaignPanel(self)
+        layout.addWidget(self.campaign_panel)
+        self.samples = QTableWidget(0, 0)
+        self.samples.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.samples.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.samples, 1)
+        self._rows = []
+        self.state=0
+        self._connected=False
+        self._available=False
+        self._live=False
+        self._busy=False
+        self._period_changed()
+        self.set_motors(())
+
+    def set_motors(self, nodes):
+        self.table.setRowCount(0)
+        self.samples.setRowCount(0)
+        self._rows = []
+        for node, nmt in nodes:
+            config = MOTOR_CONFIG.get(node)
+            row = self.table.rowCount()
+            self.table.insertRow(row)
+            selected = QCheckBox()
+            selected.setEnabled(config is not None)
+            offset = QDoubleSpinBox()
+            limit = (2**31-1) * 360 / (32768 * config["gear_ratio"]) if config else 0
+            offset.setRange(-limit, limit)
+            offset.setDecimals(2)
+            offset.setSingleStep(1)
+            offset.setSuffix("آ°")
+            offset.setMinimumWidth(115)
+            if config:
+                offset.setToolTip(f"Nominal gearbox output; {config['gear_ratio']}:1 reducer. "
+                                  "Relative to the captured starting position.")
+            offset.setEnabled(config is not None)
+            self.table.setCellWidget(row, 0, selected)
+            for col, value in ((1, node), (2, nmt), (3, f"{config['voltage']} V" if config else "Not configured")):
+                self.table.setItem(row, col, QTableWidgetItem(str(value)))
+            self.table.setCellWidget(row, 4, offset)
+            self._rows.append((node, selected, offset))
+            selected.toggled.connect(self._angle_changed)
+            offset.valueChanged.connect(self._angle_changed)
+        if self.auto_duration.isChecked():
+            self.duration.setValue(MODE7_MIN_ROUND_TRIP_MS)
+        self.preview.setEnabled(len([r for r in self._rows if r[0] in MOTOR_CONFIG]) >= 2)
+        self.status.setText(f"{len(nodes)} motors discovered." if nodes
+                            else "No current scan. Connect and scan the bus.")
+        self._controls()
+
+    @property
+    def active(self):
+        return self.state in (1, 2, 3, 4)
+
+    def set_context(self, connected, available, live=False, busy=False):
+        self._connected, self._available, self._live, self._busy = connected, available, live, busy
+        if not connected:
+            self.state=0
+            if self._rows:
+                self.set_motors(())
+        self._controls()
+
+    def _controls(self):
+        editable=self._connected and self._available and not self.active and not self._busy
+        self.scan.setEnabled(editable)
+        self.prepare.setEnabled(editable and self._live and len(self._rows)>=2)
+        self.start.setEnabled(self._connected and self._live and not self._busy and self.state==2)
+        self.stop.setEnabled(self._connected and self.active and not self._busy)
+        for node, box, offset in self._rows:
+            box.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
+            offset.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
+        self.period.setEnabled(not self.active and not self._busy)
+        self.speed.setEnabled(not self.active and not self._busy)
+        self.tracking.setEnabled(not self.active and not self._busy)
+        self.auto_duration.setEnabled(not self.active and not self._busy)
+        self.duration.setEnabled(not self.active and not self._busy and not self.auto_duration.isChecked())
+        self.preview.setEnabled(not self.active and not self._busy and len([r for r in self._rows if r[0] in MOTOR_CONFIG])>=2)
+
+    def selected_angles(self):
+        return [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
+
+    def _profile(self):
+        chosen = self.selected_angles()
+        return SyncProfile.from_degrees(tuple(n for n, _ in chosen), tuple(v for _, v in chosen),
+                                        self.duration.value(), self.period.currentData(), self.speed.value(),
+                                        self.tracking.value() or None)
+
+    def _period_changed(self, *_):
+        step = 2 * self.period.currentData()
+        self.duration.setSingleStep(step)
+        self.duration.setMaximum(MODE7_MAX_ROUND_TRIP_MS // step * step)
+        self.duration.setValue(min(self.duration.maximum(),
+                                   (self.duration.value()+step-1)//step*step))
+        self._angle_changed()
+
+    def _timing_mode_changed(self, *_):
+        self._controls()
+        self._angle_changed()
+
+    def _angle_changed(self, *_):
+        if self.active or self._busy:
+            return
+        chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
+        if len(chosen)<2:
+            self.samples.setRowCount(0)
+            return
+        if self.auto_duration.isChecked():
+            try:
+                profile = SyncProfile.from_degrees(tuple(n for n,_ in chosen), tuple(v for _,v in chosen),
+                                                   MODE7_MIN_ROUND_TRIP_MS, self.period.currentData(), self.speed.value())
+                self.duration.setValue(profile.automatic_duration)
+            except ValueError as exc:
+                self.status.setText(str(exc))
+                return
+        self._preview()
+
+    def _prepare(self):
+        try:
+            if self.auto_duration.isChecked():
+                self._angle_changed()
+            profile=self._profile()
+            if profile.duration_ms < profile.minimum_duration:
+                raise ValueError(f"Use at least {profile.minimum_duration} ms for the selected angles "
+                                 "with the selected trajectory speed, or select Auto duration.")
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            return
+        self.prepare_requested.emit(profile)
+
+    def show_status(self, result):
+        if result.state==1 and self.state!=1:
+            for row in range(self.table.rowCount()):
+                for col in range(5,8):
+                    self.table.setItem(row,col,QTableWidgetItem("â€”"))
+        self.state=result.state
+        states={0:"Idle",1:"Preparing",2:"Prepared",3:"Running",4:"Stopping",5:"Complete",6:"Fault",7:"Stopped"}
+        self.status.setText(f"{states[result.state]} | {result.prepared}/{result.count} prepared | "
+                            f"{result.cycles}/{result.total} cycles | {result.reason}")
+        for row, (node, _, _) in enumerate(self._rows):
+            if node!=result.node:
+                continue
+            # The group status includes the sampled statusword during arming,
+            # before interpolation feedback exists. A disable readback is
+            # newer than the last TPDO on an interrupted cycle.
+            if result.disable_verified:
+                drive = "Disabled (verified)"
+                detail = "Controlword and PWM disable verified; last sampled statusword may predate disable."
+            elif result.statusword in (0x0037, 0x0437):
+                drive = f"Enabled (0x{result.statusword:04X})"
+                detail = "Last reported operation-enabled statusword."
+            elif result.statusword:
+                drive = f"0x{result.statusword:04X}"
+                detail = "Last sampled statusword; disable not independently verified."
+            else:
+                drive, detail = "â€”", "No drive status sampled."
+            def angle(raw):
+                if not result.feedback_valid or result.reference is None or node not in MOTOR_CONFIG:
+                    return "â€”"
+                return f"{counts_to_degrees(node, raw-result.reference):.3f}"
+            values = (angle(result.target), angle(result.actual), drive)
+            for col,value in enumerate(values,5):
+                item = QTableWidgetItem(value)
+                if col == 7:
+                    item.setToolTip(detail)
+                elif result.feedback_valid:
+                    item.setToolTip(f"Raw position: {result.target if col == 5 else result.actual}")
+                self.table.setItem(row,col,item)
+        self._controls()
+
+    def _preview(self):
+        chosen = [(node, offset.value()) for node, box, offset in self._rows if box.isChecked()]
+        try:
+            profile = self._profile()
+        except ValueError as exc:
+            self.status.setText(str(exc))
+            self.samples.setRowCount(0)
+            return
+        self.samples.setColumnCount(1 + len(chosen))
+        self.samples.setHorizontalHeaderLabels(["Time (ms)", *(f"J{n} offset (آ°)" for n, _ in chosen)])
+        self.samples.setRowCount(9)
+        for i in range(9):
+            ms = round(i * profile.duration_ms / 8)
+            angles = [counts_to_degrees(n, v) for n,v in zip(profile.nodes,profile.at(ms))]
+            for j, value in enumerate((str(ms), *(f"{a:.2f}" for a in angles))):
+                self.samples.setItem(i, j, QTableWidgetItem(value))
+        note = f"Preview: output degrees; round trip {profile.duration_ms/1000:g} s, {profile.period_ms} ms cycles."
+        if profile.duration_ms < profile.minimum_duration:
+            note += f" Minimum {profile.minimum_duration} ms; select Auto duration."
+        self.status.setText(note)
+=== src/robot_studio/worker.py ===
+"""Application coordinator; queued Qt slots and a single serial owner."""
+import time
+
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
+from .communication.connection import Connection
+from .communication.protocol import (
+    DeviceError, recover_command, parse_recovery,
+    fault_disable_command, parse_fault_disabled,
+)
+from .modules.motor_testing.service import MotorService
+from .modules.mode_testing.service import ModeTestingService
+from .modules.sync_testing.service import SyncTestingService
+
+
+class Worker(QObject):
+    completed = Signal(str, object)
+    failed = Signal(str, str, bool)
+    log = Signal(str)
+    mode_status = Signal(object)
+    bus_nodes = Signal(object)
+    sync_status = Signal(object)
+    sync_telemetry = Signal(str)
+    sync_terminal_collected = Signal()
+    experiment_observation = Signal(str, object, object, object)
+
+    def __init__(self):
+        super().__init__()
+        self._connection = Connection(self._log_line)
+        self._observation_token = None
+        self._observed_mode = None
+        self._motor = MotorService(self._connection)
+        self._modes = ModeTestingService(self._connection)
+        self._sync = SyncTestingService(self._connection)
+        self._sync_session = False
+        self._sync_phase = 0
+        self._sync_index = 0
+        self._sync_terminal = set()
+        self._timer = None
+        self._action = None
+        self._mode_session = False
+        self._queued = None
+        self._chain = []
+        self._next_status = 0.0
+
+    def _observe(self, kind, value):
+        self.experiment_observation.emit(kind, value, time.monotonic_ns(), time.time_ns())
+
+    def _log_line(self, line):
+        if line.startswith(("SYNC_", "TIVA_CAN_STATUS,")):
+            self.sync_telemetry.emit(line)
+        self.log.emit(line)
+        if self._observation_token is not None:
+            self._observe("raw", line)
+
+    @Slot(object)
+    def set_observation_token(self, token):
+        self._observation_token = token
+
+    @Slot()
+    def start_monitor(self):
+        self._timer = QTimer(self)
+        self._timer.setInterval(10)
+        self._timer.timeout.connect(self._poll)
+        self._timer.start()
+
+    def _failure(self, action, exc):
+        self._action = None
+        self._chain = []
+        queued, self._queued = self._queued, None
+        if not isinstance(exc, DeviceError):
+            self._mode_session = False
+            self._sync_session = False
+            try:
+                self._connection.close()
+            except Exception as close_error:
+                self.log.emit(str(close_error))
+        elif action == "sync_status":
+            self._sync_session = False
+            self._connection.close()
+        elif action not in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
+            self._mode_session = False
+        self.failed.emit(queued[0] if queued else action, str(exc), self._connection.connected)
+
+    @Slot()
+    def _poll(self):
+        try:
+            completion = self._connection.poll()
+            if completion is not None and self._chain:
+                # One action, several requests: bus scan then detect, or a custom table.
+                if self._action == "detect" and completion.value is not None:
+                    self.bus_nodes.emit(completion.value)
+                self._chain.pop(0)()
+                return
+            if completion is not None:
+                action, self._action = self._action, None
+                if action is None:
+                    raise RuntimeError("Response without an active operation")
+                if action == "initialize_motor":
+                    self._mode_session = True
+                    self._next_status = 0.0
+                if action.startswith("mode_"):
+                    self._observed_mode = completion.value.mode
+                if self._observation_token is not None and action.startswith("mode_"):
+                    self._observe("status", completion.value)
+                if action in ("sync_prepare", "sync_start", "sync_stop", "sync_status"):
+                    value = completion.value
+                    if action == "sync_prepare":
+                        self._sync_terminal.clear()
+                        self._sync_index = 0
+                    self._sync_phase = value.state
+                    self.sync_status.emit(value)
+                    if value.state in (1, 2, 3, 4):
+                        self._sync_session = True
+                    else:
+                        self._sync_terminal.add(value.node)
+                        self._sync_session = len(self._sync_terminal) < value.count
+                    if value.count:
+                        self._sync_index = (self._sync_index + 1) % value.count
+                    if action != "sync_status":
+                        self.completed.emit(action, value)
+                    if value.state in (5, 6, 7) and not self._sync_session:
+                        self.sync_terminal_collected.emit()
+                elif action == "mode_status":
+                    self.mode_status.emit(completion.value)
+                    self._mode_session = (completion.value.state not in (0, 6) or
+                                          completion.value.reason=="RECOVERABLE_TIMING_FAULT")
+                elif action and action.startswith("mode_"):
+                    self._mode_session = (completion.value.state not in (0,6) or
+                                          completion.value.reason=="RECOVERABLE_TIMING_FAULT")
+                    self.completed.emit(action, completion.value)
+                elif action == "disconnect":
+                    self._connection.close()
+                    self._mode_session = False
+                    self.completed.emit(action, None)
+                elif action == "connect":
+                    self.completed.emit(action, frozenset(self._connection.capabilities))
+                else:
+                    self.completed.emit(action, completion.value)
+                if self._queued is not None:
+                    queued, self._queued = self._queued, None
+                    self.execute(*queued)
+            elif (self._sync_session and not self._connection.pending and
+                  self._action is None and time.monotonic() >= self._next_status):
+                self._next_status = time.monotonic() + 0.10
+                self._action = "sync_status"
+                self._sync.request("STATUS", self._sync_index, timeout=85 if self._sync_phase==1 else 5)
+            elif (self._mode_session and not self._connection.pending and
+                  self._action is None and time.monotonic() >= self._next_status):
+                self._next_status = time.monotonic() + 0.25
+                self._action = "mode_status"
+                token = (self._observation_token
+                         if "MODE_OBSERVE1" in self._connection.capabilities else None)
+                rate = (20 if token is not None and self._observed_mode in (1, 3)
+                        and "MODE_OBSERVE20" in self._connection.capabilities else None)
+                extra = rate == 20 and "MODE_OBSERVE_AUX1" in self._connection.capabilities
+                self._modes.operation("STATUS", observation_token=token, observation_rate=rate,
+                                      observation_auxiliary=extra)
+        except Exception as exc:
+            self._failure(self._action or "connection", exc)
+
+    @Slot()
+    def shutdown(self):
+        if self._timer is not None:
+            self._timer.stop()
+        self._action = None
+        self._queued = None
+        self._chain = []
+        self._mode_session = False
+        try:
+            self._connection.close()
+        except Exception as exc:
+            self.log.emit(str(exc))
+
+    @Slot(str, str, object)
+    def execute(self, action, port, args):
+        if self._action in ("mode_status", "sync_status") and self._queued is None:
+            self._queued = (action, port, args)
+            return
+        if self._action is not None or self._connection.pending:
+            # The GUI must receive a terminal outcome for every submitted
+            # operation. Do not silently leave its busy flag latched.
+            self.failed.emit(action, "Another serial operation is pending", self._connection.connected)
+            return
+        if action.startswith("sync_") and self._mode_session:
+            self.failed.emit(action, "End motor session before scanning", self._connection.connected)
+            return
+        if self._sync_session and action not in ("sync_start", "sync_stop"):
+            self.failed.emit(action, "Group session in progress", self._connection.connected)
+            return
+        self._action = action
+        if action not in ("initialize_motor", "mode_prepare", "mode_start", "mode_stop", "mode_end", "disconnect"):
+            self._mode_session = False
+        try:
+            if action == "connect":
+                self._connection.connect(port)
+            elif action == "disconnect":
+                if self._mode_session:
+                    self._modes.operation("END")
+                    return
+                self._connection.close()
+                self._action = None
+                self.completed.emit(action, None)
+                return
+            elif action == "recover_can":
+                self._connection.request(recover_command, parse_recovery, 10)
+            elif action == "fault_disable":
+                self._connection.request(
+                    lambda request_id: fault_disable_command(request_id, *args),
+                    parse_fault_disabled, 45)
+            elif action == "apply_node":
+                self._motor.apply_node(*args)
+            elif action == "save_node":
+                self._motor.save_node(*args)
+            elif action == "initialize_motor":
+                self._modes.initialize(*args)
+            elif action == "mode_prepare" and len(args) > 2 and args[2] is not None:
+                self._chain = self._modes.profile_requests(*args)
+                self._chain.pop(0)()
+            elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
+                self._modes.operation(action[5:].upper(), *args)
+            elif action in ("sync_prepare", "sync_start", "sync_stop"):
+                if "SYNC_GROUP5" not in self._connection.capabilities:
+                    raise DeviceError("SYNC_GROUP_UNSUPPORTED")
+                if action == "sync_prepare":
+                    self._chain = self._sync.prepare_requests(*args)
+                    self._chain.pop(0)()
+                else:
+                    self._sync.request("START" if action == "sync_start" else "STOP")
+            elif action == "sync_scan":
+                if "BUS_SCAN1" not in self._connection.capabilities:
+                    raise DeviceError("BUS_SCAN_UNSUPPORTED")
+                self._motor.scan()
+            elif action == "detect":
+                if "BUS_SCAN1" in self._connection.capabilities:
+                    wanted = args[0] if args else None
+                    self._chain = [lambda: self._motor.select(wanted), self._motor.detect]
+                    self._motor.scan()
+                else:
+                    self._motor.detect()
+            else:
+                raise RuntimeError("Invalid action")
+            if not self._connection.pending:
+                raise RuntimeError("Operation did not start a request")
+        except Exception as exc:
+            self._failure(action, exc)

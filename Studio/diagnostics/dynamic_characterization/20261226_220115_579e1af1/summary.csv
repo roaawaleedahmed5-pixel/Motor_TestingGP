@@ -1,0 +1,5 @@
+cycles,desired_rpm,disable_verified,duration_ms,experiment,mean_counts,mean_deg,node,outcome,peak_counts,peak_deg,period_ms,reason,repetition,return_error_counts,rms_counts,rms_deg,samples,terminal_state,tracking_tolerance_deg
+2800,100,True,4000,1,1.2878571428571428,0.0001400873381143918,2,complete,2,0.00021755105198019802,2,COMPLETE,1,1,1.365283853270081,0.00014850946926524224,2800,5,
+2800,100,True,4000,1,0.5353571428571429,5.823375480684229e-05,3,complete,2,0.00021755105198019802,2,COMPLETE,1,-1,0.7569676347110225,8.23395526231726e-05,2800,5,
+0,100,False,4000,2,,,2,failed,,,4,HEARTBEAT_CHANGED,1,,,,,6,
+0,100,False,4000,2,,,3,failed,,,4,HEARTBEAT_CHANGED,1,,,,,6,

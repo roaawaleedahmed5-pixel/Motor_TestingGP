@@ -9,6 +9,7 @@ typedef void (*TivaUartPollFn)(void);
 void tiva_set_uart_poll(TivaUartPollFn fn);
 void tiva_set_uart_ingress(TivaUartPollFn fn);
 bool tiva_uart_getc(int *ch);
+unsigned tiva_uart_rx_errors(void);
 void tiva_uart_putc(char c);
 /* Cooperative UART TX: enqueue a whole CRLF-terminated line or reject it. */
 bool tiva_uart_tx_enqueue_line(const char *line);

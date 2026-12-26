@@ -70,6 +70,13 @@ static struct {
     MotorTest axes[MOTOR_BUS_MAX_NODES];
     int32_t offsets[MOTOR_BUS_MAX_NODES];
     uint32_t max_rpm[MOTOR_BUS_MAX_NODES];
+    uint32_t tracking_limit[MOTOR_BUS_MAX_NODES];
+    struct {
+        uint32_t samples;
+        uint64_t peak;
+        uint64_t sum;
+        double sum_squared;
+    } tracking[MOTOR_BUS_MAX_NODES];
     StudioSyncGroup stream;
     unsigned count, index;
     uint32_t duration, total, planned_total, period_ms, period_us, sync_slot_us;
@@ -88,6 +95,7 @@ static void sync_tick(void);
 static const char *sync_heartbeat(void);
 static bool sync_selected(uint8_t node);
 static const char *sync_observe_other(const CanFrame *f);
+static const char *observe_heartbeat(Observation *o, const CanFrame *f);
 static void sync_signal_stop(void);
 /* Table being loaded by the host. Never read by a running test. */
 static struct {
@@ -317,19 +325,27 @@ static const char *peer_check(void)
     return NULL;
 }
 
-static const char *observe(Observation *o, const CanFrame *f)
+/* Shared heartbeat transition validation. */
+/* Non-NULL only during passive entry qualification. */
+static Observation *heartbeat_acquisition[MOTOR_BUS_MAX_NODES];
+
+static bool heartbeat_is_acquiring(const Observation *o)
 {
-    if (sync_run.active && o==&test.obs &&
-        (f->id & 0x7fU)!=o->node && sync_selected(f->id & 0x7fU))
-        return sync_observe_other(f);
-    if (peer_frame(f)) { peer_observe(f); return NULL; }
-    track_configuration(f);
-    uint8_t node = (uint8_t)(f->id & 0x7FU);
-    if (node < 1 || node > 126) return "UNEXPECTED_FRAME";
-    uint16_t base = f->id & 0x780U;
-    if (base == 0x700U) {
+    for(unsigned i=0;i<MOTOR_BUS_MAX_NODES;++i)
+        if(heartbeat_acquisition[i]==o) return true;
+    return false;
+}
+
+static const char *observe_heartbeat(Observation *o, const CanFrame *f)
+{
         if (f->dlc != 1 || (f->data[0] != 4 && f->data[0] != 5 &&
                              f->data[0] != 127)) return "HEARTBEAT_STATE";
+        if (heartbeat_is_acquiring(o) &&
+            o->heartbeats &&
+            (o->nmt == 5 || o->nmt == 127) &&
+            f->data[0] == 4) {
+            o->heartbeats = 0;
+        }
         if (o->heartbeats && o->nmt != f->data[0] &&
             !(o->preop_pending && o->nmt == 5 && f->data[0] == 127) &&
             !(o->start_pending && o->nmt == 127 && f->data[0] == 5) &&
@@ -341,6 +357,22 @@ static const char *observe(Observation *o, const CanFrame *f)
         o->nmt = f->data[0];
         o->heartbeats++;
         o->last_heartbeat = now();
+    return NULL;
+}
+
+static const char *observe(Observation *o, const CanFrame *f)
+{
+    if (sync_run.active && o==&test.obs &&
+        (f->id & 0x7fU)!=o->node && sync_selected(f->id & 0x7fU))
+        return sync_observe_other(f);
+    if (peer_frame(f)) { peer_observe(f); return NULL; }
+    track_configuration(f);
+    uint8_t node = (uint8_t)(f->id & 0x7FU);
+    if (node < 1 || node > 126) return "UNEXPECTED_FRAME";
+    uint16_t base = f->id & 0x780U;
+    if (base == 0x700U) {
+        const char *e = observe_heartbeat(o, f);
+        if (e) return e;
     } else if (!((base == 0x180U && f->dlc == 6) ||
                  (base == 0x280U && f->dlc == 6) ||
                  (base == 0x380U && (f->dlc == 6 || f->dlc == 8)) ||
@@ -581,6 +613,11 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
                 (*value == 0x007f03e8 || *value == 0x007f07d0)) ||
              (sub == 0 && index == 0x6081 && (*value == 0 || *value == 100)) ||
              (sub == 0 && index == 0x6083 && (*value == 100 || *value == 1000)))));
+    bool gain_write = write && initialization_write && width == 2 &&
+        !test.armed && (o->nmt == 5 || o->nmt == 127) &&
+        ((index == 0x60f9 && sub == 1 && *value <= 10000) ||
+         (index == 0x60f9 && sub == 2 && *value >= 2 && *value <= 2000) ||
+         (index == 0x60fb && sub == 1 && *value >= 60 && *value <= 30000));
     /* Internal mode executor only; no generic host register downloads. */
     bool mode_write = write && o == &test.obs &&
         ((sub == 2 && index == 0x1403 && width == 1 &&
@@ -606,7 +643,7 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
         !configuration.phase && !aq.restore_pending && o->nmt == 5U &&
         index == 0x6040U && sub == 0U && width == 2U && *value == 0U;
     if (aq_disable_write && atomic_load(&stop_requested)) return "AQ_STOP_REQUESTED";
-    if (write && !(address_write || init_write || mode_write || aq_write || aq_disable_write))
+    if (write && !(address_write || init_write || gain_write || mode_write || aq_write || aq_disable_write))
         return lock("WRITE_ALLOWLIST");
     /* UART task may signal a stop without taking CAN ownership. Finish any
      * in-flight transaction, but never start another motion download. */

@@ -1,0 +1,371 @@
+﻿========== analytics.py ==========
+"""Firmware-derived dynamic characterization metrics."""
+
+import math
+import csv
+import json
+from pathlib import Path
+
+from ..sync_testing.service import counts_to_degrees
+
+
+def parse_diagnostic(line):
+    kind, _, payload = line.strip().partition(",")
+    if kind not in (
+        "SYNC_TRACK_STATS",
+        "SYNC_AXIS_TIMING",
+        "SYNC_TIMING",
+        "SYNC_CAN_AT_FAULT",
+        "SYNC_TPDO_DIAG",
+        "TIVA_CAN_STATUS",
+    ):
+        return None
+
+    fields = {}
+    for item in payload.split(","):
+        key, sep, value = item.partition("=")
+        if sep:
+            fields[key] = value
+
+    return kind, fields
+
+
+def tracking_metrics(fields):
+    node = int(fields["node"])
+    samples = int(fields["samples"])
+    if samples <= 0:
+        return None
+
+    peak = int(fields["peak_counts"])
+    mean = int(fields["sum_counts"]) / samples
+    rms = math.sqrt(float(fields["mean_squared_counts"]))
+
+    return {
+        "node": node,
+        "samples": samples,
+        "peak_counts": peak,
+        "mean_counts": mean,
+        "rms_counts": rms,
+        "peak_deg": counts_to_degrees(node, peak),
+        "mean_deg": counts_to_degrees(node, mean),
+        "rms_deg": counts_to_degrees(node, rms),
+    }
+
+
+def export_results(folder, results):
+    folder = Path(folder)
+    folder.mkdir(parents=True, exist_ok=True)
+
+    (folder / "results.json").write_text(
+        json.dumps(results, indent=2),
+        encoding="utf-8",
+    )
+
+    if results:
+        columns = sorted({
+            key for row in results for key in row
+        })
+        with (folder / "summary.csv").open(
+            "w", newline="", encoding="utf-8"
+        ) as file:
+            writer = csv.DictWriter(file, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(results)
+========== dynamic_characterization.py ==========
+"""Reusable Mode 7 dynamic characterization campaign."""
+
+from dataclasses import dataclass
+from itertools import product
+
+from ..sync_testing.service import (
+    SyncProfile,
+    degrees_to_counts,
+    minimum_duration_ms,
+    MODE7_DURATION_MARGIN,
+)
+
+
+@dataclass(frozen=True)
+class Experiment:
+    number: int
+    repetition: int
+    profile: SyncProfile
+
+
+@dataclass(frozen=True)
+class Campaign:
+    nodes: tuple[int, ...]
+    angles: tuple[float, ...]
+    tracking_deg: float
+    speeds: tuple[int, ...] = (100, 300, 600)
+    periods: tuple[int, ...] = (2, 4)
+    repetitions: int = 3
+
+    def experiments(self):
+        if self.repetitions < 1:
+            raise ValueError("At least one repetition required")
+
+        offsets = tuple(
+            degrees_to_counts(node, angle)
+            for node, angle in zip(self.nodes, self.angles)
+        )
+
+        experiments = []
+
+        for rpm, period, repetition in product(
+            self.speeds,
+            self.periods,
+            range(1, self.repetitions + 1),
+        ):
+            duration = minimum_duration_ms(
+                self.nodes,
+                offsets,
+                MODE7_DURATION_MARGIN,
+                period,
+                rpm,
+            )
+
+            profile = SyncProfile.from_degrees(
+                self.nodes,
+                self.angles,
+                duration,
+                period,
+                rpm,
+                self.tracking_deg,
+            )
+
+            experiments.append(
+                Experiment(len(experiments) + 1, repetition, profile)
+            )
+
+        return tuple(experiments)
+========== executor.py ==========
+from pathlib import Path
+from .recorder import TrajectoryRecorder
+import json
+"""Event-driven characterization campaign state."""
+
+from dataclasses import asdict
+
+from .analytics import (
+    parse_diagnostic,
+    tracking_metrics,
+    export_results,
+)
+
+
+class CampaignExecutor:
+    def __init__(self, campaign, folder):
+        self.plan = campaign.experiments()
+        self.folder = folder
+        self.index = 0
+        self.results = []
+        self.terminal = {}
+        self.metrics = {}
+        self.diagnostics = []
+        self.recorder = TrajectoryRecorder()
+        self.phase = "idle"
+
+    @property
+    def current(self):
+        return self.plan[self.index]
+
+    def begin(self):
+        self.recorder.reset()
+        self.terminal.clear()
+        self.metrics.clear()
+        self.diagnostics.clear()
+        self.phase = "preparing"
+        return self.current.profile
+
+    def observe_log(self, line):
+        if self.phase in ("preparing", "running"):
+            self.recorder.observe(line)
+        if self.phase not in ("preparing", "running"):
+            return
+
+        diagnostic = parse_diagnostic(line)
+        if diagnostic is None:
+            return
+
+        kind, fields = diagnostic
+        self.diagnostics.append(line)
+
+        if kind == "SYNC_TRACK_STATS":
+            result = tracking_metrics(fields)
+            if result is not None:
+                self.metrics[result["node"]] = result
+
+    def observe_status(self, status):
+        if self.phase != "running":
+            return
+
+        if status.node not in self.current.profile.nodes:
+            return
+
+        if status.state in (5, 6, 7):
+            self.terminal[status.node] = status
+
+    def outcome(self):
+        nodes = set(self.current.profile.nodes)
+
+        if not nodes.issubset(self.terminal):
+            return None
+
+        if any(s.state != 5 or not s.disable_verified
+               for s in self.terminal.values()):
+            return "failed"
+
+        if not nodes.issubset(self.metrics):
+            return None
+
+        return "complete"
+
+    def finish(self, outcome):
+        folder = Path(self.folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        prefix = f"experiment_{self.current.number:03d}"
+        self.recorder.export(folder / f"{prefix}_trajectory.csv")
+        (folder / f"{prefix}_quality.json").write_text(
+            json.dumps(self.recorder.quality(), indent=2),
+            encoding="utf-8"
+        )
+        experiment = self.current
+        profile = experiment.profile
+
+        for node in profile.nodes:
+            status = self.terminal.get(node)
+
+            row = {
+                "experiment": experiment.number,
+                "repetition": experiment.repetition,
+                "node": node,
+                "desired_rpm": profile.desired_rpm,
+                "period_ms": profile.period_ms,
+                "duration_ms": profile.duration_ms,
+                "tracking_tolerance_deg": profile.tracking_deg,
+                "outcome": outcome,
+                **self.metrics.get(node, {}),
+            }
+
+            if status is not None:
+                row.update({
+                    "terminal_state": status.state,
+                    "disable_verified": status.disable_verified,
+                    "reason": status.reason,
+                    "cycles": status.cycles,
+                })
+
+                if status.feedback_valid and status.reference is not None:
+                    row["return_error_counts"] = (
+                        status.actual - status.reference
+                    )
+
+            self.results.append(row)
+
+        self.folder.mkdir(parents=True, exist_ok=True)
+
+        (self.folder / f"experiment_{experiment.number:03d}.log").write_text(
+            "\n".join(self.diagnostics),
+            encoding="utf-8",
+        )
+
+        export_results(self.folder, self.results)
+
+        if outcome != "complete":
+            self.phase = "failed"
+            return False
+
+        self.index += 1
+
+        if self.index == len(self.plan):
+            self.phase = "complete"
+            return False
+
+        self.phase = "idle"
+        return True
+========== recorder.py ==========
+"""Laptop-side synchronized trajectory recording."""
+
+import csv
+from pathlib import Path
+
+from ..sync_testing.service import counts_to_degrees
+
+
+class TrajectoryRecorder:
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.samples = []
+        self.last_sequence = 0
+        self.missing = 0
+        self.invalid = 0
+        self.origin_us = None
+        self.last_timestamp = {}
+
+    def observe(self, line):
+        if not line.startswith("SYNC_TRACE,"):
+            return False
+
+        try:
+            sequence, node, stamp, target, actual = map(
+                int, line.strip().split(",")[1:]
+            )
+            error_deg = counts_to_degrees(node, target - actual)
+        except (ValueError, KeyError):
+            self.invalid += 1
+            return False
+
+        if sequence <= self.last_sequence:
+            self.invalid += 1
+            return False
+
+        self.missing += sequence - self.last_sequence - 1
+        self.last_sequence = sequence
+
+        if stamp <= self.last_timestamp.get(node, -1):
+            self.invalid += 1
+            return False
+
+        self.last_timestamp[node] = stamp
+
+        if self.origin_us is None:
+            self.origin_us = stamp
+
+        self.samples.append({
+            "sequence": sequence,
+            "node": node,
+            "timestamp_us": stamp,
+            "time_s": (stamp - self.origin_us) / 1e6,
+            "target_counts": target,
+            "actual_counts": actual,
+            "error_counts": target - actual,
+            "error_deg": error_deg,
+        })
+
+        return True
+
+    def quality(self):
+        return {
+            "received": len(self.samples),
+            "missing": self.missing,
+            "invalid": self.invalid,
+        }
+
+    def export(self, path):
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        fields = [
+            "sequence", "node", "timestamp_us", "time_s",
+            "target_counts", "actual_counts",
+            "error_counts", "error_deg",
+        ]
+
+        with path.open("w", newline="", encoding="utf-8") as file:
+            writer = csv.DictWriter(file, fieldnames=fields)
+            writer.writeheader()
+            writer.writerows(self.samples)
+========== __init__.py ==========

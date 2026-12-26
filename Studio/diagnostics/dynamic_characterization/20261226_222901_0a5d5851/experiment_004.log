@@ -1,0 +1,5 @@
+SYNC_TIMING,period_us=4000,slot_us=3400,cycles=1400,stage=COMPLETE,node=0,tx_confirmed=1,last_rx_id=483,last_rx_us=119238613,tx_done_us=119241558,release_late_us=0,wake_late_us=6,missed_lead=54
+SYNC_TRACK_STATS,node=2,samples=1400,peak_counts=3,sum_counts=1650,mean_squared_counts=1.941
+SYNC_AXIS_TIMING,node=2,replies=1400,last_reply_us=150,max_reply_us=227,last_feedback_us=119238351
+SYNC_TRACK_STATS,node=3,samples=1400,peak_counts=1,sum_counts=690,mean_squared_counts=0.493
+SYNC_AXIS_TIMING,node=3,replies=1400,last_reply_us=144,max_reply_us=156,last_feedback_us=119238613

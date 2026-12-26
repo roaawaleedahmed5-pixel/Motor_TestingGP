@@ -33,8 +33,8 @@ class SerialTransport:
         if "\r" in line or "\n" in line:
             raise ValueError("Embedded line delimiter")
         data = (line + "\n").encode("ascii")
-        if len(data) > 64:
-            raise ValueError("Command exceeds 63 characters")
+        if len(data) > 160:
+            raise ValueError("Command exceeds 159 characters")
         if self._serial.write(data) != len(data):
             raise OSError("Incomplete serial write")
 

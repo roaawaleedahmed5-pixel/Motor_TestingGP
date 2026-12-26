@@ -89,12 +89,37 @@ class ActivityHistory:
                 diagnostic = ("WARN", "CAN diagnostics")
         elif line.startswith(("STUDIO_LINK_FAULT", "STUDIO_INIT_ERROR", "Guru Meditation", "assert failed:", "abort()", "rst:")):
             diagnostic = ("ERROR", "Firmware / link fault")
+        elif prefix == "SYNC_TPDO_DIAG":
+            diagnostic = ("ERROR", "Sync feedback fault")
+        elif prefix == "SYNC_AXIS_FAULT":
+            diagnostic = ("ERROR", "Motor fault evidence")
+        elif prefix == "SYNC_CAN_AT_FAULT":
+            diagnostic = ("ERROR", "CAN fault snapshot")
+        elif prefix == "SYNC_CAN_CYCLE_DELTA":
+            diagnostic = ("INFO", "CAN cycle diagnostics")
+        elif prefix == "SYNC_AXIS_TERMINAL":
+            diagnostic = ("INFO", "Motor terminal state")
+        elif prefix == "SYNC_GUARD_DIAG":
+            diagnostic = ("ERROR", "Sync guard fault")
+        elif prefix == "SYNC_TPDO_FRAME":
+            diagnostic = ("INFO", "TPDO frame evidence")
+        elif prefix == "SYNC_HOLD_DIAG":
+            diagnostic = ("WARN", "Final settling evidence")
+        elif prefix == "SYNC_DISABLE":
+            diagnostic = ("INFO", "Group disable result")
         elif prefix == "STUDIO_BOOT":
             diagnostic = ("INFO", "Firmware boot")
         event_change = None
         if diagnostic:
             event_change = self.event(*diagnostic, line, timestamp=stamp)
         return (entry, expired), event_change
+
+    def clear(self):
+        self.events.clear()
+        self.raw.clear()
+        self.events_dropped = 0
+        self.raw_dropped = 0
+        self.reset_mode()
 
     def reset_mode(self):
         self._last_mode = None

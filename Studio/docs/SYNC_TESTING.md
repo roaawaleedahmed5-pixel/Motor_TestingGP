@@ -47,7 +47,7 @@ this is not a hardware qualification. Uncheck Auto duration for manual timing.
 The preview shows the two movement legs and returns to zero degrees.
 The firmware captures each actual reference during preparation. Live angles
 are relative to that reference; raw positions remain in tooltips and UART
-logs. The extended status protocol advertises SYNC_GROUP4; update the desktop
+logs. The extended status protocol advertises SYNC_GROUP5; update the desktop
 and firmware together.
 
 Stop All, terminal completion and faults stop emitting SYNC, attempt
@@ -107,7 +107,7 @@ errors.
 
 The wire command is `SYNC_CLEAR,<id>,<duration_ms>,<period_ms>`. Firmware
 also accepts the earlier duration-only command at 2 ms. The new desktop
-requires the explicit SYNC_GROUP4 capability. The Tiva retains its existing
+requires the explicit SYNC_GROUP5 capability. The Tiva retains its existing
 bounded individual CAN transmit window even when the group slot is longer.
 Feedback must correlate before the SYNC slot; no late frame is accepted for
 a later transaction.

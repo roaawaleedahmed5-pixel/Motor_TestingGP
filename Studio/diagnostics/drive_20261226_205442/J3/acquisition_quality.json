@@ -1,0 +1,22 @@
+{
+  "capture_window_received_frames": 0,
+  "discovery_sdo_responses": 50,
+  "transport_missing_expected_frames": null,
+  "motor_heartbeat_stale": null,
+  "controller_heartbeat_deadline_misses": null,
+  "host_buffer_overflows": null,
+  "backend_rx_overrun": null,
+  "controller_diagnostics": {
+    "delta": {
+      "ack": null,
+      "bit1": null,
+      "bit0": null,
+      "stuff": null,
+      "form": null,
+      "crc": null,
+      "tx_ok": null,
+      "tx_att": null
+    }
+  },
+  "timestamps": "MCU backend CAN receive observation, not drive sensor acquisition"
+}

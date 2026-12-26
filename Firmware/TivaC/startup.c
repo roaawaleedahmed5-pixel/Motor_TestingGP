@@ -7,12 +7,21 @@ extern int main(void);
 void ResetISR(void);
 static void DefaultHandler(void) { for (;;) {} }
 
-/* Polling-only diagnostic: all exceptions/IRQs except reset are fatal. */
+/* Studio enables UART0 RX interrupts only. */
+#ifdef STUDIO_FIRMWARE
+extern void StudioUART0Handler(void);
+#endif
 __attribute__((section(".isr_vector"), used))
 void (*const vectors[155])(void) = {
     [0] = (void (*)(void))&_stack_top,
     [1] = ResetISR,
+#ifdef STUDIO_FIRMWARE
+    [2 ... 20] = DefaultHandler,
+    [21] = StudioUART0Handler,
+    [22 ... 154] = DefaultHandler
+#else
     [2 ... 154] = DefaultHandler
+#endif
 };
 
 void ResetISR(void) {

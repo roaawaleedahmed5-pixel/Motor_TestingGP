@@ -1,0 +1,39 @@
+[
+  {
+    "experiment": 1,
+    "repetition": 1,
+    "node": 2,
+    "desired_rpm": 100,
+    "period_ms": 2,
+    "duration_ms": 199984,
+    "tracking_tolerance_deg": null,
+    "outcome": "failed",
+    "samples": 12856,
+    "peak_counts": 2049,
+    "mean_counts": 884.5104231487244,
+    "rms_counts": 1091.516343899623,
+    "peak_deg": 0.22288105275371287,
+    "mean_deg": 0.09621308652172754,
+    "rms_deg": 0.1187302644344713,
+    "terminal_state": 6,
+    "disable_verified": true,
+    "reason": "SYNC_TRACKING",
+    "cycles": 12855,
+    "return_error_counts": 511652
+  },
+  {
+    "experiment": 1,
+    "repetition": 1,
+    "node": 3,
+    "desired_rpm": 100,
+    "period_ms": 2,
+    "duration_ms": 199984,
+    "tracking_tolerance_deg": null,
+    "outcome": "failed",
+    "terminal_state": 6,
+    "disable_verified": true,
+    "reason": "SYNC_TRACKING",
+    "cycles": 12855,
+    "return_error_counts": 511665
+  }
+]

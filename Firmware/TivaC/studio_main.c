@@ -10,9 +10,10 @@
 #include "studio_protocol.h"
 
 #define COMMAND_QUEUE_DEPTH 4U
+#define STUDIO_COMMAND_CAPACITY 160U
 
 typedef struct {
-    char text[64];
+    char text[STUDIO_COMMAND_CAPACITY];
 } StudioCommand;
 
 static StudioCommand cmd_queue[COMMAND_QUEUE_DEPTH];
@@ -21,9 +22,10 @@ static bool queue_fault;
 static MotorAqFrame aq_frames[MOTOR_AQ_CAPACITY];
 static uint32_t aq_stream_token;
 
-static char rx_line[64];
+static char rx_line[STUDIO_COMMAND_CAPACITY];
 static unsigned rx_len;
 static bool rx_overflow;
+static unsigned uart_rx_error_flags;
 
 /* A guarded disable runs before AQ_START. Its transcript can stream without
  * allocating another preparation buffer or delaying a capture window. */
@@ -36,6 +38,12 @@ static AqDisableTrace *aq_disable_trace;
 
 static void poll_uart_ingress(void)
 {
+    unsigned errors = tiva_uart_rx_errors();
+    if (errors) {
+        uart_rx_error_flags |= errors;
+        rx_overflow = true;
+    }
+
     int c = 0;
     for (unsigned i = 0; i < 64U && tiva_uart_getc(&c); ++i) {
         if (c == '\r' || c == '\n') {
@@ -66,6 +74,7 @@ static void poll_uart(void)
     poll_uart_ingress();
     /* RX (including Stop) stays first; TX work is bounded and never waits. */
     tiva_uart_tx_poll();
+    poll_uart_ingress();
 }
 
 static bool realtime_output(const char *line)
@@ -337,6 +346,56 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
 #undef AQ_VERB
 }
 
+
+/* Shared telemetry budget: 100 samples/s across selected axes.
+ * Optional traffic must never block a mandatory protocol response.
+ */
+static void sync_trace_poll(int64_t timestamp_us)
+{
+    static int64_t next_us;
+    static unsigned axis;
+    static uint32_t sequence;
+
+    if (!motor_service_sync_active()) {
+        axis = 0;
+        sequence = 0;
+        next_us = 0;
+        return;
+    }
+
+    if (timestamp_us < next_us)
+        return;
+
+    next_us = timestamp_us + 10000;
+
+    MotorSyncTrace sample;
+
+    if (!motor_service_sync_trace(axis, &sample)) {
+        axis = 0;
+        if (!motor_service_sync_trace(axis, &sample))
+            return;
+    }
+
+    ++axis;
+    ++sequence;
+
+    if (queue_fault || cmd_count || !tiva_uart_tx_stream_ready())
+        return;
+
+    char line[112];
+
+    int n = snprintf(line, sizeof line,
+        "SYNC_TRACE,%lu,%u,%llu,%ld,%ld",
+        (unsigned long)sequence,
+        (unsigned)sample.node,
+        (unsigned long long)sample.timestamp_us,
+        (long)sample.target,
+        (long)sample.actual);
+
+    if (n > 0 && (unsigned)n < sizeof line)
+        (void)observation_output(line);
+}
+
 int main(void)
 {
     MotorServicePlatform platform = tiva_platform_init();
@@ -382,7 +441,16 @@ int main(void)
         }
         if (!cmd_count && !queue_fault) studio_observation_poll();
         motor_service_idle();
+        if (uart_rx_error_flags &&
+            !motor_service_realtime() &&
+            !motor_service_aq_active() &&
+            !motor_service_sync_active()) {
+            printf("STUDIO_UART_RX_ERROR,flags=%u\n",
+                   uart_rx_error_flags);
+            uart_rx_error_flags = 0;
+        }
         aq_stream_poll();
+        sync_trace_poll(platform.now_us());
         if (!motor_service_realtime() && !motor_service_aq_active()) platform.wait();
     }
 }
