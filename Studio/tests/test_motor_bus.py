@@ -47,6 +47,9 @@ def test_desktop_and_firmware_limits_agree():
     from robot_studio.communication import protocol
     header = (STUDIO / "firmware/components/motor_service/include/motor_service.h").read_text(encoding="utf-8")
     values = {name: int(value) for name, value in re.findall(r"#define MOTOR_PROFILE_(\w+) (\d+)", header)}
-    assert (values["MAX_RPM"], values["COMMON_RPM"], values["MAX_STEPS"], values["MAX_TOTAL_MS"]) == (
+    protocol_max = int(re.search(
+        r"#define MOTOR_CANOPEN_MAX_RPM (\d+)", header
+    ).group(1))
+    assert (protocol_max, values["COMMON_RPM"], values["MAX_STEPS"], values["MAX_TOTAL_MS"]) == (
         protocol.PROFILE_MAX_RPM, protocol.PROFILE_COMMON_RPM, protocol.PROFILE_MAX_STEPS,
         protocol.PROFILE_MAX_TOTAL_MS)

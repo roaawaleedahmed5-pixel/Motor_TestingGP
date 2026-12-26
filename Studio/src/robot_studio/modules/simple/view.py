@@ -3,6 +3,7 @@
 It adds no motor behaviour. Every button presses the matching Mode Testing
 button, so all existing checks, confirmations and firmware limits still apply.
 """
+
 import csv
 import math
 import shutil
@@ -11,27 +12,52 @@ from pathlib import Path
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QAbstractItemView, QComboBox, QFileDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout,
-    QHeaderView, QLabel, QLineEdit, QPushButton, QScrollArea, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView,
+    QComboBox,
+    QFileDialog,
+    QFormLayout,
+    QGridLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QScrollArea,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
 )
 
 from ... import matlab_export
+from ...motor_config import MOTOR_CONFIG
 from ...communication.protocol import (
-    PROFILE_COMMON_RPM, PROFILE_FAST_NODES, PROFILE_MAX_RPM, PROFILE_MAX_STEPS, PROFILE_MAX_TOTAL_MS, ProtocolError, VelocityProfile,
+    PROFILE_MAX_RPM,
+    PROFILE_MAX_STEPS,
+    PROFILE_MAX_TOTAL_MS,
+    ProtocolError,
+    VelocityProfile,
 )
 from ..experiments.plot import MEASURED, REFERENCE, Plot
 
-READOUTS = (("position_counts", "Position", "counts", "{:.0f}"), ("velocity_rpm", "Velocity", "rpm", "{:.1f}"),
-            ("current_A", "Current", "A", "{:.3f}"), ("voltage_V", "Voltage", "V", "{:.2f}"),
-            ("pwm_percent", "PWM", "%", "{:.1f}"))
-PLOTS = (("velocity_rpm", "Velocity (rpm)", "command_velocity_rpm"),
-         ("position_counts", "Position (counts)", "command_position_counts"),
-         ("current_A", "Current (A)", None), ("pwm_percent", "PWM (%)", None))
+READOUTS = (
+    ("position_counts", "Position", "counts", "{:.0f}"),
+    ("velocity_rpm", "Velocity", "rpm", "{:.1f}"),
+    ("current_A", "Current", "A", "{:.3f}"),
+    ("voltage_V", "Voltage", "V", "{:.2f}"),
+    ("pwm_percent", "PWM", "%", "{:.1f}"),
+)
+PLOTS = (
+    ("velocity_rpm", "Velocity (rpm)", "command_velocity_rpm"),
+    ("position_counts", "Position (counts)", "command_position_counts"),
+    ("current_A", "Current (A)", None),
+    ("pwm_percent", "PWM (%)", None),
+)
 CUSTOM = "custom"
 PROFILE_CAPABILITY = "MODE3_PROFILE1"
-SPEED_CAPABILITY = "MODE3_SPEED166"
 AUXILIARY_CAPABILITY = "MODE_OBSERVE_AUX1"
-STOP_STEP = (0, 1000)       # added automatically when the table does not end at 0 rpm
+STOP_STEP = (0, 1000)  # added automatically when the table does not end at 0 rpm
 DEFAULT_TABLE = ((20, 3.0), (40, 3.0), (0, 2.0), (-20, 3.0))
 TABLE_HEADER = ["speed_rpm", "hold_s"]
 
@@ -47,13 +73,19 @@ def profile_from_rows(rows, max_rpm=PROFILE_MAX_RPM):
         try:
             rpm, seconds = float(speed), float(hold)
         except (TypeError, ValueError):
-            raise ValueError(f"Step {number}: type a number for speed and time") from None
+            raise ValueError(
+                f"Step {number}: type a number for speed and time"
+            ) from None
         if not math.isfinite(rpm) or rpm != int(rpm):
             raise ValueError(f"Step {number}: speed must be a whole number of rpm")
         if abs(rpm) > max_rpm:
-            raise ValueError(f"Step {number}: speed must be between -{max_rpm} and {max_rpm} rpm")
+            raise ValueError(
+                f"Step {number}: speed must be between -{max_rpm} and {max_rpm} rpm"
+            )
         if not 0 < seconds <= PROFILE_MAX_TOTAL_MS / 1000:
-            raise ValueError(f"Step {number}: hold time must be between 0.2 and {PROFILE_MAX_TOTAL_MS // 1000} s")
+            raise ValueError(
+                f"Step {number}: hold time must be between 0.2 and {PROFILE_MAX_TOTAL_MS // 1000} s"
+            )
         steps.append((int(rpm), round(seconds * 1000)))
     if not steps:
         raise ValueError("Add at least one step")
@@ -103,7 +135,9 @@ class SimpleView(QWidget):
         self.motor_choice = QComboBox()
         self.motor_choice.setAccessibleName("Motor to test")
         self.motor_choice.hide()
-        self.motor_choice.currentIndexChanged.connect(lambda *_: self.set_context(*self._context))
+        self.motor_choice.currentIndexChanged.connect(
+            lambda *_: self.set_context(*self._context)
+        )
         box.addWidget(self.motor_choice)
         box.addWidget(self.detect)
         box.addWidget(self.motor)
@@ -120,7 +154,9 @@ class SimpleView(QWidget):
         source.currentIndexChanged.connect(self._follow_supply)
         self.test = QComboBox()
         for index in range(mode_view.mode.count()):
-            self.test.addItem(mode_view.mode.itemText(index), mode_view.mode.itemData(index))
+            self.test.addItem(
+                mode_view.mode.itemText(index), mode_view.mode.itemData(index)
+            )
         self.test.addItem("Custom speed profile", CUSTOM)
         self.test.setCurrentIndex(mode_view.mode.currentIndex())
         self.test.currentIndexChanged.connect(self._choose_test)
@@ -128,7 +164,9 @@ class SimpleView(QWidget):
         self.capabilities = frozenset()
         self._profile_error = ""
         self._speed_limit = PROFILE_MAX_RPM
-        self.name = QLineEdit(maxLength=100, placeholderText="Optional, e.g. J4 velocity test")
+        self.name = QLineEdit(
+            maxLength=100, placeholderText="Optional, e.g. J4 velocity test"
+        )
         self.name.textChanged.connect(experiments_view.run_name.setText)
         experiments_view.run_name.textChanged.connect(self.name.setText)
         experiments_view.notes.setPlaceholderText("Optional, e.g. load on the joint")
@@ -142,14 +180,22 @@ class SimpleView(QWidget):
         self.table_group = QGroupBox("Speed table")
         box = QVBoxLayout(self.table_group)
         self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels([f"Speed (±{PROFILE_MAX_RPM} rpm)", "Hold (0.2–60 s)"])
-        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
+        self.table.setHorizontalHeaderLabels(
+            [f"Speed (±{PROFILE_MAX_RPM} rpm)", "Hold (0.2–60 s)"]
+        )
+        self.table.horizontalHeader().setSectionResizeMode(
+            QHeaderView.ResizeMode.Stretch
+        )
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setFixedHeight(125)
         box.addWidget(self.table)
         buttons = QHBoxLayout()
-        for text, slot in (("Add", self._add_row), ("Remove", self._remove_row),
-                           ("Load…", self._load_table), ("Save…", self._save_table)):
+        for text, slot in (
+            ("Add", self._add_row),
+            ("Remove", self._remove_row),
+            ("Load…", self._load_table),
+            ("Save…", self._save_table),
+        ):
             button = QPushButton(text)
             button.clicked.connect(slot)
             buttons.addWidget(button)
@@ -169,11 +215,17 @@ class SimpleView(QWidget):
         self.prepare = QPushButton("Prepare")
         self.start = QPushButton("Start")
         self.stop = QPushButton("STOP")
-        self.stop.setStyleSheet("QPushButton:enabled { background: #c0392b; color: white; }"
-                                "QPushButton { font-weight: bold; padding: 10px; }")
+        self.stop.setStyleSheet(
+            "QPushButton:enabled { background: #c0392b; color: white; }"
+            "QPushButton { font-weight: bold; padding: 10px; }"
+        )
         self.end = QPushButton("End session")
-        self._twins = ((mode_view.initialize_button, self.initialize), (mode_view.prepare_button, self.prepare),
-                       (mode_view.start_button, self.start), (mode_view.stop_button, self.stop))
+        self._twins = (
+            (mode_view.initialize_button, self.initialize),
+            (mode_view.prepare_button, self.prepare),
+            (mode_view.start_button, self.start),
+            (mode_view.stop_button, self.stop),
+        )
         for primary, twin in self._twins:
             twin.clicked.connect(primary.click)
         self.end.clicked.connect(self.end_requested.emit)
@@ -195,7 +247,9 @@ class SimpleView(QWidget):
         layout.addLayout(data, 1)
         self.signal_note = QLabel()
         self.signal_note.setWordWrap(True)
-        self.signal_note.setStyleSheet("background: #fff3cd; color: #664d03; padding: 6px;")
+        self.signal_note.setStyleSheet(
+            "background: #fff3cd; color: #664d03; padding: 6px;"
+        )
         data.addWidget(self.signal_note)
         values = QHBoxLayout()
         self.readouts = {}
@@ -246,11 +300,14 @@ class SimpleView(QWidget):
         return self.motor_choice.currentData()
 
     def _limit_for(self, node, connected):
-        """Highest table speed the connected firmware accepts for this motor."""
-        if connected and (SPEED_CAPABILITY not in self.capabilities or
-                          node is not None and node not in PROFILE_FAST_NODES):
-            return PROFILE_COMMON_RPM
-        return PROFILE_MAX_RPM
+        config = MOTOR_CONFIG.get(node)
+        if config is None:
+            return 0 if connected else max(
+                item["max_rpm"] for item in MOTOR_CONFIG.values()
+            )
+        if connected and "MODE3_CONFIG_LIMIT1" not in self.capabilities:
+            return 0
+        return config["max_rpm"]
 
     def _choose_supply(self, *_):
         value = self.supply.currentData()
@@ -263,13 +320,20 @@ class SimpleView(QWidget):
         if self.supply.currentData() is not None:
             with QSignalBlocker(self.supply):
                 self.supply.setCurrentIndex(
-                    self.supply.findData(self.mode_view.inputs["nominal_voltage"].currentData()))
+                    self.supply.findData(
+                        self.mode_view.inputs["nominal_voltage"].currentData()
+                    )
+                )
 
     def _choose_test(self, *_):
         custom = self.test.currentData() == CUSTOM
         self.table_group.setVisible(custom)
-        if custom:      # it may start below the visible part of a small window
-            QTimer.singleShot(0, self, lambda: self._settings_scroll.ensureWidgetVisible(self.table_group))
+        if custom:  # it may start below the visible part of a small window
+            QTimer.singleShot(
+                0,
+                self,
+                lambda: self._settings_scroll.ensureWidgetVisible(self.table_group),
+            )
         modes = self.mode_view.mode
         modes.setCurrentIndex(modes.findData(3) if custom else self.test.currentIndex())
         self._table_changed()
@@ -288,6 +352,7 @@ class SimpleView(QWidget):
         def text(row, column):
             item = self.table.item(row, column)
             return item.text().strip() if item else ""
+
         return [(text(row, 0), text(row, 1)) for row in range(self.table.rowCount())]
 
     def _set_rows(self, rows):
@@ -296,8 +361,20 @@ class SimpleView(QWidget):
             for speed, hold in rows:
                 row = self.table.rowCount()
                 self.table.insertRow(row)
-                self.table.setItem(row, 0, QTableWidgetItem(f"{speed:g}" if not isinstance(speed, str) else speed))
-                self.table.setItem(row, 1, QTableWidgetItem(f"{hold:g}" if not isinstance(hold, str) else hold))
+                self.table.setItem(
+                    row,
+                    0,
+                    QTableWidgetItem(
+                        f"{speed:g}" if not isinstance(speed, str) else speed
+                    ),
+                )
+                self.table.setItem(
+                    row,
+                    1,
+                    QTableWidgetItem(
+                        f"{hold:g}" if not isinstance(hold, str) else hold
+                    ),
+                )
 
     def _add_row(self):
         if self.table.rowCount() < PROFILE_MAX_STEPS:
@@ -305,13 +382,19 @@ class SimpleView(QWidget):
             self._table_changed()
 
     def _remove_row(self):
-        row = self.table.currentRow() if self.table.currentRow() >= 0 else self.table.rowCount() - 1
+        row = (
+            self.table.currentRow()
+            if self.table.currentRow() >= 0
+            else self.table.rowCount() - 1
+        )
         if row >= 0:
             self.table.removeRow(row)
             self._table_changed()
 
     def _load_table(self):
-        source, _ = QFileDialog.getOpenFileName(self, "Load speed table", "", "CSV (*.csv)")
+        source, _ = QFileDialog.getOpenFileName(
+            self, "Load speed table", "", "CSV (*.csv)"
+        )
         if not source:
             return
         try:
@@ -321,7 +404,9 @@ class SimpleView(QWidget):
                 raise ValueError("The first line must be: speed_rpm,hold_s")
             rows = [tuple(cell.strip() for cell in row) for row in rows[1:] if row]
             if any(len(row) != 2 for row in rows) or len(rows) > PROFILE_MAX_STEPS:
-                raise ValueError(f"Use two columns and at most {PROFILE_MAX_STEPS} steps")
+                raise ValueError(
+                    f"Use two columns and at most {PROFILE_MAX_STEPS} steps"
+                )
             profile_from_rows(rows, self._speed_limit)
         except (OSError, ValueError, csv.Error) as exc:
             self.table_note.setText(f"Not loaded: {exc}")
@@ -330,7 +415,9 @@ class SimpleView(QWidget):
         self._table_changed()
 
     def _save_table(self):
-        target, _ = QFileDialog.getSaveFileName(self, "Save speed table", "speed_profile.csv", "CSV (*.csv)")
+        target, _ = QFileDialog.getSaveFileName(
+            self, "Save speed table", "speed_profile.csv", "CSV (*.csv)"
+        )
         if target:
             try:
                 with Path(target).open("w", encoding="utf-8", newline="") as stream:
@@ -345,13 +432,17 @@ class SimpleView(QWidget):
             try:
                 profile = profile_from_rows(self._rows(), self._speed_limit)
                 steps = profile.steps
-                added = " A stop step (0 rpm, 1 s) is added at the end." if len(steps) > self.table.rowCount() else ""
-                fast = ("" if max(abs(s[0]) for s in steps) <= PROFILE_COMMON_RPM else
-                        " Above 50 rpm is not proven on the bench yet: go up in steps (60, 80, 100, 130, 166).")
+                added = (
+                    " A stop step (0 rpm, 1 s) is added at the end."
+                    if len(steps) > self.table.rowCount()
+                    else ""
+                )
+                fast = " Verify physical speed units and stopping clearance before motion."
                 self.table_note.setText(
                     f"{len(steps)} steps, {sum(s[1] for s in steps) / 1000:g} s. Limits: "
                     f"±{self._speed_limit} rpm, {PROFILE_MAX_TOTAL_MS // 1000} s in total. "
-                    f"The motor turns freely with no travel limit.{added}{fast}")
+                    f"The motor turns freely with no travel limit.{added}{fast}"
+                )
             except ValueError as exc:
                 self._profile_error = str(exc)
                 self.table_note.setText(self._profile_error)
@@ -361,11 +452,15 @@ class SimpleView(QWidget):
     def _custom_blocker(self, connected):
         if self.test.currentData() != CUSTOM:
             return ""
+        if connected and not {
+            PROFILE_CAPABILITY, "MODE3_CONFIG_LIMIT1"
+        }.issubset(self.capabilities):
+            return (
+                "The firmware on this Tiva cannot run a custom speed table. "
+                "Flash the new firmware, or choose another test."
+            )
         if self._profile_error:
             return "Speed table: " + self._profile_error
-        if connected and PROFILE_CAPABILITY not in self.capabilities:
-            return ("The firmware on this Tiva cannot run a custom speed table. "
-                    "Flash the new firmware, or choose another test.")
         return ""
 
     def _missing_signals(self, connected):
@@ -373,20 +468,37 @@ class SimpleView(QWidget):
         if not connected:
             return ""
         if self.mode_view.mode.currentData() == 7:
-            return ("Mode 7 does not record current or PWM during motion, and voltage only before and after it. "
-                    "Use Mode 1 or Mode 3 for current, voltage and PWM.")
+            return (
+                "Mode 7 does not record current or PWM during motion, and voltage only before and after it. "
+                "Use Mode 1 or Mode 3 for current, voltage and PWM."
+            )
         if AUXILIARY_CAPABILITY not in self.capabilities:
-            return ("The firmware on this Tiva does not report current or PWM, so they will be NaN in the "
-                    "MATLAB file. Flash the new firmware to record them.")
+            return (
+                "The firmware on this Tiva does not report current or PWM, so they will be NaN in the "
+                "MATLAB file. Flash the new firmware to record them."
+            )
         return ""
 
     def set_context(self, node, connected, busy, state, result, problem):
+        previous_node = self._context[0]
         self._context = (node, connected, busy, state, result, problem)
+
+        if connected and node != previous_node and node in MOTOR_CONFIG:
+            voltage = MOTOR_CONFIG[node]["voltage"]
+            source = self.mode_view.inputs["nominal_voltage"]
+
+            with QSignalBlocker(self.supply):
+                self.supply.setCurrentIndex(self.supply.findData(None))
+
+            source.setCurrentIndex(source.findData(voltage))
+
         limit = self._limit_for(node, connected)
         if limit != self._speed_limit:
             self._speed_limit = limit
-            self.table.setHorizontalHeaderLabels([f"Speed (±{limit} rpm)", "Hold (0.2–60 s)"])
-            self._table_changed()       # checks the table again, then returns here
+            self.table.setHorizontalHeaderLabels(
+                [f"Speed (±{limit} rpm)", "Hold (0.2–60 s)"]
+            )
+            self._table_changed()  # checks the table again, then returns here
             return
         moving = state in (3, 4)
         chosen = self.supply.currentData() is not None
@@ -397,14 +509,28 @@ class SimpleView(QWidget):
         self.signal_note.setVisible(bool(missing))
         self.detect.setEnabled(connected and not busy and not moving)
         self.motor_choice.setEnabled(self.detect.isEnabled())
-        self.motor.setText(f"Node {node} detected" if node is not None else "Not detected")
+        self.motor.setText(
+            f"Node {node} detected" if node is not None else "Not detected"
+        )
         # The buttons act on the detected motor, never on a newly chosen one.
         other = self.chosen_motor()
-        other = "" if node is None or other in (None, node) else (
-            f"Node {other} is chosen but node {node} is still active. Click Detect motor first.")
+        other = (
+            ""
+            if node is None or other in (None, node)
+            else (
+                f"Node {other} is chosen but node {node} is still active. Click Detect motor first."
+            )
+        )
         for primary, twin in self._twins:
-            blocked = bool(other) and twin is not self.stop or bool(blocker) and twin in (self.prepare, self.start)
-            twin.setEnabled(primary.isEnabled() and (chosen or twin is self.stop) and not blocked)
+            blocked = (
+                bool(other)
+                and twin is not self.stop
+                or bool(blocker)
+                and twin in (self.prepare, self.start)
+            )
+            twin.setEnabled(
+                primary.isEnabled() and (chosen or twin is self.stop) and not blocked
+            )
             twin.setToolTip((other or blocker) if blocked else primary.toolTip())
         self.supply.setEnabled(connected and not busy and not moving)
         self.test.setEnabled(self.mode_view.mode.isEnabled())
@@ -421,7 +547,11 @@ class SimpleView(QWidget):
     def _next_step(node, connected, busy, state, result, problem, chosen):
         if state == 3:
             progress = f" Step {result.step} of {result.total}." if result else ""
-            return "Running." + progress + " If anything looks wrong, cut the motor power; STOP is only a software request."
+            return (
+                "Running."
+                + progress
+                + " If anything looks wrong, cut the motor power; STOP is only a software request."
+            )
         if state == 4:
             return "Stopping…"
         if busy:
@@ -431,8 +561,10 @@ class SimpleView(QWidget):
             return prefix + "Choose the serial port at the top and click Connect."
         if state == 6:
             reason = result.reason if result else "unknown"
-            return (f"Fault: {reason}. The firmware has disabled the motor. Click Detect motor, then Initialize. "
-                    "If that is refused, press RESET on the LaunchPad and connect again.")
+            return (
+                f"Fault: {reason}. The firmware has disabled the motor. Click Detect motor, then Initialize. "
+                "If that is refused, press RESET on the LaunchPad and connect again."
+            )
         if node is None:
             return prefix + "Keep the torque inhibited and click Detect motor."
         if not chosen:
@@ -442,11 +574,16 @@ class SimpleView(QWidget):
         if state == 1:
             return prefix + "Choose the test and click Prepare."
         if state == 2:
-            return prefix + ("Prepared. Clear the area, remove the torque inhibition, keep a hand on the "
-                             "motor power switch, then click Start.")
+            return prefix + (
+                "Prepared. Clear the area, remove the torque inhibition, keep a hand on the "
+                "motor power switch, then click Start."
+            )
         if state == 5:
             return "Test complete. The motor is disabled and the data is saved. Click Prepare to run again, or End session."
-        return prefix + "Stopped. The motor is disabled. Click Prepare to run again, or End session."
+        return (
+            prefix
+            + "Stopped. The motor is disabled. Click Prepare to run again, or End session."
+        )
 
     def refresh(self):
         recorder = self.session.recorder
@@ -454,18 +591,49 @@ class SimpleView(QWidget):
             self._drawn = self.session.changed
             rows = matlab_export.table(sample.row() for sample in self.session.samples)
             for index, (key, title, command) in enumerate(PLOTS):
-                series = [("Measured", [(r["time_s"], r[key]) for r in rows if r[key] == r[key]],
-                           "solid", MEASURED[0])]
+                series = [
+                    (
+                        "Measured",
+                        [(r["time_s"], r[key]) for r in rows if r[key] == r[key]],
+                        "solid",
+                        MEASURED[0],
+                    )
+                ]
                 if command:
-                    series.append(("Requested", [(r["time_s"], r[command]) for r in rows
-                                                 if r[command] == r[command]], "line", REFERENCE[0]))
-                missing = ("Not recorded by this firmware" if recorder and key in ("current_A", "pwm_percent")
-                           and rows else "Waiting for a test")
-                self.plots[key].draw(series, "Time (s)" if index >= 2 else "", title, self._drawn, empty=missing)
+                    series.append(
+                        (
+                            "Requested",
+                            [
+                                (r["time_s"], r[command])
+                                for r in rows
+                                if r[command] == r[command]
+                            ],
+                            "line",
+                            REFERENCE[0],
+                        )
+                    )
+                missing = (
+                    "Not recorded by this firmware"
+                    if recorder and key in ("current_A", "pwm_percent") and rows
+                    else "Waiting for a test"
+                )
+                self.plots[key].draw(
+                    series,
+                    "Time (s)" if index >= 2 else "",
+                    title,
+                    self._drawn,
+                    empty=missing,
+                )
             for key, _, _, pattern in READOUTS:
                 value = rows[-1][key] if rows else float("nan")
-                self.readouts[key].setText(pattern.format(value) if value == value else "—")
-        path = recorder.path / matlab_export.FILE_NAME if recorder and recorder.done.is_set() else None
+                self.readouts[key].setText(
+                    pattern.format(value) if value == value else "—"
+                )
+        path = (
+            recorder.path / matlab_export.FILE_NAME
+            if recorder and recorder.done.is_set()
+            else None
+        )
         if path is not None and not path.is_file():
             path = None
         if recorder and not recorder.done.is_set():
@@ -473,20 +641,26 @@ class SimpleView(QWidget):
         elif path is not None and path != self._saved:
             self.saved.setText(f"Saved for MATLAB: {path}")
         elif recorder and path is None:
-            self.saved.setText("Recording closed without motor samples, so no MATLAB file was written.")
+            self.saved.setText(
+                "Recording closed without motor samples, so no MATLAB file was written."
+            )
         self._saved = path
         self.open_folder.setEnabled(recorder is not None)
         self.save_as.setEnabled(path is not None)
 
     def _open_folder(self):
         if self.session.recorder is not None:
-            QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.session.recorder.path)))
+            QDesktopServices.openUrl(
+                QUrl.fromLocalFile(str(self.session.recorder.path))
+            )
 
     def _save_as(self):
         if self._saved is None:
             return
         name = (self.name.text().strip() or "motor_test") + ".csv"
-        target, _ = QFileDialog.getSaveFileName(self, "Save MATLAB CSV", name, "CSV (*.csv)")
+        target, _ = QFileDialog.getSaveFileName(
+            self, "Save MATLAB CSV", name, "CSV (*.csv)"
+        )
         if target:
             try:
                 shutil.copyfile(self._saved, Path(target))

@@ -80,8 +80,39 @@ static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, b
     if (e) return e;
     for (unsigned i = 0; i < 3; ++i) {
         if ((i && (e = io->pause(io->context))) || (e = motor_lifecycle_snapshot(io,sample))) return e;
-        if (motor_lifecycle_classify(sample,expected,confirmed) != ENTRY_DISABLED ||
-            !motor_lifecycle_unchanged(anchor,sample)) return "INIT_DISABLE_READBACK";
+        if (motor_lifecycle_classify(sample, expected, confirmed) != ENTRY_DISABLED ||
+            !motor_lifecycle_unchanged(anchor, sample)) {
+
+            printf("INIT_DISABLE_DIAG,"
+                "sample=%u,node=%u,nmt=%u,mode=%u,"
+                "cw=%04X,sw=%04X,pwm=%04X,alarm=%04X,"
+                "velocity=%04X,current=%u,voltage=%u,"
+                "position=%u,anchor_position=%u,"
+                "sync=%u,cache=%08X,velocity_target=%08X,"
+                "entry=%u,disabled=%u,unchanged=%u\n",
+                i + 1U,
+                (unsigned)sample->node,
+                (unsigned)sample->nmt,
+                (unsigned)sample->mode,
+                (unsigned)sample->cw,
+                (unsigned)sample->sw,
+                (unsigned)sample->pwm,
+                (unsigned)sample->alarm,
+                (unsigned)sample->velocity,
+                (unsigned)sample->current,
+                (unsigned)sample->voltage,
+                (unsigned)sample->position,
+                (unsigned)anchor->position,
+                (unsigned)sample->sync,
+                (unsigned)sample->cache,
+                (unsigned)sample->velocity_target,
+                (unsigned)motor_lifecycle_classify(sample, expected, confirmed),
+                (unsigned)(motor_lifecycle_classify(sample, expected, confirmed)
+                            == ENTRY_DISABLED),
+                (unsigned)motor_lifecycle_unchanged(anchor, sample));
+
+            return "INIT_DISABLE_READBACK";
+        }
     }
     return NULL;
 }

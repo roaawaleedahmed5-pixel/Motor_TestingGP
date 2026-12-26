@@ -310,14 +310,26 @@ void studio_dispatch(const char *line)
     if (profile_clear || profile_step) {
         /* Loads the custom Mode 3 table; does not end the motor session. */
         uint32_t index=0, speed=0, hold=0;
+        uint32_t node=0, max_rpm=0;
+        bool configured=false;
+
+        if (profile_clear && *p==',') {
+            ++p;
+            if (!decimal(&p,&node) || !node || node>126 ||
+                *p++ != ',' || !decimal(&p,&max_rpm)) return;
+            configured=true;
+        }
         bool reverse=false;
         if (profile_step) {
             if (*p++ != ',' || !decimal(&p,&index) || *p++ != ',') return;
             if (*p=='-') { reverse=true; ++p; }
-            if (!decimal(&p,&speed) || speed>1000 || *p++ != ',' || !decimal(&p,&hold)) return;
+            if (!decimal(&p,&speed) || speed>MOTOR_CANOPEN_MAX_RPM || *p++ != ',' || !decimal(&p,&hold)) return;
         }
         if (*p) return;
-        const char *e=profile_clear ? motor_service_profile_clear() :
+        const char *e=profile_clear ?
+            (configured ?
+                motor_service_profile_configure((uint8_t)node,max_rpm) :
+                motor_service_profile_clear()) :
             motor_service_profile_step((unsigned)index,reverse ? -(int32_t)speed : (int32_t)speed,hold);
         unsigned count=0;
         uint32_t total=0;
@@ -429,7 +441,7 @@ void studio_dispatch(const char *line)
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE_AUX1\n",id);
         }
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
-        printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_SPEED166\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_CONFIG_LIMIT1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);

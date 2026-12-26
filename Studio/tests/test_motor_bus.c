@@ -149,9 +149,9 @@ static void initialize(uint8_t node)
     same(motor_service_initialize(node,&settings,&result),NULL);
 }
 static const MotorSettling settling={1200,3,20};
-static void load(const int32_t (*steps)[2],unsigned n)
+static void load(uint8_t node,const int32_t (*steps)[2],unsigned n)
 {
-    same(motor_service_profile_clear(),NULL);
+    same(motor_service_profile_configure(node,166),NULL);
     for (unsigned i=0;i<n;++i) same(motor_service_profile_step(i,steps[i][0],(uint32_t)steps[i][1]),NULL);
 }
 /* Runs until the state is final. at_ms triggers one event once in motion. */
@@ -195,36 +195,38 @@ int main(int argc,char **argv)
         same(motor_service_detect(&d),NULL);     /* works without a scan, as before */
         initialize(4);
         same(motor_service_profile_clear(),NULL);
+        same(motor_service_profile_step(0,20,1000),"PROFILE_CONFIG_REQUIRED");
+        same(motor_service_profile_configure(3,166),"PROFILE_NODE_MISMATCH");
+        same(motor_service_profile_configure(4,166),NULL);
         same(motor_service_profile_step(0,167,1000),"PROFILE_SPEED_RANGE");
         same(motor_service_profile_step(0,-167,1000),"PROFILE_SPEED_RANGE");
-        load(fast,5);
+        load(4,fast,5);
         same(motor_service_mode_prepare_profile(&settling,5),NULL);
         MotorModeStatus s=run(0,NULL);
         same(s.reason,"NONE");
         assert(s.state==5 && s.step==5 && motors[0].cw==0 && peak==1660);
     } else if (!strcmp(scenario,"short_steps")) {
         static const int32_t steps[][2]={{166,1000},{0,200},{20,200},{0,1000}};
-        add(5); initialize(5); motors[0].acceleration=1000; load(steps,4);
+        add(5); initialize(5); motors[0].acceleration=1000; load(5,steps,4);
         same(motor_service_mode_prepare_profile(&settling,4),NULL);
         assert(run(0,NULL).state==5);
     } else if (!strcmp(scenario,"overspeed_slow") || !strcmp(scenario,"overspeed_fast")) {
         /* 45+20 rpm passes 60; 166+20 passes 176. */
         static const int32_t a[][2]={{45,3000},{0,1000}}, b[][2]={{166,3000},{0,1000}};
-        add(6); initialize(6); load(scenario[10]=='s' ? a : b,2);
+        add(6); initialize(6); load(6,scenario[10]=='s' ? a : b,2);
         same(motor_service_mode_prepare_profile(&settling,2),NULL);
         MotorModeStatus s=run(1500,runaway);
         same(s.reason,"PROFILE_OVERSPEED");
         assert(s.state==6 && motors[0].cw==0);
     } else if (!strcmp(scenario,"stop_fast")) {
         static const int32_t b[][2]={{166,5000},{0,1000}};
-        add(4); initialize(4); load(b,2);
+        add(4); initialize(4); load(4,b,2);
         same(motor_service_mode_prepare_profile(&settling,2),NULL);
         assert(run(2000,stop).state==7 && motors[0].cw==0 && motors[0].velocity==0);
     } else if (!strcmp(scenario,"other_joint")) {
-        add(2); initialize(2); load(fast,5);
-        same(motor_service_mode_prepare_profile(&settling,5),"PROFILE_NODE_SPEED");
-        load(slow,2);
-        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+        add(2); initialize(2);
+        load(2,fast,5);
+        same(motor_service_mode_prepare_profile(&settling,5),NULL);
     } else if (!strcmp(scenario,"scan")) {
         for (uint8_t n=1;n<=6;++n) add(n);
         same(motor_service_detect(&d),"MULTIPLE_NODES");
@@ -273,7 +275,7 @@ int main(int argc,char **argv)
         same(motor_service_bus_scan(nodes,&count),NULL);
         same(motor_service_select_node(4),NULL);
         same(motor_service_detect(&d),NULL);
-        initialize(4); load(slow,2);
+        initialize(4); load(4,slow,2);
         same(motor_service_mode_prepare(7,NULL),"MODE7_SINGLE_MOTOR_ONLY");
         same(motor_service_mode_prepare_profile(&settling,2),NULL);
         MotorModeStatus s=run(1500,cases[i].event);

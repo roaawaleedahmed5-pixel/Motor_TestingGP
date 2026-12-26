@@ -235,7 +235,7 @@ def test_custom_table_rules():
     from robot_studio.modules.simple.view import profile_from_rows
     assert profile_from_rows([("20", "3"), ("-40", "2.5")]).steps == ((20, 3000), (-40, 2500), (0, 1000))
     assert profile_from_rows([("20", "3"), ("0", "2")]).steps == ((20, 3000), (0, 2000))
-    for rows, message in (([("167", "1")], "between -166 and 166"), ([("20", "0.1")], "at least 0.2"),
+    for rows, message in (([("3001", "1")], "between -3000 and 3000"), ([("20", "0.1")], "at least 0.2"),
                           ([("20.5", "1")], "whole number"), ([("x", "1")], "type a number"),
                           ([("inf", "1")], "whole number"), ([("1e999", "1")], "whole number"),
                           ([("nan", "1")], "whole number"), ([("20", "inf")], "hold time"),
@@ -249,7 +249,7 @@ def test_custom_table_rules():
     assert profile_command(9, 2, -30, 1500) == "PROFILE_STEP,9,2,-30,1500"
     assert len("PROFILE_STEP,4294967295,31,-50,60000") < 64      # Tiva line buffer
     with pytest.raises(ProtocolError):
-        profile_command(9, 0, 167, 1000)
+        profile_command(9, 0, 3001, 1000)
     assert profile_from_rows([("166", "1")]).steps[0] == (166, 1000)
     with pytest.raises(ValueError, match="between -50 and 50"):
         profile_from_rows([("51", "1")], 50)
@@ -275,13 +275,14 @@ def test_worker_loads_the_table_then_prepares():
     worker.completed.connect(lambda action, value: done.append((action, value)))
     worker.failed.connect(lambda action, message, connected: failed.append(message))
     profile = VelocityProfile(((20, 3000), (-40, 2500), (0, 1000)))
-    worker.execute("mode_prepare", "COM3", (3, SettlingSettings(), profile))
+    worker.execute("mode_prepare", "COM3", (3, SettlingSettings(), profile, 3))
     for _ in range(10):
         worker._poll()
     assert not failed and [action for action, _ in done] == ["mode_prepare"]
     assert done[0][1].total == 3 and tiva.steps == list(profile.steps)
     assert [line.split(",")[0] for line in tiva.sent[:5]] == [
         "PROFILE_CLEAR", "PROFILE_STEP", "PROFILE_STEP", "PROFILE_STEP", "MODE_PREPARE"]
+    assert tiva.sent[0] == "PROFILE_CLEAR,7,3,1500"
     assert tiva.prepared[-1] == "3"
     # The fixed test still sends one plain Prepare.
     worker._mode_session = False            # stop the background status requests
@@ -308,9 +309,10 @@ def test_simple_page_custom_speed_table(tmp_path):
         assert window.minimumSizeHint().height() <= 700     # STOP must fit on a laptop screen
         assert not simple.table_group.isHidden() and modes.mode.currentData() == 3
         assert modes.custom_profile.steps == ((20, 3000), (40, 3000), (0, 2000), (-20, 3000), (0, 1000))
-        assert len(modes.prepare_args()) == 3 and "stop step" in simple.table_note.text()
+        assert len(modes.prepare_args()) == 4 and "stop step" in simple.table_note.text()
 
         window._connected, window._mode_node = True, 4
+        window._controls()
         window._capabilities = frozenset({"MODE_OBSERVE1"})
         simple.supply.setCurrentIndex(simple.supply.findData(24))
         modes._session.initialized(modes.settings())
@@ -319,14 +321,14 @@ def test_simple_page_custom_speed_table(tmp_path):
         assert not modes.prepare_button.isEnabled() and not simple.prepare.isEnabled()
         assert "cannot run a custom speed table" in modes.prepare_button.toolTip()
         assert "cannot run a custom speed table" in simple.hint.text()
-        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
+        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1", "MODE3_CONFIG_LIMIT1"})
         window._controls()
         assert modes.prepare_button.isEnabled()
         assert simple.prepare.isEnabled() and "Prepare" in simple.hint.text()
 
-        simple.table.item(1, 0).setText("80")
+        simple.table.item(1, 0).setText("1501")
         assert modes.custom_profile is None and not simple.prepare.isEnabled()
-        assert "between -50 and 50" in simple.hint.text()
+        assert "between -1500 and 1500" in simple.hint.text()
         # An invalid table never falls back to the previous table or the fixed test.
         for text in ("inf", "1e999", "abc"):
             simple.table.item(1, 0).setText("45")
@@ -405,15 +407,15 @@ def test_speed_limit_follows_firmware_and_motor(tmp_path):
         simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
         simple.table.item(0, 0).setText("166")
         assert modes.custom_profile.steps[0] == (166, 3000)
-        assert "not proven on the bench" in simple.table_note.text()
+        assert "Verify physical speed units" in simple.table_note.text()
         old = frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
         window._connected = True
-        for node, capabilities, allowed in ((4, old, False), (4, old | {"MODE3_SPEED166"}, True),
-                                            (2, old | {"MODE3_SPEED166"}, False), (6, old | {"MODE3_SPEED166"}, True)):
+        for node, capabilities, allowed in ((4, old, False), (4, old | {"MODE3_CONFIG_LIMIT1"}, True),
+                                            (2, old | {"MODE3_CONFIG_LIMIT1"}, True), (6, old | {"MODE3_CONFIG_LIMIT1"}, True)):
             window._mode_node, window._capabilities = node, capabilities
             window._controls()
             assert (modes.custom_profile is not None) == allowed, (node, capabilities)
-            limit = 166 if allowed else 50
+            limit = 1500 if allowed else 0
             assert f"±{limit} rpm" in simple.table.horizontalHeaderItem(0).text()
     finally:
         window.close()
@@ -484,6 +486,7 @@ def test_detect_scans_then_uses_only_the_chosen_motor(tmp_path):
         simple.set_motors(((4, 5), (5, 5)))
         assert not simple.motor_choice.isHidden() and simple.chosen_motor() is None
         window._connected, window._mode_node, window._motion_state = True, 4, 1
+        window._controls()
         simple.supply.setCurrentIndex(simple.supply.findData(24))
         modes._session.initialized(modes.settings())
         simple.motor_choice.setCurrentIndex(simple.motor_choice.findData(4))

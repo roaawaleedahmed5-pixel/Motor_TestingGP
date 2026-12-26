@@ -65,6 +65,8 @@ static struct {
 static struct {
     unsigned count;
     uint32_t total_ms;
+    uint8_t node;
+    uint32_t max_rpm;
     struct { int16_t rpm; uint16_t hold_ms; } steps[MOTOR_PROFILE_MAX_STEPS];
 } staged_profile;
 /* Mode 7 terminal evidence: no formatting or extra SDO traffic inside the
@@ -1461,6 +1463,10 @@ const char *motor_service_select_node(uint8_t node)
     while (i < bus.count && bus.nodes[i].node != node) ++i;
     if (i == bus.count) return "BUS_SCAN_FIRST";
     /* A single motor keeps the original single-motor rules. */
+    staged_profile.count=0;
+    staged_profile.total_ms=0;
+    staged_profile.node=0;
+    staged_profile.max_rpm=0;
     bus.selected = bus.count > 1 ? node : 0;
     bus.fault = NULL;
     return NULL;
@@ -1871,6 +1877,10 @@ const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *
     if (configuration.phase) return "CONFIGURATION_PENDING";
     if (test.status.state == MODE_RUNNING || test.status.state == MODE_STOPPING)
         return "MODE_RUNNING";
+    staged_profile.count=0;
+    staged_profile.total_ms=0;
+    staged_profile.node=0;
+    staged_profile.max_rpm=0;
     if(test.m7_configured) {
         if(!test.heartbeat || lock_reason) return "MODE7_RECOVERY_REQUIRED";
         const char *restore=mode7_restore();
@@ -2259,13 +2269,38 @@ const char *motor_service_profile_clear(void)
     if (profile_busy()) return "MODE_RUNNING";
     staged_profile.count=0;
     staged_profile.total_ms=0;
+    staged_profile.node=0;
+    staged_profile.max_rpm=0;
     return NULL;
 }
+
+const char *motor_service_profile_configure(uint8_t node, uint32_t max_rpm)
+{
+    if (profile_busy()) return "MODE_RUNNING";
+    if (!node || node>126 || node!=test.obs.node)
+        return "PROFILE_NODE_MISMATCH";
+    if (!max_rpm || max_rpm>MOTOR_CANOPEN_MAX_RPM)
+        return "PROFILE_SPEED_RANGE";
+
+    const char *e=motor_service_profile_clear();
+    if (e) return e;
+
+    staged_profile.node=node;
+    staged_profile.max_rpm=max_rpm;
+    return NULL;
+}
+
 const char *motor_service_profile_step(unsigned index, int32_t rpm, uint32_t hold_ms)
 {
     if (profile_busy()) return "MODE_RUNNING";
     if (index!=staged_profile.count || index>=MOTOR_PROFILE_MAX_STEPS) return "PROFILE_INDEX";
-    if (rpm< -MOTOR_PROFILE_MAX_RPM || rpm>MOTOR_PROFILE_MAX_RPM) return "PROFILE_SPEED_RANGE";
+    if (!staged_profile.node || !staged_profile.max_rpm)
+        return "PROFILE_CONFIG_REQUIRED";
+    if (staged_profile.node!=test.obs.node)
+        return "PROFILE_NODE_MISMATCH";
+    uint32_t limit=staged_profile.max_rpm;
+    if (rpm< -(int32_t)limit || rpm>(int32_t)limit)
+        return "PROFILE_SPEED_RANGE";
     if (hold_ms<MOTOR_PROFILE_MIN_HOLD_MS ||
         hold_ms>MOTOR_PROFILE_MAX_TOTAL_MS-staged_profile.total_ms) return "PROFILE_TIME_RANGE";
     staged_profile.steps[index].rpm=(int16_t)rpm;
@@ -2283,12 +2318,15 @@ void motor_service_profile_status(unsigned *count, uint32_t *total_ms)
  * replaces the fixed one for this run only. */
 const char *motor_service_mode_prepare_profile(const MotorSettling *settling, unsigned count)
 {
+    if (staged_profile.node && staged_profile.node!=test.obs.node)
+        return "PROFILE_NODE_MISMATCH";
     if (!count || count!=staged_profile.count) return "PROFILE_COUNT";
     if (staged_profile.steps[count-1].rpm) return "PROFILE_END_NOT_ZERO";
-    if (test.obs.node<4 || test.obs.node>6)
-        for (unsigned i=0;i<count;++i)
-            if (distance(staged_profile.steps[i].rpm,0)>MOTOR_PROFILE_COMMON_RPM)
-                return "PROFILE_NODE_SPEED";
+    if (!staged_profile.node || !staged_profile.max_rpm)
+        return "PROFILE_CONFIG_REQUIRED";
+    for (unsigned i=0;i<count;++i)
+        if (distance(staged_profile.steps[i].rpm,0)>staged_profile.max_rpm)
+            return "PROFILE_SPEED_RANGE";
     const char *e=motor_service_mode_prepare(3,settling);
     if (e) return e;
     if (test.reference< -(INT32_MAX/2) || test.reference>INT32_MAX/2) {
@@ -2362,6 +2400,10 @@ const char *motor_service_mode_stop(void)
 }
 const char *motor_service_mode_end(void)
 {
+    staged_profile.count=0;
+    staged_profile.total_ms=0;
+    staged_profile.node=0;
+    staged_profile.max_rpm=0;
     if (test.status.state==MODE_RUNNING || test.status.state==MODE_STOPPING) {
         test.end_after_stop=true;
         motor_service_mode_stop();

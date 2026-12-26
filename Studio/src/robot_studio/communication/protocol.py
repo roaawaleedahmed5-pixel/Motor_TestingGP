@@ -272,9 +272,8 @@ class SettlingSettings:
 
 
 PROFILE_MAX_STEPS = 32
-PROFILE_MAX_RPM = 166           # rated speed of the M6030G9B (J4, J5, J6), with capability MODE3_SPEED166
+PROFILE_MAX_RPM = 3000  # AVATAR CANopen 0x60FF protocol range
 PROFILE_COMMON_RPM = 50         # every other joint, and older firmware
-PROFILE_FAST_NODES = (4, 5, 6)
 PROFILE_MIN_HOLD_MS = 200
 PROFILE_MAX_TOTAL_MS = 60_000
 
@@ -305,15 +304,48 @@ class VelocityProfile:
         return steps
 
 
-def profile_command(request_id, index=None, rpm=None, hold_ms=None):
-    """PROFILE_CLEAR when index is None, otherwise one PROFILE_STEP."""
+def profile_command(
+    request_id,
+    index=None,
+    rpm=None,
+    hold_ms=None,
+    *,
+    node=None,
+    max_rpm=None,
+):
+    """Encode profile configuration or an individual velocity step."""
+
     if index is None:
-        return _command("PROFILE_CLEAR", request_id)
-    if (type(index) is not int or not 0 <= index < PROFILE_MAX_STEPS or type(rpm) is not int or
-            abs(rpm) > PROFILE_MAX_RPM or type(hold_ms) is not int or
-            not PROFILE_MIN_HOLD_MS <= hold_ms <= PROFILE_MAX_TOTAL_MS):
+        if node is None and max_rpm is None:
+            return _command("PROFILE_CLEAR", request_id)
+
+        if (
+            type(node) is not int
+            or not 1 <= node <= 126
+            or type(max_rpm) is not int
+            or not 1 <= max_rpm <= PROFILE_MAX_RPM
+        ):
+            raise ProtocolError("Invalid motor profile configuration")
+
+        return (
+            f"{_command('PROFILE_CLEAR', request_id)},"
+            f"{node},{max_rpm}"
+        )
+
+    if (
+        type(index) is not int
+        or not 0 <= index < PROFILE_MAX_STEPS
+        or type(rpm) is not int
+        or abs(rpm) > PROFILE_MAX_RPM
+        or type(hold_ms) is not int
+        or not PROFILE_MIN_HOLD_MS <= hold_ms <= PROFILE_MAX_TOTAL_MS
+    ):
         raise ProtocolError("Invalid profile step")
-    return f"{_command('PROFILE_STEP', request_id)},{index},{rpm},{hold_ms}"
+
+    return (
+        f"{_command('PROFILE_STEP', request_id)},"
+        f"{index},{rpm},{hold_ms}"
+    )
 
 
 def parse_profile(line, request_id, expected_count):

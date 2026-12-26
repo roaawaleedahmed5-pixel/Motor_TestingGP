@@ -61,6 +61,14 @@ static unsigned profile_count, profile_prepared;
 static int32_t profile_last_rpm;
 static uint32_t profile_total;
 const char *motor_service_profile_clear(void) { profile_count=0; profile_total=0; return NULL; }
+const char *motor_service_profile_configure(uint8_t node,uint32_t max_rpm)
+{
+    if (!node || node>126) return "PROFILE_NODE_MISMATCH";
+    if (!max_rpm || max_rpm>MOTOR_CANOPEN_MAX_RPM)
+        return "PROFILE_SPEED_RANGE";
+    return motor_service_profile_clear();
+}
+
 const char *motor_service_profile_step(unsigned index,int32_t rpm,uint32_t hold_ms)
 {
     if (index!=profile_count) return "PROFILE_INDEX";

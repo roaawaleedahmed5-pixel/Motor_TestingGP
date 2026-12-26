@@ -172,7 +172,7 @@ class ModeTestingView(QWidget):
     def prepare_args(self):
         mode = self.mode.currentData()
         if mode == 3 and self.custom_profile is not None:
-            return (mode, self.settling_settings(), self.custom_profile)
+            return (mode, self.settling_settings(), self.custom_profile, self._node)
         if mode in (1, 3):
             return (mode, self.settling_settings())
         return (mode,)
