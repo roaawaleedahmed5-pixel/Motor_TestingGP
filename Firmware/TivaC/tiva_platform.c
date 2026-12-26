@@ -325,9 +325,22 @@ static bool poll_status(bool *tx_seen)
     return !transport_fault;
 }
 
+static int64_t rx_poll_previous_us;
+static int64_t rx_poll_max_gap_us;
+
 static void drain_hw_rx(void)
 {
-    if (!can_ready) return;
+    if (!can_ready) {
+        rx_poll_previous_us = 0;
+        return;
+    }
+    int64_t poll_us = tiva_now_us();
+    if (rx_poll_previous_us && poll_us >= rx_poll_previous_us) {
+        int64_t gap = poll_us - rx_poll_previous_us;
+        if (gap > rx_poll_max_gap_us)
+            rx_poll_max_gap_us = gap;
+    }
+    rx_poll_previous_us = poll_us;
     for (unsigned pass = 0; pass < RX_FIFO_COUNT * 2U; ++pass) {
         uint32_t pending = C(NWDA1) & RX_FIFO_MASK;
         if (!pending) break;
@@ -638,7 +651,11 @@ static void tiva_capture_can_evidence(MotorCanEvidence *e)
     *e=(MotorCanEvidence){.tx_attempts=tx_attempts,.tx_ok=tx_successes,.rx_frames=rx_frames,
         .ack=lec_cnt[3],.bit1=lec_cnt[4],.bit0=lec_cnt[5],.stuff=lec_cnt[1],.form=lec_cnt[2],.crc=lec_cnt[6],
         .sts=last_sts,.err=last_err,.rx_queued=rx_count,.rx_high_water=rx_high_water,
-        .last_rx_id=last_rx_id,.last_rx_us=last_rx_us,.fault=transport_fault,.rx_overrun=rx_overrun};
+        .last_rx_id=last_rx_id,.last_rx_us=last_rx_us,
+        .rx_poll_max_gap_us=rx_poll_max_gap_us,
+        .fault=transport_fault,.rx_overrun=rx_overrun};
+    rx_poll_max_gap_us = 0;
+    rx_poll_previous_us = 0;
 }
 
 static void tiva_report_transport(void)

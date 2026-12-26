@@ -403,6 +403,8 @@ static void sync_finish(const char *reason,bool stopped)
         }
         if(reason && platform.capture_can_evidence) {
             const MotorCanEvidence *b=&sync_run.cycle_can,*f=&fault_can;
+            printf("SYNC_RX_POLL,max_gap_us=%lld\n",
+                (long long)f->rx_poll_max_gap_us);
             printf("SYNC_CAN_AT_FAULT,sts=%02lX,err=%04lX,tec=%lu,rec=%lu,fault=%u,rx_overrun=%u,rx_queued=%lu,rx_high_water=%lu,last_rx_id=%03lX,last_rx_us=%lld\n",
                 (unsigned long)f->sts,(unsigned long)f->err,(unsigned long)(f->err&255U),
                 (unsigned long)((f->err>>8)&127U),(unsigned)f->fault,(unsigned)f->rx_overrun,

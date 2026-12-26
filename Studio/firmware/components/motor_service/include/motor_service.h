@@ -10,6 +10,7 @@ typedef struct {
     uint32_t tx_attempts, tx_ok, rx_frames, ack, bit1, bit0, stuff, form, crc;
     uint32_t sts, err, rx_queued, rx_high_water, last_rx_id;
     int64_t last_rx_us;
+    int64_t rx_poll_max_gap_us;
     bool fault, rx_overrun;
 } MotorCanEvidence;
 
