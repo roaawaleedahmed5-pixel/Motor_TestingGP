@@ -200,6 +200,7 @@ The team asked for the J1 to J3 settings, from commit 1cbfc95 on `fix/motor-init
 - Studio names the supply of the detected joint and warns when another one is chosen. The operator still chooses it, and the firmware still compares the choice with the measured voltage.
 - **Gear of J1 to J3: 101:1.** The team confirmed the 100L versions on 2026-12-26, which agrees with the bench records of December (M8010BE17B100L, M8025BE25B100L). Studio used 81 before, so output angles and speeds of J1 to J3 exported until then are 25 % too high; the original CSV files hold motor-side values and are correct. The M8010 and M8025 files of the MATLAB repository still have 81. Not yet checked by counting turns at the output.
 - Labels of the three M6030G9B (photos, 2026-12-26): 100 W, 24 to 36 V, 4.4 A, 166 rpm, 9 N m, 32768 p. The datasheet has 3.5 A and 5.4 N m; 100 W at 166 rpm is 5.8 N m, so 9 N m is not continuous at that speed.
+- Flashed 2026-12-26 15:50, SHA256 50488E38..., verified at 50 kHz after a failed attempt at 100 kHz. The Tiva reports `JOINT_LIMITS1` and `REG_SCAN1`. No motion yet with this image.
 - Checked by simulation only: 1500 with full reversal on nodes 1 and 3, 1000 on node 2, 1001 refused, other nodes refused above 50.
 
 ## Current reading at high speed (2026-12-26)
