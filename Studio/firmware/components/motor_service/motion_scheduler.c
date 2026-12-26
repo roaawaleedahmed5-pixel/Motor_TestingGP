@@ -32,20 +32,20 @@ const char *motion_scheduler_preflight(const MotionClock *c,
             return "MOTION_TIMER";
         int64_t late=c->now_us()-release;
         if (late>r->max_release_us) r->max_release_us=late;
-        if (late>250) ++r->release_over;
+        if (late>MOTION_RELEASE_LATE_US) ++r->release_over;
         const char *e=c->service(c->context);
         if (e) return e;
         int32_t q=motion_profile_offset(p,k);
         if (q<r->min_offset) r->min_offset=q;
         if (q>r->max_offset) r->max_offset=q;
-        int64_t slot=release+1400;
+        int64_t slot=release+MOTION_SYNC_SLOT_US;
         if (c->now_us()>=slot) ++r->service_over;
         if (!c->wait_until(slot-250)) return "MOTION_TIMER";
         while(c->now_us()<slot) {} // Same short final phase wait as regression.
         int64_t t=c->now_us();
         late=t-slot;
         if(late>r->max_slot_late_us) r->max_slot_late_us=late;
-        if(late>100) ++r->slot_over;
+        if(late>MOTION_SYNC_LATE_US) ++r->slot_over;
         if(previous) {
             int64_t d=t-previous-MOTION_CYCLE_US;
             if(d<0) d=-d;

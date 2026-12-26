@@ -11,6 +11,7 @@
 #include <limits.h>
 #include "motion_scheduler.h"
 #include "motion_stream.h"
+#include "sync_service.h"
 #include <stdatomic.h>
 #include <string.h>
 #include <stdbool.h>
@@ -38,7 +39,7 @@ typedef struct {
 /* CAN ownership is unchanged. All session work runs on the CAN owner. */
 enum { MODE_OFF, MODE_READY, MODE_PREPARED, MODE_RUNNING, MODE_STOPPING,
        MODE_COMPLETE, MODE_FAULT, MODE_STOPPED };
-static struct {
+typedef struct {
     MotorModeStatus status;
     Observation obs;
     MotorInitSettings settings;
@@ -60,7 +61,31 @@ static struct {
     int64_t step_start;
     int32_t speed_base; /* highest speed still allowed while changing step */
     struct { int16_t rpm; uint16_t hold_ms; } profile[MOTOR_PROFILE_MAX_STEPS];
-} test;
+} MotorTest;
+static MotorTest single_test;
+static MotorTest *current_test=&single_test;
+#define test (*current_test)
+/* Group owns the same executor contexts, one per selected drive. */
+static struct {
+    MotorTest axes[MOTOR_BUS_MAX_NODES];
+    int32_t offsets[MOTOR_BUS_MAX_NODES];
+    StudioSyncGroup stream;
+    unsigned count, index;
+    uint32_t duration, total;
+    uint8_t state;
+    bool active, heartbeat, preflight_done, cleanup, arming;
+    bool disabled[MOTOR_BUS_MAX_NODES];
+    int64_t disabled_at[MOTOR_BUS_MAX_NODES];
+    unsigned prepared;
+    int64_t lease, heartbeat_due, release;
+    const char *reason, *peer_error;
+    MotionReleaseTiming timing;
+} sync_run;
+static void sync_tick(void);
+static const char *sync_heartbeat(void);
+static bool sync_selected(uint8_t node);
+static const char *sync_observe_other(const CanFrame *f);
+static void sync_signal_stop(void);
 /* Table being loaded by the host. Never read by a running test. */
 static struct {
     unsigned count;
@@ -271,7 +296,7 @@ static void peer_observe(const CanFrame *f)
         }
         /* An idle motor follows the controller heartbeat between states 4 and 5
          * when a session starts or ends. During motion it must not change. */
-        if (test.armed && nmt != bus.nodes[i].nmt) peer_fault("PEER_STATE_CHANGED");
+        if ((test.armed || (sync_run.active && sync_run.state==MODE_RUNNING)) && nmt != bus.nodes[i].nmt) peer_fault("PEER_STATE_CHANGED");
         bus.nodes[i].nmt = nmt;
         bus.nodes[i].last = now();
     } else if (base == 0x180U && f->dlc == 6 && (f->data[4] & 0x3fU) == 0x37U)
@@ -283,13 +308,16 @@ static const char *peer_check(void)
     if (!bus.selected) return NULL;
     if (bus.fault) return bus.fault;
     for (unsigned i = 0; i < bus.count; ++i)
-        if (bus.nodes[i].node != bus.selected && now() - bus.nodes[i].last > 1500000)
+        if (bus.nodes[i].node != bus.selected && !sync_selected(bus.nodes[i].node) && now() - bus.nodes[i].last > 1500000)
             return "PEER_HEARTBEAT_LOST";
     return NULL;
 }
 
 static const char *observe(Observation *o, const CanFrame *f)
 {
+    if (sync_run.active && o==&test.obs &&
+        (f->id & 0x7fU)!=o->node && sync_selected(f->id & 0x7fU))
+        return sync_observe_other(f);
     if (peer_frame(f)) { peer_observe(f); return NULL; }
     track_configuration(f);
     uint8_t node = (uint8_t)(f->id & 0x7FU);
@@ -336,6 +364,7 @@ bool motor_service_init(const MotorServicePlatform *dependencies)
 void motor_service_idle(void)
 {
     if (!initialized) return;
+    if (sync_run.active) { sync_tick(); return; }
     if (test.heartbeat) { mode_tick(); return; }
     if (aq.open) { aq_poll(); return; }
     // No SDO request is outstanding here. Stale/foreign SDO traffic is a fault.
@@ -581,6 +610,9 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
         !(index == 0x6040 && *value == 0) &&
         (atomic_load(&stop_requested) || now() > test.lease))
         return "MODE_STOP_REQUESTED";
+    if(sync_run.active && sync_run.arming && !sync_run.cleanup && mode_write &&
+        !(index==0x6040 && *value==0) && (sync_run.peer_error || peer_check()))
+        return "SYNC_PEER_FAULT";
     bool built = !write ? canopen_sdo_build_read(o->request_node, index, sub, &request) :
         width == 1 ? canopen_sdo_build_write_u8(o->request_node, index, sub,
                                               (uint8_t)*value, &request) :
@@ -1643,7 +1675,7 @@ const char *motor_service_save_node(uint8_t expected, MotorDetection *result)
  * not an arbitrary total count of otherwise-qualified ACK faults. */
 static bool open_isolated_recovery(Observation *o,int64_t window_us)
 {
-    o->init_recovery_scope = !test.heartbeat && !test.armed &&
+    o->init_recovery_scope = (!sync_run.active || !sync_run.heartbeat) && !test.heartbeat && !test.armed &&
         !test.m7_configured && !test.m7.pending && !configuration.phase &&
         !lock_reason && !sdo_uncertain &&
         test.status.state!=MODE_RUNNING && test.status.state!=MODE_STOPPING;
@@ -1660,7 +1692,7 @@ static void close_isolated_recovery(Observation *o,const char *e)
 }
 static bool init_recovery_scope(const Observation *o)
 {
-    return o->init_recovery_scope &&
+    return o->init_recovery_scope && (!sync_run.active || !sync_run.heartbeat) &&
         platform.recover_isolated_sdo && !test.heartbeat && !test.armed &&
         !test.m7_configured && !test.m7.pending && !configuration.phase &&
         !o->preop_pending && !o->start_pending && !o->recovery_pending &&
@@ -1889,7 +1921,10 @@ const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *
     Observation local = {0};
     Observation *o = &local;
     const char *e;
-    if (test.heartbeat) {
+    if (sync_run.active) {
+        o = &test.obs;
+        if ((e=drain(o,true))) return e;
+    } else if (test.heartbeat) {
         o = &test.obs;
         if ((e = drain(o, true))) { test.heartbeat=false; test.status.state=MODE_FAULT; test.status.reason=e; return e; }
     } else if ((e = discover(o))) return e;
@@ -1951,6 +1986,7 @@ const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *
  * session. Never automatically restore it after a fault. */
 static const char *mode_heartbeat(void)
 {
+    if (sync_run.active) return sync_heartbeat();
     if (!test.heartbeat) return NULL;
     if (lock_reason || !platform.transport_clean()) return lock("MODE_TRANSPORT");
     if (now() < test.heartbeat_due) return NULL;
@@ -2400,6 +2436,7 @@ const char *motor_service_mode_stop(void)
 }
 const char *motor_service_mode_end(void)
 {
+    if(sync_run.active) { sync_signal_stop(); return "MODE_STOPPING"; }
     staged_profile.count=0;
     staged_profile.total_ms=0;
     staged_profile.node=0;
@@ -2875,7 +2912,10 @@ static const char *mode7_prepare(void)
     const char *e;
     test.status.state=MODE_READY;
     if(test.m7_configured && (e=mode7_restore())) { mode_fault(e); return e; }
-    if((e=mode7_preflight())) return e;
+    if(!sync_run.active || !sync_run.preflight_done) {
+        if((e=mode7_preflight())) return e;
+        if(sync_run.active) sync_run.preflight_done=true;
+    }
     test.status.mode=7;
     test.m7=(MotionStream){0};
     test.m7_disable_attempted=false;
@@ -2883,7 +2923,7 @@ static const char *mode7_prepare(void)
         mode_fault(e); return e;
     }
     test.reference=signed32(test.status.position);
-    if(test.reference<INT32_MIN+24576 || test.reference>INT32_MAX-24576)
+    if(test.reference<INT32_MIN+MOTION_TRAVEL_COUNTS || test.reference>INT32_MAX-MOTION_TRAVEL_COUNTS)
         return "POSITION_RANGE";
     uint32_t type=0;
     if((e=mode_read(0x1403,2,1,&type))) { mode_fault(e); return e; }
@@ -3040,7 +3080,7 @@ static const char *mode7_observe(void *ctx,const CanFrame *f,int64_t t)
         if(f->dlc!=8) return "MOTION_TPDO3_LENGTH";
         uint32_t raw=mode7_le32(f->data+4);
         int32_t speed=raw<=65535?signed16(raw):signed32(raw);
-        if(distance(speed,0)>600) return "MOTION_SPEED_LIMIT";
+        if(distance(speed,0)>MOTION_MAX_RAW_VELOCITY) return "MOTION_SPEED_LIMIT";
         test.status.velocity=(uint16_t)speed;
         mode_observation.velocity=speed;
         mode_observation.velocity_us=t;
@@ -3054,7 +3094,7 @@ static const char *mode7_observe(void *ctx,const CanFrame *f,int64_t t)
                 signed32(mode7_le32(f->data)),speed,test.reference);
         }
     } else return "MOTION_UNEXPECTED_RX";
-    return distance(signed32(mode7_le32(f->data)),test.reference)<=24576?NULL:"MOTION_TRAVEL";
+    return distance(signed32(mode7_le32(f->data)),test.reference)<=MOTION_TRAVEL_COUNTS?NULL:"MOTION_TRAVEL";
 }
 static const char *mode7_heartbeat(void *ctx,int64_t deadline)
 {
@@ -3121,7 +3161,7 @@ static const char *mode7_quiesce(bool stopped)
     m7_terminal.capture_post=true;
     mode7_record_post(0,false); /* Next sample obtains current via existing SDO. */
     int32_t anchor=stopped?signed32(test.status.position):test.reference;
-    if(distance(anchor,test.reference)>24576) {
+    if(distance(anchor,test.reference)>MOTION_TRAVEL_COUNTS) {
         m7_terminal.capture_post=false;
         return "MODE7_TRAVEL";
     }
@@ -3272,12 +3312,32 @@ static void mode7_abort(const char *reason)
 }
 bool motor_service_realtime(void)
 {
-    return test.status.mode==7 && test.status.state==MODE_RUNNING && test.stage==2;
+    return (sync_run.active && sync_run.state==MODE_RUNNING && !sync_run.arming) ||
+        (test.status.mode==7 && test.status.state==MODE_RUNNING && test.stage==2);
 }
 void motor_service_note_dispatch(int64_t elapsed_us)
 {
     if(test.status.mode==7 && elapsed_us>test.m7.max_dispatch_us)
         test.m7.max_dispatch_us=elapsed_us;
+}
+/* Shared axis arming sequence, unchanged from the single-axis Mode 7 path. */
+static const char *mode7_arm_axis(void)
+{
+    const char *e;
+    if((e=mode_disabled()) || (e=mode_common()) || (e=mode7_mapping(1)) ||
+        (e=mode_eq(0x6060,0,1,7)) || (e=mode_eq(0x261c,0,2,0)) ||
+        (e=mode_eq(0x607a,0,4,(uint32_t)test.reference)) ||
+        (e=mode_eq(0x60ff,0,4,0)) || (e=mode7_stationary(test.reference,false)))
+        return e;
+    if(atomic_load(&stop_requested) || now()>test.lease) return "MODE_STOP_REQUESTED";
+    test.armed=true;
+    if((e=mode_wr(0x6040,2,6)) || (e=mode_eq(0x6041,0,2,0x0434)) ||
+        (e=mode7_stationary(test.reference,false)) ||
+        (e=mode_wr(0x6040,2,7)) || (e=mode7_stationary(test.reference,true)) ||
+        (e=mode_wr(0x6040,2,15)) || (e=mode7_stationary(test.reference,true)) ||
+        (e=mode_eq(0x607a,0,4,(uint32_t)test.reference)) ||
+        (e=mode_eq(0x261c,0,2,0)) || (e=drain(&test.obs,true))) return e;
+    return NULL;
 }
 static void mode7_tick(void)
 {
@@ -3290,26 +3350,12 @@ static void mode7_tick(void)
         return;
     }
     if(test.stage==0) {
-        if((e=mode_disabled()) || (e=mode_common()) || (e=mode7_mapping(1)) ||
-            (e=mode_eq(0x6060,0,1,7)) || (e=mode_eq(0x261c,0,2,0)) ||
-            (e=mode_eq(0x607a,0,4,(uint32_t)test.reference)) ||
-            (e=mode_eq(0x60ff,0,4,0)) || (e=mode7_stationary(test.reference,false))) {
-            mode7_abort(e); return;
-        }
-        if(atomic_load(&stop_requested) || now()>test.lease) {
-            if(now()>test.lease) test.end_after_stop=true;
-            motor_service_mode_stop(); return;
-        }
-        test.armed=true;
-        if((e=mode_wr(0x6040,2,6)) || (e=mode_eq(0x6041,0,2,0x0434)) ||
-            (e=mode7_stationary(test.reference,false)) ||
-            (e=mode_wr(0x6040,2,7)) || (e=mode7_stationary(test.reference,true)) ||
-            (e=mode_wr(0x6040,2,15)) || (e=mode7_stationary(test.reference,true))) {
-            mode7_abort(e); return;
-        }
-        if((e=mode_eq(0x607a,0,4,(uint32_t)test.reference)) ||
-            (e=mode_eq(0x261c,0,2,0)) || (e=drain(&test.obs,true))) {
-            mode7_abort(e); return;
+        if((e=mode7_arm_axis())) {
+            if(!strcmp(e,"MODE_STOP_REQUESTED")) {
+                if(now()>test.lease) test.end_after_stop=true;
+                motor_service_mode_stop();
+            } else mode7_abort(e);
+            return;
         }
         motion_stream_begin(&test.m7,test.reference,now());
         m7_transport.started=true;
@@ -3340,3 +3386,6 @@ static void mode7_tick(void)
         if((e=mode7_finish(false))) mode7_abort(e);
     }
 }
+
+/* Group orchestration shares the private lifecycle and single CAN owner. */
+#include "motor_sync_executor.inc"

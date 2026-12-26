@@ -79,6 +79,9 @@ class MainWindow(QMainWindow):
         self.sync_view = SyncTestingView()
         self.tabs.addTab(self.sync_view, "Sync Testing")
         self.sync_view.scan_requested.connect(lambda: self._start("sync_scan"))
+        self.sync_view.prepare_requested.connect(self._sync_prepare)
+        self.sync_view.start_requested.connect(lambda: self._start("sync_start"))
+        self.sync_view.stop_requested.connect(lambda: self._start("sync_stop"))
         self.log = ActivityLogView()
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.addWidget(self.tabs)
@@ -103,11 +106,12 @@ class MainWindow(QMainWindow):
         self.worker.experiment_observation.connect(self.experiments.observe)
         self.experiments_view.clear_token.connect(self._clear_capture_token)
         self.experiments_view.setup_copied.connect(self._show_copied_setup)
-        self.stop_button.clicked.connect(self.mode_view.stop_button.click)
+        self.stop_button.clicked.connect(lambda: self.sync_view.stop.click() if self.sync_view.active else self.mode_view.stop_button.click())
         self.worker.completed.connect(self._completed)
         self.worker.failed.connect(self._failed)
         self.worker.log.connect(self.log.capture)
         self.worker.mode_status.connect(self._mode_status)
+        self.worker.sync_status.connect(self._sync_status)
         self.worker.bus_nodes.connect(self.simple_view.set_motors)
         self.worker.bus_nodes.connect(self.sync_view.set_motors)
         self.thread.started.connect(self.worker.start_monitor)
@@ -180,10 +184,11 @@ class MainWindow(QMainWindow):
 
     def _controls(self):
         capturing = self.acquisition_view.running
+        group_active = self.sync_view.active
         self.acquisition_view.set_context(self.ports.currentText(), self._connected or self._busy)
         self.ports.setEnabled(not self._connected and not self._busy and not capturing)
         self.refresh.setEnabled(not self._connected and not self._busy and not capturing)
-        moving = self._motion_state in (3,4)
+        moving = self._motion_state in (3,4) or group_active
         self.connect_button.setEnabled(not self._busy and not moving and not capturing and (
             self._connected or self.ports.count() > 0))
         self.connect_button.setText("Disconnect" if self._connected else "Connect")
@@ -197,15 +202,33 @@ class MainWindow(QMainWindow):
         self.view.apply_button.setEnabled(bool(edit and self.view.new_node.value() != self._result.configured_node))
         self.view.save_button.setEnabled(bool(ready and self._result.phase == 1))
         self.mode_view.set_context(self._mode_node,
-                                   self._connected and not self._busy)
-        self.experiments_view.set_context(self._mode_node, self._connected, self._busy,
+                                   self._connected and not self._busy and not group_active)
+        self.experiments_view.set_context(self._mode_node, self._connected, self._busy or group_active,
                                           self._motion_state, self._capabilities)
-        self.stop_button.setEnabled(self.mode_view.stop_button.isEnabled())
-        self.sync_view.set_context(self._connected, not self._busy and not capturing
-                                   and self._motion_state == 0 and "BUS_SCAN1" in self._capabilities)
+        self.sync_view.set_context(self._connected, not capturing
+                                   and self._motion_state == 0 and "BUS_SCAN1" in self._capabilities,
+                                   "SYNC_GROUP1" in self._capabilities, self._busy)
+        self.stop_button.setEnabled(self.sync_view.stop.isEnabled() if group_active else self.mode_view.stop_button.isEnabled())
+        self.tabs.setTabEnabled(self.tabs.indexOf(self.acquisition_view), not group_active)
         self.simple_view.capabilities = self._capabilities
-        self.simple_view.set_context(self._mode_node, self._connected, self._busy,
+        self.simple_view.set_context(self._mode_node, self._connected, self._busy or group_active,
                                      self._motion_state, self._last_mode, self._problem)
+
+    def _sync_status(self, result):
+        self.sync_view.show_status(result)
+        self.status.setText(self.sync_view.status.text())
+        self._controls()
+
+    def _sync_prepare(self, profile):
+        if not self.sync_view.prepare.isEnabled():
+            return
+        # Same pending-demand attestation as existing Initialize, once for the group.
+        if self._confirm("Initialize selected motors",
+                         "Confirm each selected motor matches its configured supply, is secured, "
+                         "has known entry and independently qualified pending-demand clearance, "
+                         "with independent torque isolation and a sole CAN controller. "
+                         "Apply temporary common configuration and prepare Mode 7?"):
+            self._start("sync_prepare", (profile, self.mode_view.settings(), True))
 
     def _detect(self):
         node = self.simple_view.chosen_motor()
@@ -337,6 +360,8 @@ class MainWindow(QMainWindow):
     def _start(self, action, args=()):
         if self._busy:
             return
+        if self.sync_view.active and action not in ("sync_start", "sync_stop"):
+            return
         if action == "sync_scan" and not self.sync_view.scan.isEnabled():
             return
         if action == "mode_prepare" and not self.mode_view.prepare_button.isEnabled():
@@ -376,6 +401,8 @@ class MainWindow(QMainWindow):
             self.mode_view.clear()
         self.status.setText({"connect": "Connecting...", "disconnect": "Disconnecting...",
                              "detect": "Detecting motor...", "sync_scan": "Scanning motors...",
+                             "sync_prepare": "Preparing motor group...", "sync_start": "Starting group...",
+                             "sync_stop": "Stopping motor group...",
                              "recover_can": "Recovering CAN...",
                              "fault_disable": "Verifying fault disable...",
                              "apply_node": "Applying address...", "save_node": "Saving parameters...",
@@ -419,6 +446,9 @@ class MainWindow(QMainWindow):
             self.simple_view.set_motors(result)
             self.sync_view.set_motors(result)
             self.status.setText(f"Scan complete: {len(result)} motor(s)")
+        elif action in ("sync_prepare", "sync_start", "sync_stop"):
+            self.sync_view.show_status(result)
+            self.status.setText(self.sync_view.status.text())
         elif action == "recover_can":
             self.status.setText("CAN transport qualified; motor lock may remain; detect separately")
         elif action == "fault_disable":
@@ -478,6 +508,8 @@ class MainWindow(QMainWindow):
         self._busy = False
         self._connected = connected
         self._problem = message
+        if action.startswith("sync_"):
+            self.sync_view.status.setText("Error: " + message)
         if action == "sync_scan":
             self.sync_view.set_motors(())
             self.simple_view.set_motors(())
@@ -508,7 +540,7 @@ class MainWindow(QMainWindow):
             self.status.setText("A capture is running; wait for it to finish before closing.")
             event.ignore()
             return
-        if self._busy or self._motion_state in (3,4):
+        if self._busy or self._motion_state in (3,4) or self.sync_view.active:
             self.status.setText("Operation in progress; stop the motor before closing.")
             event.ignore()
             return

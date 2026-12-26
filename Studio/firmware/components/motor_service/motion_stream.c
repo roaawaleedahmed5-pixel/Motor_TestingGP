@@ -28,7 +28,7 @@ static const char *drain(MotionStream *s,const MotionStreamIo *io)
                 !avatar_m_parse_tpdo4(io->node,&f,&fb)) return "MOTION_TPDO_CORRELATION";
             if(fb.statusword!=0x0037 && fb.statusword!=0x0437)
                 return "MOTION_TPDO_STATUS";
-            if(gap(fb.actual_position,s->reference)>24576) return "MOTION_TRAVEL";
+            if(gap(fb.actual_position,s->reference)>MOTION_TRAVEL_COUNTS) return "MOTION_TRAVEL";
             s->actual=fb.actual_position; s->statusword=fb.statusword;
             s->reply_us=t; s->seen=true;
         }
@@ -39,12 +39,12 @@ const char *motion_stream_cycle(MotionStream *s,const MotionStreamIo *io,const M
 {
     if(!s || !io || !motion_profile_valid(p) || s->pending ||
         s->cycles>=motion_profile_total_cycles(p)) return "MOTION_STREAM_STATE";
-    const int64_t release=s->release, slot=release+1400, end=release+MOTION_CYCLE_US;
+    const int64_t release=s->release, slot=release+MOTION_SYNC_SLOT_US, end=release+MOTION_CYCLE_US;
     if(!motion_wait_release(io->now_us,io->wait_until,release,&s->release_timing))
         return "MOTION_TIMER";
     int64_t late=io->now_us()-release;
     maximum(&s->max_release,late);
-    if(late>250) return "MOTION_RELEASE_DEADLINE";
+    if(late>MOTION_RELEASE_LATE_US) return "MOTION_RELEASE_DEADLINE";
     const char *e=drain(s,io);
     if(e) return e;
     if((e=io->heartbeat(io->context,slot))) return e;
@@ -65,19 +65,19 @@ const char *motion_stream_cycle(MotionStream *s,const MotionStreamIo *io,const M
     maximum(&s->max_reply,s->reply_us-s->rpdo_done);
     int64_t error=gap(s->actual,s->last_target);
     maximum(&s->peak_error,error);
-    if(error>2048) return "MOTION_TRACKING_LIMIT";
+    if(error>MOTION_TRACKING_COUNTS) return "MOTION_TRACKING_LIMIT";
     if(s->actual<s->min_position) s->min_position=s->actual;
     if(s->actual>s->max_position) s->max_position=s->actual;
     uint32_t k=s->cycles%motion_profile_block_cycles(p);
-    if((k<p->hold_ms/2 || k>=motion_profile_block_cycles(p)-100) &&
-        gap(s->actual,s->reference)>32) return "MOTION_HOLD_POSITION";
+    if((k<p->hold_ms/2 || k>=motion_profile_block_cycles(p)-MOTION_HOLD_FINAL_CYCLES) &&
+        gap(s->actual,s->reference)>MOTION_HOLD_COUNTS) return "MOTION_HOLD_POSITION";
     if(!io->wait_until(slot-250)) return "MOTION_TIMER";
     if((e=drain(s,io))) return e;
     while(io->now_us()<slot) {}
     if((e=io->guard(io->context))) return e;
     late=io->now_us()-slot;
     maximum(&s->max_slot_late,late);
-    if(late>100 || io->now_us()-s->reply_us>=MOTION_CYCLE_US) return "MOTION_SYNC_SLOT";
+    if(late>MOTION_SYNC_LATE_US || io->now_us()-s->reply_us>=MOTION_CYCLE_US) return "MOTION_SYNC_SLOT";
     avatar_m_build_sync(&f);
     int64_t done=0;
     if(io->send(&f,end,&done)!=CAN_BACKEND_OK) return "MOTION_SYNC_TX";
@@ -93,8 +93,8 @@ const char *motion_stream_cycle(MotionStream *s,const MotionStreamIo *io,const M
     maximum(&s->max_cycle_us,finished-release);
     if(finished>=end) return "MOTION_CYCLE_DEADLINE";
     if(s->cycles==motion_profile_total_cycles(p) &&
-        (s->min_position>s->reference-(int32_t)p->amplitude+2048 ||
-         s->max_position<s->reference+(int32_t)p->amplitude-2048))
+        (s->min_position>s->reference-(int32_t)p->amplitude+MOTION_TRACKING_COUNTS ||
+         s->max_position<s->reference+(int32_t)p->amplitude-MOTION_TRACKING_COUNTS))
         return "MOTION_TRAJECTORY_EVIDENCE";
     return NULL;
 }

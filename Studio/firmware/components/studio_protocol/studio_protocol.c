@@ -245,6 +245,70 @@ static bool decimal(const char **p, uint32_t *value)
     return true;
 }
 
+/* One bounded reply per request, including during the 2 ms group stream. */
+static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
+{
+    bool clear=len==10 && !memcmp(line,"SYNC_CLEAR",len);
+    bool add=len==8 && !memcmp(line,"SYNC_ADD",len);
+    bool prepare=len==12 && !memcmp(line,"SYNC_PREPARE",len);
+    bool start=len==10 && !memcmp(line,"SYNC_START",len);
+    bool stop=len==9 && !memcmp(line,"SYNC_STOP",len);
+    bool status=len==11 && !memcmp(line,"SYNC_STATUS",len);
+    if(!(clear || add || prepare || start || stop || status)) {
+        if(!motor_service_sync_active()) return false;
+        char reply[96];
+        snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",ERR,MODE_RUNNING",id);
+        if(motor_service_realtime()) {
+            if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
+        } else { puts(reply); fflush(stdout); }
+        return true;
+    }
+    const char *e=NULL;
+    uint32_t a=0;
+    if(clear || add || status) {
+        if(*p++!=',' || !decimal(&p,&a)) e="SYNC_ARGUMENT";
+    }
+    if(!e && add) {
+        uint32_t magnitude=0;
+        bool negative=false;
+        MotorInitSettings settings={0};
+        if(*p++!=',') e="SYNC_ARGUMENT";
+        else {
+            if(*p=='-') { negative=true; ++p; }
+            if(!decimal(&p,&magnitude) || magnitude>INT32_MAX || a<1 || a>126)
+                e="SYNC_ARGUMENT";
+        }
+        uint32_t *fields[]={&settings.nominal_voltage,&settings.producer,&settings.consumer_timeout,
+            &settings.current_limit,&settings.profile_velocity,&settings.profile_acceleration,
+            &settings.pending_clearance_confirmed};
+        for(unsigned i=0;!e && i<sizeof fields/sizeof fields[0];++i)
+            if(*p++!=',' || !decimal(&p,fields[i])) e="SYNC_ARGUMENT";
+        if(!e && (*p || settings.pending_clearance_confirmed>1)) e="SYNC_ARGUMENT";
+        if(!e) e=motor_service_sync_axis((uint8_t)a,negative?-(int32_t)magnitude:(int32_t)magnitude,&settings);
+    } else if(!e) {
+        if(*p) e="SYNC_ARGUMENT";
+        else if(clear) e=motor_service_sync_clear(a);
+        else if(prepare) e=motor_service_sync_prepare();
+        else if(start) e=motor_service_sync_start();
+        else if(stop) e=motor_service_sync_stop();
+        else if(status && a>=MOTOR_BUS_MAX_NODES) e="SYNC_ARGUMENT";
+    }
+    char reply[160];
+    if(e) snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",ERR,%s",id,e);
+    else {
+        MotorSyncStatus r={0};
+        motor_service_sync_status(status?a:0,&r);
+        snprintf(reply,sizeof reply,"STUDIO,3,%" PRIu32 ",SYNC_STATE,%u,%u,%u,%" PRIu32 ",%" PRIu32 ",%u,%" PRId32 ",%" PRId32 ",%u,%u,%u,%s",
+            id,(unsigned)r.state,r.count,r.prepared,r.cycles,r.total,(unsigned)r.node,
+            r.target,r.actual,(unsigned)r.statusword,(unsigned)r.feedback_valid,
+            (unsigned)r.disable_verified,r.reason);
+    }
+    if(motor_service_realtime()) {
+        if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
+    } else { puts(reply); fflush(stdout); }
+    return true;
+}
+
 void studio_dispatch(const char *line)
 {
     const char *comma = strchr(line, ',');
@@ -253,6 +317,7 @@ void studio_dispatch(const char *line)
     const char *p = comma + 1;
     uint32_t id = 0, a = 0, b = 0;
     if (!decimal(&p, &id) || !id) return;
+    if(sync_dispatch(line,len,id,p)) return;
     bool hello = len == 5 && !memcmp(line, "HELLO", len);
     bool detect = len == 6 && !memcmp(line, "DETECT", len);
     bool recover = len == 11 && !memcmp(line, "CAN_RECOVER", len);
@@ -443,6 +508,7 @@ void studio_dispatch(const char *line)
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_CONFIG_LIMIT1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",SYNC_GROUP1\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);
         fflush(stdout);
         return;

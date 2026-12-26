@@ -61,3 +61,51 @@ def test_sync_tab_preview():
     finally:
         view.close()
         app.processEvents()
+
+
+def test_sync_wire_and_per_motor_configuration():
+    from robot_studio.communication.protocol import MotorSettings, ProtocolError
+    from robot_studio.modules.sync_testing.service import SyncTestingService, parse_sync_status
+    from robot_studio.motor_config import MOTOR_CONFIG
+
+    sent = []
+    class MockConnection:
+        def request(self, command, parser, timeout):
+            sent.append(command(4294967295))
+
+    profile = SyncProfile((3, 4), (1000, -2000), 4000)
+    for request in SyncTestingService(MockConnection()).prepare_requests(profile, MotorSettings(), True):
+        request()
+    assert sent[0] == "SYNC_CLEAR,4294967295,4000"
+    assert sent[-1] == "SYNC_PREPARE,4294967295"
+    for node, offset, command in zip(profile.nodes, profile.offsets, sent[1:-1]):
+        assert command.startswith(f"SYNC_ADD,4294967295,{node},{offset},{MOTOR_CONFIG[node]['voltage']},")
+        assert len(command) < 64
+    result = parse_sync_status("STUDIO,3,9,SYNC_STATE,3,2,2,10,2800,4,-100,123,1079,1,0,NONE", 9)
+    assert result.target == -100 and result.actual == 123 and result.feedback_valid
+    with pytest.raises(ProtocolError):
+        parse_sync_status("STUDIO,3,9,SYNC_STATE,3,2,3,10,2800,4,-100,123,1079,1,0,NONE", 9)
+
+
+def test_live_group_controls():
+    qt = pytest.importorskip("PySide6.QtWidgets")
+    from robot_studio.modules.sync_testing.view import SyncTestingView
+    from robot_studio.modules.sync_testing.service import SyncStatus
+    app = qt.QApplication.instance() or qt.QApplication([])
+    view = SyncTestingView()
+    try:
+        view.set_context(True, True, live=True)
+        view.set_motors(((3, 5), (4, 5)))
+        assert view.prepare.isEnabled() and not view.start.isEnabled()
+        view.show_status(SyncStatus(2,2,2,0,2800,3,0,0,1044,False,True,"NONE"))
+        assert view.start.isEnabled() and view.stop.isEnabled()
+        assert not view.prepare.isEnabled() and not view.scan.isEnabled()
+        view.show_status(SyncStatus(3,2,2,100,2800,3,100,99,1079,True,False,"NONE"))
+        assert not view.start.isEnabled() and view.stop.isEnabled()
+        assert view.table.item(0,5).text()=="100" and view.table.item(0,6).text()=="99"
+        view.show_status(SyncStatus(7,2,2,101,2800,3,100,99,1044,True,True,"STOPPED"))
+        assert not view.stop.isEnabled() and view.prepare.isEnabled()
+        assert view.table.item(0,7).text()=="Disabled (verified)"
+    finally:
+        view.close()
+        app.processEvents()

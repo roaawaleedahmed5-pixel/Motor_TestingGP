@@ -274,5 +274,22 @@ int main(void)
     studio_dispatch("SELECT_NODE,33,5");
     studio_dispatch("SELECT_NODE,34");          /* malformed: no reply, no call */
     assert(selected_node==5);
+    studio_dispatch("SYNC_CLEAR,35,4000");
+    studio_dispatch("SYNC_ADD,36,4,-1000,24,1000,2000,3503,100,1000,1");
+    studio_dispatch("SYNC_STATUS,37,0");
     return 0;
 }
+
+/* Group protocol is exercised separately by the motor bus simulator. */
+bool motor_service_sync_active(void) { return false; }
+const char *motor_service_sync_clear(uint32_t d) { assert(d==4000); return NULL; }
+const char *motor_service_sync_axis(uint8_t n,int32_t o,const MotorInitSettings *s) {
+    assert(n==4 && o==-1000 && s->nominal_voltage==24 && s->producer==1000 &&
+        s->consumer_timeout==2000 && s->current_limit==3503 && s->profile_velocity==100 &&
+        s->profile_acceleration==1000 && s->pending_clearance_confirmed==1);
+    return NULL;
+}
+const char *motor_service_sync_prepare(void) { return NULL; }
+const char *motor_service_sync_start(void) { return NULL; }
+const char *motor_service_sync_stop(void) { return NULL; }
+void motor_service_sync_status(unsigned i,MotorSyncStatus *out) { (void)i; *out=(MotorSyncStatus){.reason="NONE"}; }

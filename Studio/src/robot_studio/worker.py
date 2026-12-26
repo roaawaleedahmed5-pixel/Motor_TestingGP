@@ -9,6 +9,7 @@ from .communication.protocol import (
 )
 from .modules.motor_testing.service import MotorService
 from .modules.mode_testing.service import ModeTestingService
+from .modules.sync_testing.service import SyncTestingService
 
 
 class Worker(QObject):
@@ -17,6 +18,7 @@ class Worker(QObject):
     log = Signal(str)
     mode_status = Signal(object)
     bus_nodes = Signal(object)
+    sync_status = Signal(object)
     experiment_observation = Signal(str, object, object, object)
 
     def __init__(self):
@@ -26,6 +28,11 @@ class Worker(QObject):
         self._observed_mode = None
         self._motor = MotorService(self._connection)
         self._modes = ModeTestingService(self._connection)
+        self._sync = SyncTestingService(self._connection)
+        self._sync_session = False
+        self._sync_phase = 0
+        self._sync_index = 0
+        self._sync_terminal = set()
         self._timer = None
         self._action = None
         self._mode_session = False
@@ -58,10 +65,14 @@ class Worker(QObject):
         queued, self._queued = self._queued, None
         if not isinstance(exc, DeviceError):
             self._mode_session = False
+            self._sync_session = False
             try:
                 self._connection.close()
             except Exception as close_error:
                 self.log.emit(str(close_error))
+        elif action == "sync_status":
+            self._sync_session = False
+            self._connection.close()
         elif action not in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
             self._mode_session = False
         self.failed.emit(queued[0] if queued else action, str(exc), self._connection.connected)
@@ -87,7 +98,23 @@ class Worker(QObject):
                     self._observed_mode = completion.value.mode
                 if self._observation_token is not None and action.startswith("mode_"):
                     self._observe("status", completion.value)
-                if action == "mode_status":
+                if action in ("sync_prepare", "sync_start", "sync_stop", "sync_status"):
+                    value = completion.value
+                    if action == "sync_prepare":
+                        self._sync_terminal.clear()
+                        self._sync_index = 0
+                    self._sync_phase = value.state
+                    self.sync_status.emit(value)
+                    if value.state in (1, 2, 3, 4):
+                        self._sync_session = True
+                    else:
+                        self._sync_terminal.add(value.node)
+                        self._sync_session = len(self._sync_terminal) < value.count
+                    if value.count:
+                        self._sync_index = (self._sync_index + 1) % value.count
+                    if action != "sync_status":
+                        self.completed.emit(action, value)
+                elif action == "mode_status":
                     self.mode_status.emit(completion.value)
                     self._mode_session = (completion.value.state not in (0, 6) or
                                           completion.value.reason=="RECOVERABLE_TIMING_FAULT")
@@ -106,6 +133,11 @@ class Worker(QObject):
                 if self._queued is not None:
                     queued, self._queued = self._queued, None
                     self.execute(*queued)
+            elif (self._sync_session and not self._connection.pending and
+                  self._action is None and time.monotonic() >= self._next_status):
+                self._next_status = time.monotonic() + 0.10
+                self._action = "sync_status"
+                self._sync.request("STATUS", self._sync_index, timeout=85 if self._sync_phase==1 else 5)
             elif (self._mode_session and not self._connection.pending and
                   self._action is None and time.monotonic() >= self._next_status):
                 self._next_status = time.monotonic() + 0.25
@@ -135,7 +167,7 @@ class Worker(QObject):
 
     @Slot(str, str, object)
     def execute(self, action, port, args):
-        if self._action == "mode_status" and self._queued is None:
+        if self._action in ("mode_status", "sync_status") and self._queued is None:
             self._queued = (action, port, args)
             return
         if self._action is not None or self._connection.pending:
@@ -143,8 +175,11 @@ class Worker(QObject):
             # operation. Do not silently leave its busy flag latched.
             self.failed.emit(action, "Another serial operation is pending", self._connection.connected)
             return
-        if action == "sync_scan" and self._mode_session:
+        if action.startswith("sync_") and self._mode_session:
             self.failed.emit(action, "End motor session before scanning", self._connection.connected)
+            return
+        if self._sync_session and action not in ("sync_start", "sync_stop"):
+            self.failed.emit(action, "Group session in progress", self._connection.connected)
             return
         self._action = action
         if action not in ("initialize_motor", "mode_prepare", "mode_start", "mode_stop", "mode_end", "disconnect"):
@@ -177,6 +212,14 @@ class Worker(QObject):
                 self._chain.pop(0)()
             elif action in ("mode_prepare", "mode_start", "mode_stop", "mode_end"):
                 self._modes.operation(action[5:].upper(), *args)
+            elif action in ("sync_prepare", "sync_start", "sync_stop"):
+                if "SYNC_GROUP1" not in self._connection.capabilities:
+                    raise DeviceError("SYNC_GROUP_UNSUPPORTED")
+                if action == "sync_prepare":
+                    self._chain = self._sync.prepare_requests(*args)
+                    self._chain.pop(0)()
+                else:
+                    self._sync.request("START" if action == "sync_start" else "STOP")
             elif action == "sync_scan":
                 if "BUS_SCAN1" not in self._connection.capabilities:
                     raise DeviceError("BUS_SCAN_UNSUPPORTED")

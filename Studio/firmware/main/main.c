@@ -64,7 +64,7 @@ static void serial_rx_task(void *unused)
             if (c == '\r' || c == '\n') {
                 if (length && !overflow && !atomic_load(&queue_fault)) {
                     command.text[length] = '\0';
-                    if (!strncmp(command.text,"MODE_STOP,",10)) motor_service_signal_stop();
+                    if (!strncmp(command.text,"MODE_STOP,",10) || !strncmp(command.text,"SYNC_STOP,",10)) motor_service_signal_stop();
                     if (xQueueSend(command_queue, &command, 0) != pdTRUE)
                         atomic_store(&queue_fault, true);
                 }

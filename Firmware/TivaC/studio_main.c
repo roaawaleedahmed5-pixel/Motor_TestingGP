@@ -41,7 +41,7 @@ static void poll_uart_ingress(void)
         if (c == '\r' || c == '\n') {
             if (rx_len && !rx_overflow && !queue_fault) {
                 rx_line[rx_len] = '\0';
-                if (!strncmp(rx_line, "MODE_STOP,", 10)) motor_service_signal_stop();
+                if (!strncmp(rx_line, "MODE_STOP,", 10) || !strncmp(rx_line, "SYNC_STOP,", 10)) motor_service_signal_stop();
                 if (cmd_count >= COMMAND_QUEUE_DEPTH) {
                     queue_fault = true;
                     if (aq_disable_trace) motor_service_signal_stop();

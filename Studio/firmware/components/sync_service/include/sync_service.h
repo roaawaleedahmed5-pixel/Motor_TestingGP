@@ -14,6 +14,9 @@ typedef struct {
     const CanBackendConfirmedCycle *transport;
     bool (*guard)(void *context);
     bool (*observe)(void *context, const CanFrame *frame, uint64_t rx_us);
+    /* Optional existing-executor checks on correlated feedback before SYNC. */
+    bool (*feedback)(void *context, unsigned axis, int32_t actual,
+                     uint16_t statusword, uint64_t rx_us);
 } StudioSyncIo;
 
 typedef struct {

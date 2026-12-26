@@ -57,7 +57,7 @@ int main(void)
     for (unsigned count=2; count<=6; count+=4) {
         StudioSyncGroup g;
         Bus b = {.now=100,.allowed=true};
-        StudioSyncIo io = {&b, &ops, guard, observe};
+        StudioSyncIo io = {.context=&b,.transport=&ops,.guard=guard,.observe=observe};
         assert(studio_sync_group_init(&g,nodes,refs,count));
         assert(!studio_sync_group_cycle(&g,&io,target,count,10000));
         assert(g.cycles==1 && b.count==count+1 && b.staged[count].id==0x080);
@@ -70,7 +70,7 @@ int main(void)
     for (unsigned fault=1;fault<=4;++fault) {
         StudioSyncGroup g;
         Bus b = {.now=100,.allowed=true,.fault=fault};
-        StudioSyncIo io = {&b,&ops,guard,observe};
+        StudioSyncIo io = {.context=&b,.transport=&ops,.guard=guard,.observe=observe};
         assert(studio_sync_group_init(&g,nodes,refs,2));
         assert(studio_sync_group_cycle(&g,&io,target,2,10000));
         assert(g.faulted && g.pending && !g.cycles);
@@ -82,14 +82,14 @@ int main(void)
     StudioSyncGroup g;
     {
         Bus b = {.now=100,.allowed=false};
-        StudioSyncIo io = {&b,&ops,guard,observe};
+        StudioSyncIo io = {.context=&b,.transport=&ops,.guard=guard,.observe=observe};
         assert(studio_sync_group_init(&g,nodes,refs,2));
         assert(studio_sync_group_cycle(&g,&io,target,2,10000));
         assert(g.faulted && !g.pending && b.count==0);
     }
     {
         Bus b = {.now=100,.allowed=true};
-        StudioSyncIo io = {&b,&ops,guard,observe};
+        StudioSyncIo io = {.context=&b,.transport=&ops,.guard=guard,.observe=observe};
         assert(studio_sync_group_init(&g,nodes,refs,2));
         assert(studio_sync_group_cycle(&g,&io,target,2,105));
         assert(g.faulted && !g.cycles);

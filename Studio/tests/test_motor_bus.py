@@ -11,7 +11,7 @@ ROOT = STUDIO.parent
 SOURCE = STUDIO / "tests/test_motor_bus.c"
 SCENARIOS = ("speed", "short_steps", "overspeed_slow", "overspeed_fast", "stop_fast", "other_joint", "scan",
              "scan_seven", "scan_conflict", "scan_single", "new_motor", "six_run", "peer_silent", "peer_enabled",
-             "peer_emergency", "peer_restart", "peer_stopped")
+             "peer_emergency", "peer_restart", "peer_stopped", "sync_run", "sync_stop", "sync_missing", "sync_six", "sync_peer", "sync_watchdog")
 
 
 @pytest.fixture(scope="module")
@@ -26,10 +26,10 @@ def simulator(tmp_path_factory):
                          capture_output=True).returncode
     canopen = ROOT / "CANComm/CANopen"
     avatar = ROOT / "ServoDrive/AvatarM"
-    includes = [STUDIO / "firmware/components/motor_service/include", ROOT / "CANComm", canopen, avatar,
+    includes = [STUDIO / "firmware/components/motor_service/include", ROOT / "CANComm", canopen, avatar, STUDIO / "firmware/components/sync_service/include",
                 ROOT / "ServoDrive/CiA402", *([STUDIO / "tests/host_compat"] if old else [])]
     sources = [SOURCE, *sorted((STUDIO / "firmware/components/motor_service").glob("*.c")),
-               *(canopen / f"canopen_{name}.c" for name in ("sdo", "nmt", "heartbeat")), avatar / "avatar_m_pdo.c"]
+               *(canopen / f"canopen_{name}.c" for name in ("sdo", "nmt", "heartbeat")), avatar / "avatar_m_pdo.c", STUDIO / "firmware/components/sync_service/sync_service.c"]
     executable = folder / "motor_bus.exe"
     subprocess.run([compiler, "-std=gnu99", "-D__USE_MINGW_ANSI_STDIO=1", *(f"-I{path}" for path in includes),
                     *map(str, sources), "-o", str(executable)], check=True)

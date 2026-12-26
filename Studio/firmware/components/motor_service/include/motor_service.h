@@ -189,3 +189,22 @@ bool motor_service_aq_stream_consume(unsigned count);
 bool motor_service_aq_active(void);
 MotorAqStatus motor_service_aq_status(void);
 bool motor_service_aq_frame(unsigned seq, int64_t *timestamp_us, CanFrame *frame);
+
+
+/* Group execution; same CAN owner and Mode 7 axis lifecycle. */
+typedef struct {
+    uint8_t state, node;
+    unsigned count, prepared;
+    uint32_t cycles, total;
+    int32_t target, actual;
+    uint16_t statusword;
+    bool feedback_valid, disable_verified;
+    const char *reason;
+} MotorSyncStatus;
+bool motor_service_sync_active(void);
+const char *motor_service_sync_clear(uint32_t duration_ms);
+const char *motor_service_sync_axis(uint8_t node, int32_t offset, const MotorInitSettings *settings);
+const char *motor_service_sync_prepare(void);
+const char *motor_service_sync_start(void);
+const char *motor_service_sync_stop(void);
+void motor_service_sync_status(unsigned axis, MotorSyncStatus *out);

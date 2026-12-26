@@ -91,6 +91,9 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
                 if (rx <= done || !avatar_m_parse_tpdo4(g->axes[i].node, &f, &feedback[i]) ||
                     (feedback[i].statusword != 0x0037U && feedback[i].statusword != 0x0437U))
                     return fail(g, "SYNC_TPDO_CORRELATION");
+                if (io->feedback && !io->feedback(io->context,i,feedback[i].actual_position,
+                                                  feedback[i].statusword,rx))
+                    return fail(g,"SYNC_TRACKING");
                 stamps[i] = rx;
                 break;
             }

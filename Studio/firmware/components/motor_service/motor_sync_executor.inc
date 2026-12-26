@@ -1,0 +1,459 @@
+/* Private group orchestration, included by motor_service.c to share its
+ * existing correlated exchanges, initialization and Mode 7 lifecycle.
+ * Never creates another CAN owner or a second SDO response history. */
+static int sync_index(uint8_t node)
+{
+    for(unsigned i=0;i<sync_run.count;++i)
+        if(sync_run.axes[i].obs.node==node) return (int)i;
+    return -1;
+}
+static bool sync_selected(uint8_t node)
+{
+    return sync_run.active && sync_index(node)>=0;
+}
+static void sync_select(unsigned i)
+{
+    current_test=&sync_run.axes[i];
+    bus.selected=test.obs.node;
+}
+
+/* Selected axes have independent heartbeat histories. Unselected nodes
+ * remain subject to the original peer supervision. */
+static const char *sync_observe_other(const CanFrame *f)
+{
+    int i=sync_index(f->id & 0x7fU);
+    if(i<0) return "SYNC_UNKNOWN_NODE";
+    MotorTest *axis=&sync_run.axes[i];
+    uint16_t base=f->id & 0x780U;
+    if(base==0x580U || base==0x600U) return "SDO_CORRELATION";
+    const char *error=NULL;
+    if(base==0x700U) {
+        uint8_t nmt=f->data[0];
+        if(f->dlc!=1 || (nmt!=4 && nmt!=5 && nmt!=127))
+            error="SYNC_HEARTBEAT_STATE";
+        else if(axis->obs.heartbeats && nmt!=axis->obs.nmt &&
+            !(axis->status.state==MODE_OFF && axis->obs.nmt==4 && (nmt==5 || nmt==127)))
+            error="SYNC_HEARTBEAT_CHANGED";
+        else {
+            axis->obs.nmt=nmt;
+            axis->obs.last_heartbeat=now();
+            ++axis->obs.heartbeats;
+        }
+    } else if(base==0x080U) error="SYNC_EMERGENCY";
+    else if((base==0x180U || base==0x280U || base==0x480U) && f->dlc==6) {
+        uint16_t sw=f->data[4]|((uint16_t)f->data[5]<<8);
+        if(!axis->armed && (sw&0x3fU)==0x37U) error="SYNC_UNEXPECTED_ENABLE";
+        if(axis->armed && sw!=0x0037 && sw!=0x0437) error="SYNC_AXIS_STATUS";
+    } else if(base!=0x380U || (f->dlc!=6 && f->dlc!=8)) error="SYNC_UNEXPECTED_FRAME";
+    /* During terminal cleanup keep routing correlated SDO replies even if a
+     * different axis reported a drive fault. No motion is released. */
+    if(error && !sync_run.peer_error) sync_run.peer_error=error;
+    return NULL;
+}
+
+static const char *sync_heartbeat(void)
+{
+    if(test.heartbeat) sync_run.heartbeat=true;
+    if(!sync_run.heartbeat) return NULL;
+    if(lock_reason || !platform.transport_clean()) return lock("MODE_TRANSPORT");
+    if(now()<sync_run.heartbeat_due) return NULL;
+    CanFrame f={0};
+    if(!canopen_heartbeat_build(127,CANOPEN_HEARTBEAT_OPERATIONAL,&f) ||
+       can_backend_send(&platform.can,&f)!=CAN_BACKEND_OK)
+        return lock("CONTROLLER_HEARTBEAT_TX");
+    sync_run.heartbeat_due=now()+100000;
+    return NULL;
+}
+
+bool motor_service_sync_active(void) { return sync_run.active; }
+
+const char *motor_service_sync_clear(uint32_t duration)
+{
+    if(sync_run.active || test.heartbeat || test.armed || aq.open || configuration.phase)
+        return "MODE_RUNNING";
+    if(lock_reason) return locked_response;
+    /* Reuse the existing Mode 7 profile envelope. Duration is the two
+     * movement legs; the existing fixed holds are additional. */
+    MotionProfile p=studio_mode7_profile;
+    p.leg_ms=duration/2;
+    if(duration%4 || !motion_profile_valid(&p)) return "MOTION_PROFILE_RANGE";
+    memset(&sync_run,0,sizeof sync_run);
+    sync_run.duration=duration;
+    return NULL;
+}
+const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings)
+{
+    if(sync_run.active) return "MODE_RUNNING";
+    if(!sync_run.duration || !settings || sync_run.count>=MOTOR_BUS_MAX_NODES ||
+       sync_index(node)>=0) return "SYNC_ARGUMENT";
+    MotionProfile p=studio_mode7_profile;
+    p.leg_ms=sync_run.duration/2;
+    int64_t amplitude=distance(offset,0);
+    if(amplitude>UINT32_MAX) return "MOTION_PROFILE_RANGE";
+    p.amplitude=amplitude?(uint32_t)amplitude:1;
+    if(!motion_profile_valid(&p)) return "MOTION_PROFILE_RANGE";
+    if(!motor_supply_profile(settings->nominal_voltage).regression_motion_qualified)
+        return "MOTOR_PROFILE_MOTION_UNQUALIFIED";
+    unsigned b=0;
+    while(b<bus.count && bus.nodes[b].node!=node) ++b;
+    if(b==bus.count) return "BUS_SCAN_FIRST";
+    unsigned i=sync_run.count++;
+    sync_run.axes[i].obs=(Observation){.node=node,.request_node=node,.response_node=node,
+        .nmt=bus.nodes[b].nmt,.heartbeats=bus.nodes[b].heartbeats,.last_heartbeat=bus.nodes[b].last};
+    sync_run.axes[i].settings=*settings;
+    sync_run.offsets[i]=offset;
+    return NULL;
+}
+const char *motor_service_sync_prepare(void)
+{
+    if(sync_run.active || test.heartbeat || test.armed || aq.open || configuration.phase)
+        return "MODE_RUNNING";
+    if(lock_reason) return locked_response;
+    if(sync_run.count<2 || sync_run.state!=MODE_OFF) return "SYNC_ARGUMENT";
+    if(!platform.wait_until || !platform.send_deadline || !platform.receive_timed)
+        return "MOTION_TIMING_UNAVAILABLE";
+    if(platform.motion_transport_qualified && !platform.motion_transport_qualified())
+        return "NATIVE_RETRY_MOTION_UNQUALIFIED";
+    sync_run.active=true;
+    sync_run.state=MODE_READY; /* Preparing */
+    sync_run.reason="PREPARING";
+    sync_run.index=sync_run.prepared=0;
+    sync_run.total=(sync_run.duration+2*studio_mode7_profile.hold_ms)/2;
+    sync_run.lease=now()+3000000;
+    atomic_store(&stop_requested,false);
+    sync_select(0);
+    return NULL;
+}
+const char *motor_service_sync_start(void)
+{
+    if(!sync_run.active || sync_run.state!=MODE_PREPARED || lock_reason ||
+       now()>sync_run.lease) return "PREPARE_FIRST";
+    if(platform.motion_transport_qualified && !platform.motion_transport_qualified())
+        return "NATIVE_RETRY_MOTION_UNQUALIFIED";
+    sync_run.state=MODE_RUNNING;
+    sync_run.reason="ARMING";
+    sync_run.arming=true;
+    sync_run.index=0;
+    sync_run.lease=now()+3000000;
+    return NULL;
+}
+static void sync_signal_stop(void) { atomic_store(&stop_requested,true); }
+const char *motor_service_sync_stop(void)
+{
+    if(sync_run.active) sync_signal_stop();
+    return NULL;
+}
+void motor_service_sync_status(unsigned i,MotorSyncStatus *out)
+{
+    if(!out) return;
+    *out=(MotorSyncStatus){.state=sync_run.state,.count=sync_run.count,
+        .prepared=sync_run.prepared,.cycles=sync_run.stream.cycles,.total=sync_run.total,
+        .reason=sync_run.reason?sync_run.reason:"NONE"};
+    if(sync_run.active && now()<=sync_run.lease) sync_run.lease=now()+3000000;
+    if(i>=sync_run.count) return;
+    MotorTest *a=&sync_run.axes[i];
+    StudioSyncAxis *f=&sync_run.stream.axes[i];
+    out->node=a->obs.node;
+    out->feedback_valid=f->feedback_us!=0;
+    out->target=out->feedback_valid?f->feedback_target:a->reference;
+    out->actual=out->feedback_valid?f->actual_position:signed32(a->status.position);
+    out->statusword=out->feedback_valid?f->statusword:(uint16_t)a->status.statusword;
+    out->disable_verified=sync_run.disabled[i];
+    if(out->disable_verified) out->statusword=(uint16_t)a->status.statusword;
+}
+
+static Mode7HoldEvidence sync_hold[MOTOR_BUS_MAX_NODES];
+
+static bool sync_guard(void *ctx)
+{
+    (void)ctx;
+    if(lock_reason || sync_run.peer_error || peer_check() ||
+        !platform.transport_clean() || atomic_load(&stop_requested) || now()>sync_run.lease)
+        return false;
+    for(unsigned i=0;i<sync_run.count;++i)
+        if(!fresh(&sync_run.axes[i].obs) || sync_run.axes[i].obs.nmt!=5) return false;
+    return true;
+}
+static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
+{
+    (void)ctx;
+    int i=sync_index(f->id&0x7fU);
+    if(i<0) {
+        if(!peer_frame(f)) return false;
+        peer_observe(f);
+        return !peer_check();
+    }
+    if(sync_observe_other(f)) return false;
+    MotorTest *a=&sync_run.axes[i];
+    uint16_t base=f->id&0x780U;
+    if(base==0x180U || base==0x280U || base==0x380U) {
+        if(distance(signed32(mode7_le32(f->data)),a->reference)>MOTION_TRAVEL_COUNTS) return false;
+        if(base==0x380U) {
+            if(f->dlc!=8) return false;
+            uint32_t raw=mode7_le32(f->data+4);
+            int32_t speed=raw<=65535?signed16(raw):signed32(raw);
+            if(distance(speed,0)>MOTION_MAX_RAW_VELOCITY) return false;
+            unsigned hold_start=sync_run.total-studio_mode7_profile.hold_ms/2;
+            if(sync_run.stream.cycles>=hold_start) {
+                int64_t begin=sync_run.release-(int64_t)(sync_run.stream.cycles-hold_start)*MOTION_CYCLE_US;
+                if((int64_t)ts>=begin) mode7_hold_observe(&sync_hold[i],(int64_t)ts,
+                    signed32(mode7_le32(f->data)),speed,a->reference);
+            }
+        }
+    }
+    return !sync_run.peer_error;
+}
+static bool sync_feedback(void *ctx,unsigned i,int32_t actual,uint16_t sw,uint64_t ts)
+{
+    (void)ctx;(void)sw;(void)ts;
+    int64_t travel=distance(actual,sync_run.axes[i].reference);
+    bool hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/2 ||
+              sync_run.stream.cycles>=sync_run.total-MOTION_HOLD_FINAL_CYCLES;
+    return travel<=MOTION_TRAVEL_COUNTS && (!hold || travel<=MOTION_HOLD_COUNTS) &&
+        distance(actual,sync_run.stream.axes[i].applied_target)<=MOTION_TRACKING_COUNTS;
+}
+static uint64_t sync_now(void *ctx) { (void)ctx; return (uint64_t)now(); }
+
+static CanBackendResult sync_receive(void *ctx,CanFrame *f,uint64_t deadline,uint64_t *stamp)
+{
+    (void)ctx;
+    do {
+        int64_t t=0;
+        CanBackendResult rc=platform.receive_timed(f,&t);
+        if(rc==CAN_BACKEND_OK) { *stamp=(uint64_t)t; return rc; }
+        if(rc!=CAN_BACKEND_WOULD_BLOCK || (uint64_t)now()>=deadline || !sync_guard(NULL)) return rc;
+    } while(true);
+}
+static CanBackendResult sync_send(void *ctx,const CanFrame *f,uint64_t deadline,uint64_t *done)
+{
+    (void)ctx;
+    int64_t slot=sync_run.release+MOTION_SYNC_SLOT_US, t=0;
+    if(f->id==0x080U) {
+        /* Preserve original absolute SYNC slot; service incoming traffic
+         * while waiting. Never emit SYNC after the slot tolerance expires. */
+        while(now()<slot) {
+            CanFrame pending={0}; int64_t rx=0;
+            CanBackendResult rc=platform.receive_timed(&pending,&rx);
+            if(rc==CAN_BACKEND_OK) {
+                if((pending.id&0x780U)==0x480U || !sync_observe(NULL,&pending,(uint64_t)rx))
+                    return CAN_BACKEND_ERROR;
+            } else if(rc!=CAN_BACKEND_WOULD_BLOCK) return rc;
+            if(!sync_guard(NULL)) return CAN_BACKEND_ERROR;
+        }
+        if(now()-slot>MOTION_SYNC_LATE_US || !sync_guard(NULL)) return CAN_BACKEND_ERROR;
+    } else {
+        if(now()>=slot) return CAN_BACKEND_ERROR;
+        deadline=(uint64_t)slot;
+    }
+    CanBackendResult rc=platform.send_deadline(f,(int64_t)deadline,&t);
+    *done=(uint64_t)t;
+    return rc;
+}
+
+static void sync_finish(const char *reason,bool stopped)
+{
+    sync_run.state=MODE_STOPPING;
+    sync_run.cleanup=true;
+    /* First disable every armed axis. Never spend settling time on one
+     * while another remains enabled. No SYNC or target replay on failure. */
+    for(unsigned i=0;i<sync_run.count;++i) {
+        sync_select(i);
+        if(!test.armed) continue;
+        const char *e=NULL;
+        if(lock_reason || sdo_uncertain || !platform.transport_clean() || !fresh(&test.obs))
+            e="SYNC_DISABLE_UNVERIFIED";
+        else {
+            test.status.state=MODE_STOPPING;
+            e=mode_wr(0x6040,2,0);
+            if(!e) e=mode_eq(0x2613,0,2,0);
+        }
+        if(e) { if(!reason) reason=e; }
+        else { test.armed=false; sync_run.disabled[i]=true; sync_run.disabled_at[i]=now(); }
+        printf("SYNC_DISABLE,node=%u,result=%s\n",(unsigned)test.obs.node,e?e:"REGISTER_VERIFIED");
+        fflush(stdout);
+    }
+    /* Preserve the existing pending-target rule: never restore a PDO mapping
+     * or re-arm if a group cycle was interrupted before confirmed SYNC. */
+    if(sync_run.stream.pending && !reason) reason="MODE7_PENDING_TARGET";
+    if(!sync_run.stream.pending && !lock_reason && !sdo_uncertain) {
+        for(unsigned i=0;i<sync_run.count;++i) {
+            sync_select(i);
+            if(!test.m7_configured || test.armed) continue;
+            const char *e=mode_sample();
+            if(!e) {
+                int32_t anchor=stopped?signed32(test.status.position):test.reference;
+                if(distance(anchor,test.reference)>MOTION_TRAVEL_COUNTS) e="MODE7_TRAVEL";
+                else if(stopped || !sync_run.disabled_at[i])
+                    e=mode7_stationary(anchor,false);
+                else {
+                    m7_terminal.disable_verified_us=sync_run.disabled_at[i];
+                    e=mode7_settle_disabled(anchor);
+                }
+            }
+            if(!e && sync_run.stream.cycles) {
+                e=mode_eq(0x607a,0,4,(uint32_t)sync_run.stream.axes[i].applied_target);
+                if(!e) e=mode_eq(0x261c,0,2,1);
+            }
+            if(!e) e=mode7_restore();
+            if(!e) sync_run.disabled[i]=true;
+            if(e && !reason) reason=e;
+        }
+    }
+    bool unverified=false;
+    for(unsigned i=0;i<sync_run.count;++i)
+        if(sync_run.axes[i].armed || sync_run.axes[i].m7_configured) unverified=true;
+    if(!reason && (unverified || lock_reason || sdo_uncertain)) reason="SYNC_DISABLE_UNVERIFIED";
+    if(unverified || sync_run.stream.pending || lock_reason || sdo_uncertain ||
+       (reason && sync_run.stream.faulted &&
+        !motor_lifecycle_clean_timing_fault(reason,7,platform.transport_clean(),
+            sync_run.stream.pending,sync_run.stream.cycles,sync_run.stream.cycles,sync_run.stream.cycles)))
+        lock(reason?reason:"SYNC_PENDING");
+    /* A bus fault prevents claiming disable. Existing drive watchdog
+     * remains the fallback when a correlated disable cannot be obtained. */
+    sync_run.state=reason?MODE_FAULT:stopped?MODE_STOPPED:MODE_COMPLETE;
+    sync_run.reason=reason?reason:stopped?"STOPPED":"COMPLETE";
+    sync_run.active=sync_run.heartbeat=sync_run.cleanup=sync_run.arming=false;
+    current_test=&single_test;
+    bus.selected=0;
+    atomic_store(&stop_requested,false);
+}
+
+static void sync_tick(void)
+{
+    const char *e=NULL;
+    if(atomic_load(&stop_requested) || now()>sync_run.lease) {
+        sync_finish(NULL,true);
+        return;
+    }
+    if(sync_run.state==MODE_READY) {
+        unsigned i=sync_run.index;
+        sync_select(i);
+        if(i==0) {
+            /* Refresh the actual heartbeat history after editing the GUI;
+             * scan data may be old, so do not treat it as live evidence. */
+            int64_t deadline=now()+3500000;
+            for(unsigned j=0;j<sync_run.count;++j) sync_run.axes[j].obs.heartbeats=0;
+            while(now()<deadline) {
+                if((e=drain(&test.obs,true))) { sync_finish(e,false); return; }
+                bool all=true;
+                for(unsigned j=0;j<sync_run.count;++j)
+                    if(!fresh(&sync_run.axes[j].obs) || sync_run.axes[j].obs.heartbeats<3) all=false;
+                if(all) break;
+                if(atomic_load(&stop_requested)) { sync_finish(NULL,true); return; }
+                platform.wait();
+            }
+            for(unsigned j=0;j<sync_run.count;++j)
+                if(!fresh(&sync_run.axes[j].obs) || sync_run.axes[j].obs.heartbeats<3) {
+                    sync_finish("HEARTBEAT_MISSING",false); return;
+                }
+            /* Node 127 heartbeat is broadcast. Qualify every selected
+             * entry before the first initialization can restore it. This
+             * uses the existing lifecycle predicates, not new joint limits. */
+            for(unsigned j=0;j<sync_run.count;++j) {
+                sync_select(j);
+                MotorInitReport entry={0};
+                MotorInitIo io={.context=&test.obs,.read=init_read,.nmt=init_nmt};
+                open_isolated_recovery(&test.obs,45000000LL);
+                e=motor_lifecycle_snapshot(&io,&entry);
+                close_isolated_recovery(&test.obs,e);
+                if(!e && !motor_supply_matches(test.settings.nominal_voltage,entry.voltage))
+                    e="INIT_SUPPLY_PROFILE_MISMATCH";
+                if(!e) e=motor_lifecycle_entry_reason(&entry,test.obs.node,
+                    test.settings.pending_clearance_confirmed==1);
+                if(!e && motor_lifecycle_classify(&entry,test.obs.node,
+                    test.settings.pending_clearance_confirmed==1)==ENTRY_BLOCKED)
+                    e="INIT_UNQUALIFIED_ENTRY";
+                if(e || sync_run.peer_error || peer_check()) {
+                    sync_finish(e?e:sync_run.peer_error?sync_run.peer_error:peer_check(),false);return;
+                }
+                if(atomic_load(&stop_requested)) { sync_finish(NULL,true);return; }
+            }
+            sync_select(i);
+        }
+        MotorInitReport report={0};
+        MotorInitSettings settings=test.settings;
+        if((e=motor_service_initialize(test.obs.node,&settings,&report)) ||
+           (e=mode7_prepare()) || sync_run.peer_error || peer_check()) {
+            bool stop=atomic_load(&stop_requested) ||
+                (e && (!strcmp(e,"MOTION_PREFLIGHT_CANCELLED") || !strcmp(e,"MODE_STOP_REQUESTED")));
+            sync_finish(stop?NULL:e?e:sync_run.peer_error?sync_run.peer_error:peer_check(),stop);
+            return;
+        }
+        sync_run.disabled[i]=true;
+        ++sync_run.prepared;
+        if(++sync_run.index==sync_run.count) {
+            uint8_t nodes[MOTOR_BUS_MAX_NODES];
+            int32_t refs[MOTOR_BUS_MAX_NODES];
+            for(unsigned j=0;j<sync_run.count;++j) {
+                nodes[j]=sync_run.axes[j].obs.node; refs[j]=sync_run.axes[j].reference;
+            }
+            if(!studio_sync_group_init(&sync_run.stream,nodes,refs,sync_run.count)) {
+                sync_finish("SYNC_ARGUMENT",false); return;
+            }
+            sync_run.state=MODE_PREPARED;
+            sync_run.reason="NONE";
+        }
+        /* Preparation is disabled-only and can exceed a status request; the
+         * host has to poll again before Start is accepted. */
+        sync_run.lease=now()+3000000;
+        return;
+    }
+    if(sync_run.state==MODE_PREPARED) {
+        if((e=drain(&test.obs,true)) || sync_run.peer_error || peer_check())
+            sync_finish(e?e:sync_run.peer_error?sync_run.peer_error:peer_check(),false);
+        return;
+    }
+    if(sync_run.arming) {
+        sync_select(sync_run.index);
+        test.status.state=MODE_RUNNING;
+        test.lease=sync_run.lease;
+        sync_run.disabled[sync_run.index]=false;
+        if((e=mode7_arm_axis()) || sync_run.peer_error || peer_check()) {
+            bool stop=atomic_load(&stop_requested) || (e && !strcmp(e,"MODE_STOP_REQUESTED"));
+            sync_finish(stop?NULL:e?e:sync_run.peer_error?sync_run.peer_error:peer_check(),stop);
+            return;
+        }
+        if(++sync_run.index==sync_run.count) {
+            sync_run.arming=false;
+            sync_run.reason="NONE";
+            sync_run.release=now()+MOTION_CYCLE_US;
+            memset(sync_hold,0,sizeof sync_hold);
+        }
+        return;
+    }
+    if(!motion_wait_release(platform.now_us,platform.wait_until,sync_run.release,&sync_run.timing) ||
+       now()-sync_run.release>MOTION_RELEASE_LATE_US) { sync_finish("MOTION_RELEASE_DEADLINE",false); return; }
+    if(now()>=sync_run.heartbeat_due) {
+        CanFrame f={0}; int64_t done=0;
+        if(!canopen_heartbeat_build(127,CANOPEN_HEARTBEAT_OPERATIONAL,&f) ||
+           platform.send_deadline(&f,sync_run.release+MOTION_SYNC_SLOT_US,&done)!=CAN_BACKEND_OK) {
+            sync_finish("MOTION_HEARTBEAT_TX",false); return;
+        }
+        sync_run.heartbeat_due=done+100000;
+    }
+    int32_t targets[MOTOR_BUS_MAX_NODES];
+    for(unsigned i=0;i<sync_run.count;++i) {
+        MotionProfile p=studio_mode7_profile;
+        p.leg_ms=sync_run.duration/2;
+        p.amplitude=(uint32_t)distance(sync_run.offsets[i],0);
+        int32_t offset=0;
+        unsigned hold=p.hold_ms/2;
+        if(p.amplitude && sync_run.stream.cycles<hold+2*(p.leg_ms/2))
+            offset=motion_profile_offset(&p,sync_run.stream.cycles);
+        if(sync_run.offsets[i]<0) offset=-offset;
+        targets[i]=sync_run.axes[i].reference+offset;
+    }
+    const CanBackendConfirmedCycle transport={.now_us=sync_now,.send_confirmed=sync_send,.receive_until=sync_receive};
+    StudioSyncIo io={.transport=&transport,.guard=sync_guard,.observe=sync_observe,.feedback=sync_feedback};
+    e=studio_sync_group_cycle(&sync_run.stream,&io,targets,sync_run.count,(uint64_t)(sync_run.release+MOTION_CYCLE_US));
+    if(e) {
+        bool stop=atomic_load(&stop_requested) || now()>sync_run.lease;
+        sync_finish(stop && !sync_run.stream.pending?NULL:e,stop); return;
+    }
+    sync_run.release+=MOTION_CYCLE_US;
+    if(sync_run.stream.cycles==sync_run.total) {
+        for(unsigned i=0;i<sync_run.count;++i)
+            if(!mode7_hold_ready(&sync_hold[i],now())) e="MODE7_PRE_DISABLE_STATIONARY";
+        sync_finish(e,false);
+    }
+}
