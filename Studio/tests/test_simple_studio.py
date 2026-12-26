@@ -495,3 +495,29 @@ def test_detect_scans_then_uses_only_the_chosen_motor(tmp_path):
     finally:
         window.close()
         app.processEvents()
+
+
+def test_newest_run_is_first_in_results(tmp_path):
+    import json
+    from robot_studio.main_window import MainWindow
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        for name in ("zz oldest", "mm middle", "aa newest"):
+            path = velocity_run(window.experiments, samples=20)
+            manifest = json_file(path / "manifest.json")
+            day = {"zz oldest": 1, "mm middle": 2, "aa newest": 3}[name]
+            manifest.update(name=name, created_at=f"2026-12-0{day}T12:00:00+00:00")
+            (path / "manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+        page = window.experiments_view
+        page._load_history()
+        assert [page.history.item(row, 0).text() for row in range(3)] == ["aa newest", "mm middle", "zz oldest"]
+        local = datetime.fromisoformat("2026-12-03T12:00:00+00:00").astimezone()
+        assert page.history.item(0, 4).text() == local.strftime("%Y-%m-%d %H:%M:%S")
+        page.history.sortItems(0)               # the operator's own order is kept
+        page._load_history()
+        assert page.history.item(0, 0).text() == "aa newest" and page.history.item(2, 0).text() == "zz oldest"
+    finally:
+        window.close()
+        app.processEvents()

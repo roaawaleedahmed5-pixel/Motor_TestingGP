@@ -672,8 +672,9 @@ class ExperimentsView(QWidget):
         self.history = table(("Run", "Node", "Mode", "Type", "Date", "Capture (s)", "Result", "Quality"))
         self.history.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.history.setSortingEnabled(True)
+        self.history.horizontalHeader().setSortIndicator(4, Qt.SortOrder.DescendingOrder)   # newest first
         self.history.setColumnWidth(0, 220)
-        self.history.setColumnWidth(4, 130)
+        self.history.setColumnWidth(4, 150)
         self.history.setColumnWidth(7, 170)
         self._open_timer = QTimer(self, singleShot=True, interval=135)
         self._open_timer.timeout.connect(self._open_selection)
@@ -711,6 +712,8 @@ class ExperimentsView(QWidget):
                 metrics = storage.json_file(report) if report.exists() else {}
                 result = (manifest.get("firmware_result") or {}).get("state", "interrupted")
                 quality = reporting.dataset_quality(manifest, metrics)
+                # Stored in UTC, shown in the time of this laptop.
+                date = datetime.fromisoformat(manifest["created_at"]).astimezone().strftime("%Y-%m-%d %H:%M:%S")
             except (ValueError, OSError):
                 continue
             duration = manifest.get("capture_duration_s")
@@ -720,7 +723,7 @@ class ExperimentsView(QWidget):
                 duration = manifest.get("duration_s") if manifest.get("provenance") == "historical activity" else (
                     metrics.get("host_observation_span_s"))
             values = (manifest["name"], manifest["node"], manifest["mode"],
-                      manifest["type"], manifest["created_at"][:19],
+                      manifest["type"], date,
                       round(duration, 3) if duration is not None else None, result, quality)
             search = " ".join((*map(str, values), manifest.get("provenance", "live recording"))).casefold()
             if all(term in search for term in query):
@@ -1027,6 +1030,7 @@ class ExperimentsView(QWidget):
         elif recorder and recorder.done.is_set() and recorder is not self._last_recorder:
             self._last_recorder = recorder
             self._load_history()
+            self.history.scrollToTop()
             if not self._replays:
                 try:
                     if self._activate_runs([recorder.path]):
