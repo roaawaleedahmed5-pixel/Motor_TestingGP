@@ -179,7 +179,7 @@ From seven saved Mode 1 and 3 recordings of J4 and J5 (2d2aa6b9, 9baafd22, 86235
 
 The team asked for the output speed in Studio, with the motor maximum as the limit. The section "Speed limit 166 rpm" above mistook motor rpm for output rpm: that limit was 18.4 rpm at the output.
 
-- Studio shows and accepts output rpm. The wire protocol, the firmware and the original CSV columns stay in motor rpm. Gear: 9 for nodes 4 to 6 (datasheet), 81 for nodes 1 to 3 (M8010 and M8025 files of the MATLAB repository).
+- Studio shows and accepts output rpm. The wire protocol, the firmware and the original CSV columns stay in motor rpm. Gear: 9 for nodes 4 to 6 (datasheet), 101 for nodes 1 to 3 (100L versions, see "Joint limits"; it was 81 until the versions were confirmed).
 - New firmware limit on nodes 4 to 6: 1494 motor rpm = 166 output rpm, the datasheet rating. Other nodes stay at 50 motor rpm. **This is above the bench evidence, again an exception to rule 1 of the constitution, at the team's request.** Highest completed so far: 150 motor rpm (16.7 output), runs b60087f1 and c9d1ea38 on node 5.
 - The time allowed to reach a speed is now 0.5 s plus 1.5 times the drive's own ramp, never less than before (2 s, or 4 s to stop). A full reversal needs 3 s at 1000 rpm/s.
 - The overspeed margin is 10 motor rpm, or 5 % for steps above 200 motor rpm.
@@ -198,7 +198,8 @@ The team asked for the J1 to J3 settings, from commit 1cbfc95 on `fix/motor-init
 - **Above the bench evidence for J1 to J3, again an exception to rule 1 of the constitution, at the team's request.** This program has never run these joints. Go up in steps: 150, 300, 450, 750, 1125 and 1500 motor rpm (J2: two thirds of these), nothing on the output.
 - The firmware refuses more with `PROFILE_NODE_SPEED`. It reports the capability `JOINT_LIMITS1`; without it Studio keeps 50 motor rpm for J1 to J3. The node number stands for the model, so a wrong node number gives a wrong limit.
 - Studio names the supply of the detected joint and warns when another one is chosen. The operator still chooses it, and the firmware still compares the choice with the measured voltage.
-- **Open: the gear of J1 to J3.** Studio and the MATLAB files use 81:1. The bench records of December name M8010BE17B100L and M8025BE25B100L, which are 101:1 in the catalogue (operator reports, no photo of the label). Until the labels are read, output angles and speeds of J1 to J3 may be 25 % too high. Motor-side values are not affected.
+- **Gear of J1 to J3: 101:1.** The team confirmed the 100L versions on 2026-12-26, which agrees with the bench records of December (M8010BE17B100L, M8025BE25B100L). Studio used 81 before, so output angles and speeds of J1 to J3 exported until then are 25 % too high; the original CSV files hold motor-side values and are correct. The M8010 and M8025 files of the MATLAB repository still have 81. Not yet checked by counting turns at the output.
+- Labels of the three M6030G9B (photos, 2026-12-26): 100 W, 24 to 36 V, 4.4 A, 166 rpm, 9 N m, 32768 p. The datasheet has 3.5 A and 5.4 N m; 100 W at 166 rpm is 5.8 N m, so 9 N m is not continuous at that speed.
 - Checked by simulation only: 1500 with full reversal on nodes 1 and 3, 1000 on node 2, 1001 refused, other nodes refused above 50.
 
 ## Current reading at high speed (2026-12-26)

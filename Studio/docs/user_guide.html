@@ -128,7 +128,7 @@ uv sync --python 3.13</pre>
 <ul>
   <li><b>Add</b> and <b>Remove</b> change the rows. Double-click a cell to edit it. The line under the table shows the number of steps and the total time, or what is wrong.</li>
   <li><b>Save&hellip;</b> and <b>Load&hellip;</b> keep tables as small CSV files, so you can have many profiles. The file has the header <code>output_rpm,hold_s</code> and one line for each step. Older files with the header <code>speed_rpm</code> hold motor speeds and are converted when loaded. <code>docs/parameter_estimation_profile.csv</code> is a ready table for parameter estimation.</li>
-  <li>Limits, checked by the program and again by the Tiva: output speed up to &plusmn;166 rpm for nodes 4, 5 and 6 with firmware that reports MODE3_SPEED1494, &plusmn;18.4 rpm with the firmware before it, and, with firmware that reports JOINT_LIMITS1, &plusmn;1500 motor rpm for joints 1 and 3 and &plusmn;1000 motor rpm for joint 2 (18.5 and 12.3 rpm at the output with gear 81:1; &plusmn;0.6 rpm with older firmware). Joints 1 to 3 need 36 V, joints 4 to 6 use 24 V. The drive takes whole motor rpm, so the output speed is rounded to the nearest 0.11 rpm (joints 4 to 6), each hold at least 0.2 s, at most 32 steps and 60 s in total.</li>
+  <li>Limits, checked by the program and again by the Tiva: output speed up to &plusmn;166 rpm for nodes 4, 5 and 6 with firmware that reports MODE3_SPEED1494, &plusmn;18.4 rpm with the firmware before it, and, with firmware that reports JOINT_LIMITS1, &plusmn;1500 motor rpm for joints 1 and 3 and &plusmn;1000 motor rpm for joint 2 (14.8 and 9.9 rpm at the output with gear 101:1; &plusmn;0.4 rpm with older firmware). Joints 1 to 3 need 36 V, joints 4 to 6 use 24 V. The drive takes whole motor rpm, so the output speed is rounded to the nearest 0.11 rpm (joints 4 to 6), each hold at least 0.2 s, at most 32 steps and 60 s in total.</li>
   <li>The test always ends at 0 rpm. If your last row is not 0, a stop step is added.</li>
   <li>After changing the table, click <b>Prepare</b> again.</li>
   <li>With <b>Save a recording of each test</b> switched off, the plots still show the test but no CSV is saved. A yellow line above the plots says so.</li>
@@ -168,7 +168,7 @@ uv sync --python 3.13</pre>
   <tr><td>statusword</td><td></td><td>Drive status (0x6041) as a number.</td></tr>
   <tr><td>velocity_time_s, current_time_s, voltage_time_s, pwm_time_s</td><td>s</td><td>When each of these signals was really read. They are read one after another, about 1.2 milliseconds apart.</td></tr>
   <tr><td>sample_id &hellip; feedback_valid</td><td>raw</td><td>16 columns with the unscaled drive values and Tiva times, for the importer of GPRobot_ControlTestBench. See <code>PARAMETER_ESTIMATION.md</code>.</td></tr>
-  <tr><td>gear_ratio</td><td></td><td>Motor turns for one output turn: 9 (joints 4 to 6) or 81 (joints 1 to 3).</td></tr>
+  <tr><td>gear_ratio</td><td></td><td>Motor turns for one output turn: 9 (joints 4 to 6) or 101 (joints 1 to 3).</td></tr>
   <tr><td>output_angle_deg, output_velocity_rpm, output_command_rpm</td><td>deg, rpm</td><td>Angle since the first sample, speed and requested speed after the gearbox. These are the values on the screen.</td></tr>
 </table>
 <p>Movement tests are sampled about 17 times per second. The scales come from the motor manual, and the encoder side and gear ratios from the datasheets. Not confirmed: what the current value measures and whether it has a sign.</p>

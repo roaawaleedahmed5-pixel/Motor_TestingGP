@@ -303,7 +303,7 @@ def test_custom_table_rules():
     assert profile_from_rows([("20", "3"), ("-40", "2.5")]).steps == ((180, 3000), (-360, 2500), (0, 1000))
     assert profile_from_rows([("20", "3"), ("0", "2")]).steps == ((180, 3000), (0, 2000))
     assert profile_from_rows([("2.5", "1")]).steps[0] == (22, 1000)
-    assert profile_from_rows([("0.5", "1")], 50, 81).steps[0] == (40, 1000)
+    assert profile_from_rows([("0.5", "1")], 50, 101).steps[0] == (50, 1000)
     for rows, message in (([("167", "1")], "between -166 and 166"), ([("20", "0.1")], "at least 0.2"),
                           ([("0.01", "1")], "slowest output speed is 0.111"), ([("x", "1")], "type a number"),
                           ([("inf", "1")], "between"), ([("1e999", "1")], "between"),
@@ -482,17 +482,17 @@ def test_speed_limit_follows_firmware_and_motor(tmp_path):
         window._connected = True
         middle = old | {"MODE3_SPEED166"}
         new = middle | {"MODE3_SPEED1494"}
-        # Shown at the output. The same motor limit is 9 times lower on joint 2 (gear 81).
+        # Shown at the output. The same motor limit is about 11 times lower on joint 2 (gear 101).
         joints = new | {"JOINT_LIMITS1"}
         for node, capabilities, limit in ((4, old, "5.5"), (4, middle, "18.4"), (4, new, "166"),
-                                          (2, new, "0.6"), (6, new, "166"), (6, joints, "166"),
-                                          (1, joints, "18.5"), (2, joints, "12.3"), (3, joints, "18.5"), (7, joints, "50")):
+                                          (2, new, "0.4"), (6, new, "166"), (6, joints, "166"),
+                                          (1, joints, "14.8"), (2, joints, "9.9"), (3, joints, "14.8"), (7, joints, "50")):
             window._mode_node, window._capabilities = node, capabilities
             window._controls()
             assert (modes.custom_profile is not None) == (limit == "166"), (node, capabilities)
             assert f"±{limit} rpm" in simple.table.horizontalHeaderItem(0).text()
         # Each joint says what has been proven for it, and which supply it uses.
-        simple.table.item(0, 0).setText("10")
+        simple.table.item(0, 0).setText("9")
         for node, warned, supply in ((5, False, "24 V"), (4, False, "24 V"), (1, True, "36 V"), (2, True, "36 V")):
             window._mode_node = node
             window._controls()
@@ -559,7 +559,7 @@ def test_untouched_table_always_fits_the_detected_joint(tmp_path):
         simple, modes = window.simple_view, window.mode_view
         simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
         window._connected, window._capabilities = True, frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
-        for node, first in ((4, 18), (1, 16), (5, 18)):
+        for node, first in ((4, 18), (1, 20), (5, 18)):
             window._mode_node = node
             window._controls()
             assert modes.custom_profile.steps[0] == (first, 3000)

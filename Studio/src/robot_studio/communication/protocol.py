@@ -273,8 +273,9 @@ class SettlingSettings:
 
 PROFILE_MAX_STEPS = 32
 # The drive and the Tiva work in motor (rotor) rpm; the operator sees output rpm.
-# Reductions from the AVATAR datasheets: M6030G9 9:1, M8010 and M8025 81:1.
-GEAR_RATIOS = {1: 81, 2: 81, 3: 81, 4: 9, 5: 9, 6: 9}
+# Reductions from the AVATAR datasheets: M6030G9 9:1. The M8010 and M8025 of this
+# robot are the 100L versions, 101:1 (the 80L versions are 81:1).
+GEAR_RATIOS = {1: 101, 2: 101, 3: 101, 4: 9, 5: 9, 6: 9}
 COUNTS_PER_MOTOR_TURN = 32768
 PROFILE_MAX_RPM = 1500          # motor side: highest limit of any joint
 PROFILE_COMMON_RPM = 50         # motor side: any other node, and older firmware
