@@ -205,7 +205,7 @@ The team asked for the J1 to J3 settings, from commit 1cbfc95 on `fix/motor-init
 
 ## J5 no-load runs (2026-12-26)
 
-Node 5, M6030G9, nothing attached, 24 V, firmware 50488E38. One run of each table in `Parameter_Runs/M6030G9_J4_J5_J6/No_Load`; the exports there are named `J5_N1` to `J5_N4`.
+Node 5, M6030G9, nothing attached, 24 V, firmware 50488E38. N1 and N4 were run twice, N2 and N3 once. Tables in `Parameter_Runs/M6030G9_J4_J5_J6/No_Load`; the exports there start with `J5_` and end with `_results.csv`.
 
 | Run | Table, output rpm | Steady speed error | Largest overshoot | ACK errors / messages |
 | --- | --- | --- | --- | --- |
@@ -213,21 +213,24 @@ Node 5, M6030G9, nothing attached, 24 V, firmware 50488E38. One run of each tabl
 | f4ac69ae | N2, swing 3 | 4.2 % slow | 5 % | 0 / 5766 |
 | e81cf527 | N3, swing 5 | 1.5 % slow | 4 % | 0 / 5251 |
 | bb61055f | N4, reversals 150 | 0.1 % | 0.3 % | 0 / 4089 |
+| ca5265c0 | N4, second run | 0.1 % | 0.3 % | 0 / 4085 |
+| 1fee1c03 | N1, second run | 0.3 % | 0.4 % | 1 / 5149 |
 
 **Measured**
 
 - All completed with reason `NONE`. No undelivered message and no other CAN error. Supply 24.22 to 24.42 V. About 17 samples per second, longest gap 0.08 s, no missing values.
 - Speed error is from the slope of the position. The reported speed is about 0.4 % lower than that slope at 160 rpm.
-- Current stays at 8 raw in all of N2 and N3, and below the cutoff in part of N1 and N4. Not usable.
+- Current stays at 8 raw in all of N2 and N3, and below the cutoff in part of every N1 and N4 run. Not usable.
 
-**Fits, not measurements** (motor side, mean PWM times supply voltage in each steady hold, 26 holds)
+**Fits, not measurements** (motor side, mean PWM times supply voltage in each steady hold, 40 holds)
 
-- **Ke = 0.0859 V s/rad** (95 % by resampling the holds: 0.0855 to 0.0862), friction 0.63 V, worst hold 0.15 V. N1 alone: 0.0862 forward, 0.0844 reverse. The six earlier runs gave 0.0865.
+- **Ke = 0.0857 V s/rad**, friction 0.63 V, worst hold 0.14 V. Resampling the holds gives 0.0855 to 0.0860 (95 %), but the choice of speeds matters more: N1 alone gives 0.0851. Allow about 1 %. The six earlier runs gave 0.0865.
+- Repeatability: N1 alone gives 0.0853 and 0.0850. The voltage at each speed agrees within 1.2 % between the two runs. Forward 0.0862 and 0.0854, reverse 0.0844 and 0.0846.
 - The 0.63 V may include losses in the drive, not only friction.
 - Inertia cannot be taken from N4. J R/Kt changes from 0.0015 to below zero when the PWM is shifted by 0 to 20 ms against the speed, and the delay in the drive is not known. Use the datasheet J.
 - R and Kt need the load runs, which give R/Kt. Kt = Ke is still an assumption: the label (9 N m, 4.4 A) gives 0.23 N m/A at the motor and the datasheet (5.4 N m, 3.5 A) 0.17. The definitions of voltage and current in the drive may explain part of the difference.
 
-Open: repeat N1 once or twice, then the load runs.
+The no-load runs of J5 are complete. Open: the load runs.
 
 ## Current reading at high speed (2026-12-26)
 

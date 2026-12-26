@@ -63,7 +63,7 @@ documented, so this is not yet a value for the model.
 
 - Ke comes from voltage and speed without load. It needs no current. Load `docs/ke_no_load_profile.csv`
   (40, 80, 120 and 160 rpm output, both directions, 37 s), motor bolted down, nothing on the output.
-- J5 no-load runs of 26 December 2026: **Ke = 0.0859 V s/rad** with 0.63 V of friction. Six earlier runs: 0.0865 V s/rad (motor side) with 0.59 V of friction
+- J5 no-load runs of 26 December 2026: **Ke = 0.0857 V s/rad** (about 1 %) with 0.63 V of friction. Six earlier runs: 0.0865 V s/rad (motor side) with 0.59 V of friction
   and drive losses, all points within 0.09 V. The high speeds were only run in one direction. The slope
   still contains R B/Kt, so the true Ke may be slightly lower, and 100 % PWM is taken as the full supply voltage.
 - Kt = Ke is an assumption, not a measurement. State it wherever Kt is used.
