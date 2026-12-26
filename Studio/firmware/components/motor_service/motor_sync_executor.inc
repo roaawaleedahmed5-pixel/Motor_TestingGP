@@ -284,7 +284,7 @@ static void sync_finish(const char *reason,bool stopped)
                 int32_t anchor=stopped?signed32(test.status.position):test.reference;
                 if(distance(anchor,test.reference)>MOTION_TRAVEL_COUNTS) e="MODE7_TRAVEL";
                 else if(stopped || !sync_run.disabled_at[i])
-                    e=mode7_stationary(anchor,false);
+                    e=mode7_stationary(anchor,false,false);
                 else {
                     m7_terminal.disable_verified_us=sync_run.disabled_at[i];
                     e=mode7_settle_disabled(anchor);

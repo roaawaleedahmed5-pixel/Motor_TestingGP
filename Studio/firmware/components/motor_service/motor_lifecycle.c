@@ -9,6 +9,18 @@ bool motor_lifecycle_idle_velocity(uint32_t v)
 {
     return v==0 || v==1 || v==0xffff;
 }
+bool motor_lifecycle_prepare_velocity(uint32_t v)
+{
+    return v <= MOTOR_PREP_SETTLE_VELOCITY ||
+        (v >= 65536U-MOTOR_PREP_SETTLE_VELOCITY && v < 65536U);
+}
+MotorRest motor_lifecycle_prepare_rest(unsigned *idle, uint32_t v)
+{
+    if(motor_lifecycle_idle_velocity(v))
+        return ++*idle >= MOTOR_PREP_IDLE_SAMPLES ? REST_PASS : REST_WAIT;
+    *idle=0;
+    return motor_lifecycle_prepare_velocity(v) ? REST_WAIT : REST_MOVING;
+}
 bool motor_lifecycle_disabled_status(uint32_t sw)
 {
     return sw==0x0414 || sw==0x0434;

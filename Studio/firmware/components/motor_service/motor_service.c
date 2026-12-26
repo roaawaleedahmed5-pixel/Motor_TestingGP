@@ -2160,10 +2160,31 @@ static const char *mode_sample(void)
 static const char *mode_disabled(void)
 {
     const char *e;
-    if ((e=mode_eq(0x6040,0,2,0)) || (e=mode_eq(0x2613,0,2,0)) ||
-        (e=mode_sample())) return e;
-    return speed_idle() && motor_lifecycle_disabled_status(test.status.statusword) ?
-        NULL : "MODE_NOT_DISABLED";
+    unsigned idle=0;
+    int32_t anchor=0;
+    for(unsigned i=0;i<MOTOR_PREP_SETTLE_SAMPLES;++i) {
+        if((i && (e=init_pause(&test.obs))) ||
+           (e=mode_eq(0x6040,0,2,0)) || (e=mode_eq(0x2613,0,2,0)) ||
+           (e=mode_sample())) return e;
+        int32_t pos=signed32(test.status.position);
+        if(!i) anchor=pos;
+        if(!motor_lifecycle_disabled_status(test.status.statusword) ||
+           distance(pos,anchor)>32) return "MODE_NOT_DISABLED";
+        /* Already idle: retain the normal fast path. On a low-speed
+         * transient, require the shared consecutive-rest sequence. */
+        if(!i && speed_idle()) return NULL;
+        MotorRest rest=motor_lifecycle_prepare_rest(&idle,test.status.velocity);
+        if(rest==REST_PASS) return NULL;
+        if(rest==REST_MOVING) {
+            printf("MODE_DISABLED_DIAG,node=%u,velocity=%ld,sw=%04lX\n",
+                (unsigned)test.obs.node,(long)signed16(test.status.velocity),
+                (unsigned long)test.status.statusword);
+            return "MODE_NOT_DISABLED";
+        }
+    }
+    printf("MODE_DISABLED_DIAG,node=%u,velocity=%ld,settling=TIMEOUT\n",
+        (unsigned)test.obs.node,(long)signed16(test.status.velocity));
+    return "MODE_DISABLED_SETTLING_TIMEOUT";
 }
 static void mode_fault(const char *reason)
 {
@@ -2854,11 +2875,11 @@ static void mode7_record_post(uint32_t current,bool current_valid)
         .current=current,.current_valid=current_valid,.nmt=test.obs.nmt};
 }
 
-static const char *mode7_stationary(int32_t anchor,bool active)
+static const char *mode7_stationary(int32_t anchor,bool active,bool preparing)
 {
     int64_t deadline=now()+1200000;
     unsigned good=0,outliers=0;
-    for(unsigned i=0;i<9 && now()<deadline;++i) {
+    for(unsigned i=0;i<(preparing?MOTOR_PREP_SETTLE_SAMPLES:9U) && now()<deadline;++i) {
         uint32_t current=0;
         const char *e=mode_sample();
         if(e) return e;
@@ -2868,7 +2889,15 @@ static const char *mode7_stationary(int32_t anchor,bool active)
             motor_lifecycle_disabled_status(test.status.statusword);
         if(!status || distance(signed32(test.status.position),anchor)>32 ||
             current>test.settings.current_limit) return "MODE7_STATIONARY_STATE";
-        if(speed_idle()) { if(++good==3 && now()<deadline) return NULL; }
+        if(preparing) {
+            MotorRest rest=motor_lifecycle_prepare_rest(&good,test.status.velocity);
+            if(rest==REST_PASS && now()<deadline) return NULL;
+            if(rest==REST_MOVING) {
+                printf("MODE7_STATIONARY_DIAG,node=%u,velocity=%ld\n",
+                    (unsigned)test.obs.node,(long)signed16(test.status.velocity));
+                return "MODE7_STATIONARY_VELOCITY";
+            }
+        } else if(speed_idle()) { if(++good==3 && now()<deadline) return NULL; }
         else {
             if(distance(signed16(test.status.velocity),0)>5 || ++outliers>3)
                 return "MODE7_STATIONARY_VELOCITY";
@@ -2881,7 +2910,7 @@ static const char *mode7_stationary(int32_t anchor,bool active)
 /* Normal end of a run only: the drive is already verified disabled. Same
  * sampling, position, statusword and current limits as mode7_stationary();
  * the velocity rule is motor_lifecycle_post_disable_rest(). Start-up checks
- * and operator Stop keep the strict mode7_stationary(). */
+ * use the shared preparation settling; operator Stop keeps strict checks. */
 static const char *mode7_settle_disabled(int32_t anchor)
 {
     int64_t deadline=now()+1200000;
@@ -2928,7 +2957,7 @@ static const char *mode7_prepare(void)
     uint32_t type=0;
     if((e=mode_read(0x1403,2,1,&type))) { mode_fault(e); return e; }
     if(type!=255 && type!=1) return "MODE7_RPDO_TYPE";
-    if((e=mode7_mapping(type)) || (e=mode7_stationary(test.reference,false))) {
+    if((e=mode7_mapping(type)) || (e=mode7_stationary(test.reference,false,true))) {
         mode_fault(e); return e;
     }
     if(test.obs.nmt==5 && (e=init_preoperational(&test.obs))) {
@@ -2942,7 +2971,7 @@ static const char *mode7_prepare(void)
         (e=mode_wr(0x607a,4,(uint32_t)test.reference)) ||
         (e=mode_eq(0x261c,0,2,0)) || (e=mode_operational()) ||
         (e=mode_disabled()) || (e=mode_common()) ||
-        (e=mode7_stationary(test.reference,false))) {
+        (e=mode7_stationary(test.reference,false,true))) {
         mode_fault(e); return e;
     }
     test.status.step=0; test.status.total=motion_profile_total_cycles(&studio_mode7_profile);
@@ -3165,7 +3194,7 @@ static const char *mode7_quiesce(bool stopped)
         m7_terminal.capture_post=false;
         return "MODE7_TRAVEL";
     }
-    e=stopped ? mode7_stationary(anchor,false) : mode7_settle_disabled(anchor);
+    e=stopped ? mode7_stationary(anchor,false,false) : mode7_settle_disabled(anchor);
     m7_terminal.capture_post=false;
     if(e) return e;
     if(test.m7.sync_count) {
@@ -3320,21 +3349,21 @@ void motor_service_note_dispatch(int64_t elapsed_us)
     if(test.status.mode==7 && elapsed_us>test.m7.max_dispatch_us)
         test.m7.max_dispatch_us=elapsed_us;
 }
-/* Shared axis arming sequence, unchanged from the single-axis Mode 7 path. */
+/* Shared axis arming sequence for single-axis and group Mode 7. */
 static const char *mode7_arm_axis(void)
 {
     const char *e;
     if((e=mode_disabled()) || (e=mode_common()) || (e=mode7_mapping(1)) ||
         (e=mode_eq(0x6060,0,1,7)) || (e=mode_eq(0x261c,0,2,0)) ||
         (e=mode_eq(0x607a,0,4,(uint32_t)test.reference)) ||
-        (e=mode_eq(0x60ff,0,4,0)) || (e=mode7_stationary(test.reference,false)))
+        (e=mode_eq(0x60ff,0,4,0)) || (e=mode7_stationary(test.reference,false,true)))
         return e;
     if(atomic_load(&stop_requested) || now()>test.lease) return "MODE_STOP_REQUESTED";
     test.armed=true;
     if((e=mode_wr(0x6040,2,6)) || (e=mode_eq(0x6041,0,2,0x0434)) ||
-        (e=mode7_stationary(test.reference,false)) ||
-        (e=mode_wr(0x6040,2,7)) || (e=mode7_stationary(test.reference,true)) ||
-        (e=mode_wr(0x6040,2,15)) || (e=mode7_stationary(test.reference,true)) ||
+        (e=mode7_stationary(test.reference,false,true)) ||
+        (e=mode_wr(0x6040,2,7)) || (e=mode7_stationary(test.reference,true,true)) ||
+        (e=mode_wr(0x6040,2,15)) || (e=mode7_stationary(test.reference,true,true)) ||
         (e=mode_eq(0x607a,0,4,(uint32_t)test.reference)) ||
         (e=mode_eq(0x261c,0,2,0)) || (e=drain(&test.obs,true))) return e;
     return NULL;

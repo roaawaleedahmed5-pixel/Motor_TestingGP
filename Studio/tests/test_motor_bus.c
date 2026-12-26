@@ -13,7 +13,8 @@ typedef struct {
     uint32_t cw, mode, target_velocity, target_position, producer, consumer, acceleration;
     double velocity, position;     /* raw rpm*10, counts */
     double overshoot;              /* extra rpm*10 the drive adds on its own */
-    unsigned writes;
+    unsigned writes, velocity_reads;
+    int velocity_noise_case;
     uint32_t pdo_type, sync, pending_target, voltage, alarm;
     bool pending, drop_reply;
     int64_t next_tpdo3;
@@ -156,7 +157,17 @@ static CanBackendResult send(void *c,const CanFrame *f)
         case 0x607a: v=m->target_position; width=4; break;
         case 0x60ff: v=m->target_velocity; width=4; break;
         case 0x6064: v=(uint32_t)(int32_t)m->position; width=4; break;
-        case 0x606c: v=(uint16_t)(int16_t)m->velocity; break;
+        case 0x606c:
+            v=(uint16_t)(int16_t)m->velocity;
+            ++m->velocity_reads;
+            /* Axis two has four initial reads before Mode 7 preparation.
+             * Inject a boundary transient in mode_disabled, then another
+             * in the stationary mapping check. No shaft motion is simulated. */
+            if(m->velocity_noise_case==1 && (m->velocity_reads==5 || m->velocity_reads==9))
+                v=m->velocity_reads==5 ? 0xffe2 : 30;
+            if(m->velocity_noise_case==2 && m->velocity_reads==5) v=31;
+            if(m->velocity_noise_case==3 && m->velocity_reads>=5) v=30;
+            break;
         case 0x1017: v=m->producer; break;
         case 0x1016: v=m->consumer; width=4; break;
         case 0x261d: v=3503; break;
@@ -277,11 +288,21 @@ int main(int argc,char **argv)
             settings.nominal_voltage=motors[i].node<=3?36:24;
             same(motor_service_sync_axis(motors[i].node,(i%2? -2000:1000),&settings),NULL);
         }
+        if(!strcmp(scenario,"sync_settle")) motors[1].velocity_noise_case=1;
+        if(!strcmp(scenario,"sync_moving")) motors[1].velocity_noise_case=2;
+        if(!strcmp(scenario,"sync_settle_timeout")) motors[1].velocity_noise_case=3;
         same(motor_service_sync_prepare(),NULL);
         MotorSyncStatus status;
         for(unsigned i=0;i<10;++i) {
             motor_service_idle();motor_service_sync_status(0,&status);
             if(status.state!=1)break;
+        }
+        if(motors[1].velocity_noise_case>=2) {
+            assert(status.state==6 && status.prepared==1 && status.cycles==0);
+            same(status.reason,motors[1].velocity_noise_case==2?"MODE_NOT_DISABLED":"MODE_DISABLED_SETTLING_TIMEOUT");
+            assert(!sync_count && !rpdo_count && !motors[0].cw && !motors[1].cw);
+            printf("MOTOR_BUS PASS %s\n",scenario);
+            return 0;
         }
         if(status.state!=2) fprintf(stderr,"prepare status %u %s\n",status.state,status.reason);
         assert(status.state==2 && status.prepared==expected_group);

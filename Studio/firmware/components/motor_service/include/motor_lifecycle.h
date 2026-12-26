@@ -42,6 +42,15 @@ const char *motor_lifecycle_normalize_sync(const MotorInitIo *, uint8_t,
 #define MOTOR_REST_SAMPLES 7U
 typedef struct { unsigned good, outliers; } MotorRestWindow;
 typedef enum { REST_WAIT, REST_PASS, REST_MOVING } MotorRest;
+
+/* Shared preparation settling: tolerate +/-3 rpm briefly, retaining the
+ * strict idle criterion before enabling. Callers verify position, drive
+ * state and their other invariants independently on every sample. */
+#define MOTOR_PREP_SETTLE_VELOCITY 30U /* 0x606C units: 0.1 rpm */
+#define MOTOR_PREP_SETTLE_SAMPLES 10U
+#define MOTOR_PREP_IDLE_SAMPLES 3U
+bool motor_lifecycle_prepare_velocity(uint32_t velocity);
+MotorRest motor_lifecycle_prepare_rest(unsigned *idle_samples, uint32_t velocity);
 MotorRest motor_lifecycle_post_disable_rest(MotorRestWindow *window, uint32_t velocity,
                                             int64_t since_disable_us);
 

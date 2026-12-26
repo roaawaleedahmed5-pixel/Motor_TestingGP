@@ -14,9 +14,6 @@
 #include <stdio.h>
 
 #define INIT_WRITE_ATTEMPTS 3U
-#define INIT_DISABLE_SETTLE_RAW 30U /* 0x606C: 0.1 rpm per count */
-#define INIT_DISABLE_SETTLE_SAMPLES 10U
-#define INIT_DISABLE_IDLE_SAMPLES 3U
 
 static bool requalification_required(const char *e)
 {
@@ -66,14 +63,21 @@ static const char *stable_entry(const MotorInitIo *io, uint8_t expected, bool co
                                 const MotorInitReport *anchor, MotorEntry entry, MotorInitReport *sample)
 {
     *sample = *anchor;
-    /* The anchor and two more stationary observations precede any download. */
-    for (unsigned i = 0; i < 2; ++i) {
-        const char *e = io->pause(io->context);
-        if (e || (e = motor_lifecycle_snapshot(io,sample))) return e;
-        if (motor_lifecycle_classify(sample,expected,confirmed) != entry ||
-            !motor_lifecycle_unchanged(anchor,sample)) return "INIT_ENTRY_UNSTABLE";
+    /* The anchor and two more stationary observations precede any download.
+     * A low-speed transient resets the consecutive sample count. */
+    unsigned idle=1;
+    for (unsigned i=1; i<MOTOR_PREP_SETTLE_SAMPLES; ++i) {
+        const char *e=io->pause(io->context);
+        if(e || (e=motor_lifecycle_snapshot(io,sample))) return e;
+        MotorInitReport check=*sample;
+        if(motor_lifecycle_prepare_velocity(check.velocity)) check.velocity=0;
+        if(motor_lifecycle_classify(&check,expected,confirmed)!=entry ||
+           !motor_lifecycle_unchanged(anchor,sample)) return "INIT_ENTRY_UNSTABLE";
+        MotorRest rest=motor_lifecycle_prepare_rest(&idle,sample->velocity);
+        if(rest==REST_PASS) return NULL;
+        if(rest==REST_MOVING) return "INIT_ENTRY_UNSTABLE";
     }
-    return NULL;
+    return "INIT_ENTRY_UNSTABLE";
 }
 
 static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, bool confirmed,
@@ -82,14 +86,13 @@ static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, b
     const char *e = cold_disable(io,expected,confirmed,anchor,writes);
     if (e) return e;
     unsigned idle = 0;
-    for (unsigned i = 0; i < INIT_DISABLE_SETTLE_SAMPLES; ++i) {
+    for (unsigned i = 0; i < MOTOR_PREP_SETTLE_SAMPLES; ++i) {
         if ((i && (e = io->pause(io->context))) || (e = motor_lifecycle_snapshot(io,sample))) return e;
         /* Allow a brief +/-3 rpm transient only after the disable command.
          * Independently verify every other entry condition and the original
          * position window; do not count a moving sample as verified rest. */
         MotorInitReport check = *sample;
-        const bool slow = sample->velocity <= INIT_DISABLE_SETTLE_RAW ||
-            (sample->velocity >= 65536U-INIT_DISABLE_SETTLE_RAW && sample->velocity < 65536U);
+        const bool slow = motor_lifecycle_prepare_velocity(sample->velocity);
         if (slow) check.velocity = 0;
         if (!slow || motor_lifecycle_classify(&check, expected, confirmed) != ENTRY_DISABLED ||
             !motor_lifecycle_unchanged(anchor, sample)) {
@@ -124,8 +127,7 @@ static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, b
 
             return "INIT_DISABLE_READBACK";
         }
-        idle = motor_lifecycle_idle_velocity(sample->velocity) ? idle+1 : 0;
-        if (idle >= INIT_DISABLE_IDLE_SAMPLES) return NULL;
+        if (motor_lifecycle_prepare_rest(&idle,sample->velocity)==REST_PASS) return NULL;
     }
     return "INIT_DISABLE_SETTLING_TIMEOUT";
 }
