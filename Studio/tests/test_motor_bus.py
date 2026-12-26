@@ -50,3 +50,31 @@ def test_desktop_and_firmware_limits_agree():
     assert (values["MAX_RPM"], values["COMMON_RPM"], values["MAX_STEPS"], values["MAX_TOTAL_MS"]) == (
         protocol.PROFILE_MAX_RPM, protocol.PROFILE_COMMON_RPM, protocol.PROFILE_MAX_STEPS,
         protocol.PROFILE_MAX_TOTAL_MS)
+
+
+def _run_counters(lines):
+    from robot_studio.modules.experiments.analysis import _run_can
+    from robot_studio.modules.experiments.telemetry import diagnostic
+    return _run_can([event for line in lines if (event := diagnostic(line, 0, 0))])
+
+
+@pytest.mark.parametrize("scenario, end", (("speed", "FINISHED"), ("stop_fast", "FINISHED"), ("peer_silent", "FAULT")))
+def test_every_run_reports_its_can_counters(simulator, scenario, end):
+    """Completed, stopped and faulted runs. The simulator checks that the motor is disabled at each report."""
+    lines = subprocess.run([str(simulator), scenario], capture_output=True, text=True, timeout=30).stdout.splitlines()
+    assert [line for line in lines if line.startswith("MODE_CAN_REPORT")] == [
+        "MODE_CAN_REPORT,PREPARED", f"MODE_CAN_REPORT,{end}"]
+    run = _run_counters(lines)
+    assert run["messages"] > 100 and run["not_delivered"] == 0
+    assert abs(run["ack_errors"] - run["messages"] / 100) <= 1      # the simulator reports one error per 100
+
+
+def test_counters_are_never_guessed():
+    status = "TIVA_CAN_STATUS,tx_ok={},tx_att={},ack={},bit1=0,bit0=0,stuff=0,form=0,crc=0"
+    start, end = "MODE_CAN_REPORT,PREPARED", "MODE_CAN_REPORT,FINISHED"
+    assert _run_counters([start, status.format(50, 50, 7), end, status.format(150, 151, 30)]) == {
+        "messages": 101, "ack_errors": 23, "not_delivered": 1, "bit_errors": 0, "receive_errors": 0}
+    assert _run_counters([start, status.format(50, 50, 7)]) is None                                 # no end report
+    assert _run_counters([start, status.format(50, 50, 7), end, status.format(9, 9, 0)]) is None    # Tiva restarted
+    assert _run_counters([status.format(50, 50, 7), status.format(150, 150, 9)]) is None            # older firmware
+    assert _run_counters([start, "TIVA_CAN_STATUS,tx_ok=5", end, status.format(150, 150, 9)]) is None

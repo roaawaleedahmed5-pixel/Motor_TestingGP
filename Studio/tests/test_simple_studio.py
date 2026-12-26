@@ -4,6 +4,7 @@ import csv
 import math
 
 import pytest
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QApplication
 
 from robot_studio import matlab_export
@@ -22,11 +23,15 @@ def hex_line(prefix, values, widths):
     return prefix + "".join(f"{value & (16**width - 1):0{width}x}" for value, width in zip(values, widths))
 
 
-def velocity_run(session, *, auxiliary=True, samples=80):
+def velocity_run(session, *, auxiliary=True, samples=80, can=False):
     """Feed a simulated Mode 3 recording at 20 Hz, as the firmware would send it."""
     token = session.begin({"node": 4, "mode": 3, "name": "Simulated velocity test", "type": "fixed regression",
                            "native_observation_target_hz": 20}, "MODE_START")
     session.observe("raw", "> MODE_START,1", 0, 0)
+    counters = "TIVA_CAN_STATUS,tx_ok={},tx_att={},ack={},bit1=0,bit0=0,stuff=0,form=0,crc=0"
+    if can:
+        session.observe("raw", "MODE_CAN_REPORT,PREPARED", 0, 0)
+        session.observe("raw", counters.format(100, 100, 5), 0, 0)
     position = 1000
     for k in range(samples):
         stamp = 5_000_000 + k * 50_000
@@ -41,6 +46,9 @@ def velocity_run(session, *, auxiliary=True, samples=80):
         if auxiliary:
             session.observe("raw", hex_line("STUDIO_AUX,1,", (
                 token, k, 4, 3, stamp + 700, 400, 100, velocity * 2, velocity * 20), AUXILIARY_WIDTHS), host, host)
+    if can:
+        session.observe("raw", "MODE_CAN_REPORT,FINISHED", host, host)
+        session.observe("raw", counters.format(1100, 1100, 47), host, host)
     session.observe("raw", f"STUDIO_TEL_END,token={token},attempted={samples},dropped=0", host, host)
     session.observe("status", ModeState(5, 3, 16, 16, position, 0, 0x414, "NONE"), host, host)
     recorder = session.recorder
@@ -518,6 +526,26 @@ def test_newest_run_is_first_in_results(tmp_path):
         page.history.sortItems(0)               # the operator's own order is kept
         page._load_history()
         assert page.history.item(0, 0).text() == "aa newest" and page.history.item(2, 0).text() == "zz oldest"
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_ack_errors_are_shown_for_each_run(tmp_path):
+    from robot_studio.main_window import MainWindow
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        paths = velocity_run(window.experiments, samples=20, can=True), velocity_run(window.experiments, samples=20)
+        assert "CAN ACK errors: 42 in 1000 messages." in (paths[0] / "summary.md").read_text(encoding="utf8")
+        page = window.experiments_view
+        page._load_history()
+        shown = {page.history.item(row, 0).data(Qt.ItemDataRole.UserRole): page.history.item(row, 7).text()
+                 for row in range(2)}
+        assert shown == {str(paths[0]): "42 in 1000 messages", str(paths[1]): "Not recorded"}
+        page._replay([paths[0]])
+        assert "CAN ACK errors · 42 in 1000 messages" in page.history_preview.toPlainText()
     finally:
         window.close()
         app.processEvents()

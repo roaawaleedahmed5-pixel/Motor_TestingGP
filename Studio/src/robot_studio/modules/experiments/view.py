@@ -669,13 +669,14 @@ class ExperimentsView(QWidget):
         self.filter = QLineEdit(placeholderText="Filter by name, node, mode, date, result, or provenance")
         self.filter.textChanged.connect(self._load_history)
         layout.addWidget(self.filter)
-        self.history = table(("Run", "Node", "Mode", "Type", "Date", "Capture (s)", "Result", "Quality"))
+        self.history = table(("Run", "Node", "Mode", "Type", "Date", "Capture (s)", "Result", "ACK errors", "Quality"))
         self.history.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.history.setSortingEnabled(True)
         self.history.horizontalHeader().setSortIndicator(4, Qt.SortOrder.DescendingOrder)   # newest first
         self.history.setColumnWidth(0, 220)
         self.history.setColumnWidth(4, 150)
-        self.history.setColumnWidth(7, 170)
+        for column, width in ((1, 60), (2, 60), (5, 90), (7, 160)):
+            self.history.setColumnWidth(column, width)
         self._open_timer = QTimer(self, singleShot=True, interval=135)
         self._open_timer.timeout.connect(self._open_selection)
         self.history.itemSelectionChanged.connect(self._history_detail)
@@ -724,7 +725,7 @@ class ExperimentsView(QWidget):
                     metrics.get("host_observation_span_s"))
             values = (manifest["name"], manifest["node"], manifest["mode"],
                       manifest["type"], date,
-                      round(duration, 3) if duration is not None else None, result, quality)
+                      round(duration, 3) if duration is not None else None, result, reporting.run_can(metrics), quality)
             search = " ".join((*map(str, values), manifest.get("provenance", "live recording"))).casefold()
             if all(term in search for term in query):
                 entries.append((path, values))
@@ -770,6 +771,7 @@ class ExperimentsView(QWidget):
             if config.get("settling"):
                 lines.append("Settling · " + ", ".join(f"{k.replace('_', ' ')} {v}" for k, v in config["settling"].items()))
             lines.append("Quality · " + reporting.dataset_quality(manifest, metrics))
+            lines.append("CAN ACK errors · " + reporting.run_can(metrics))
             notes = paths[0] / "annotations.jsonl"
             if notes.exists():
                 lines += [item["note"] for item in (json.loads(line) for line in notes.read_text(encoding="utf8").splitlines())]

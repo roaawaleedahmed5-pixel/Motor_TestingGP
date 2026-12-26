@@ -120,3 +120,21 @@ Verified by simulation only (`Studio/tests/test_motor_bus.c`, the real firmware 
 - The tested motor is disabled if another motor goes silent for 1.5 s, restarts, changes state during motion, sends an emergency frame, reports itself enabled, or was not in the scan.
 - Refused with several motors: Mode 7, and changing a node number.
 - Current (0x6078) stays at 4 or 8 mA whatever the motor does. This question is parked at the team's request, so T021 stays open.
+
+## ACK errors on motor 5 (2026-12-26)
+
+From saved counters (`TIVA_CAN_STATUS`), verified on hardware at the time:
+
+| When | Messages sent | ACK errors | Result |
+| --- | --- | --- | --- |
+| 2026-12-20 19:45 | 356 | 23 | one message not delivered, `CONTROLLER_HEARTBEAT_TX` |
+| 2026-12-20 20:04 | 10307 | 407 | all delivered |
+| 2026-12-20 23:10 | 1640 | 124 | all delivered |
+| 2026-12-21 11:14 | 884 | 82 | one message not delivered, `CONTROLLER_HEARTBEAT_TX` in motion |
+| 2026-12-21 11:20 | 3885 | 240 | all delivered |
+| 2026-12-21 18:49, standstill 60 s | 18031 | 472 | all delivered |
+
+- Motor 4 and motor 6 had the same errors on 18 and 19 December. Motor 4 then read 0 errors in 21554 messages on 2026-12-25 21:13.
+- No flash was found between the last run with resend delays (2026-12-25 18:52) and the first without (21:01), so a wiring change is likely. Not confirmed: nobody recorded one.
+- Motor 5 since then: no resend delays in 669 timing checks (run 32b23635). This is indirect evidence. The Mode 7 runs of 2026-12-26 cannot be judged.
+- Each run now records its own counters (`RUN_CAN1`). Verified by simulation for Mode 3 only. Mode 7 uses the same code but was not simulated. Not checked on hardware.

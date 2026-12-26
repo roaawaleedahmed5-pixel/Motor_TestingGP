@@ -12,7 +12,7 @@ import shutil
 import time
 
 from ... import matlab_export
-from .analysis import calculate
+from .analysis import calculate, run_can
 from .telemetry import Sample
 
 SCHEMA = 1
@@ -132,7 +132,8 @@ class Recorder:
                 f"# {self.configuration['name']}\n\n"
                 f"Run {self.run_id}, node {self.configuration['node']}, Mode {self.configuration['mode']}.\n\n"
                 f"Outcome **{outcome}** ({reason}).\n\n"
-                f"Status observations {metrics['status_observations']}. Host queue drops {sum(self.drops.values())}.\n",
+                f"Status observations {metrics['status_observations']}. Host queue drops {sum(self.drops.values())}.\n\n"
+                f"CAN ACK errors: {run_can(metrics)}.\n",
                 encoding="utf-8")
         except (OSError, ValueError, KeyError) as exc:
             self.error = str(exc)

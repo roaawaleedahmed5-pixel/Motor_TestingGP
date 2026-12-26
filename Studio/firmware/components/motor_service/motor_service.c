@@ -2119,6 +2119,13 @@ static const char *mode_disabled(void)
     return speed_idle() && motor_lifecycle_disabled_status(test.status.statusword) ?
         NULL : "MODE_NOT_DISABLED";
 }
+/* CAN counters at both ends of a run, so the desktop can subtract them. Called
+ * only with the drive disabled or after the fault disposition, never in motion. */
+static void mode_can_report(const char *when)
+{
+    printf("MODE_CAN_REPORT,%s\n",when);
+    platform.report_transport();
+}
 static void mode_fault(const char *reason)
 {
     if (!strcmp(reason,"MODE_STOP_REQUESTED")) {
@@ -2146,6 +2153,7 @@ static void mode_fault(const char *reason)
             }
             printf("MOTOR_LIFECYCLE,FAULT_QUIESCED,reason=%s,disable=verified,sync=0,configuration=restored,rearm=0\n",reason);
             fflush(stdout);
+            mode_can_report("FAULT");
             return;
         }
         reason=cleanup_error;
@@ -2166,7 +2174,7 @@ static void mode_fault(const char *reason)
     test.status.reason=lock(reason);
     fault_diagnostics_eligible=!sdo_uncertain && !configuration.phase && test.obs.node;
     // Report only after containment/stop path; first TX fault retained by backend.
-    platform.report_transport();
+    mode_can_report("FAULT");
     if(cleanup_error) {
         printf("MOTOR_LIFECYCLE,FAULT_CLEANUP_FAILED,%s\n",cleanup_error);
         fflush(stdout);
@@ -2245,6 +2253,7 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
     dynamic_count=0;
     test.status.state=MODE_PREPARED;
     test.status.reason="NONE";
+    mode_can_report("PREPARED");
     test.lease=now()+3000000;
     test.next_poll=now();
     return NULL;
@@ -2452,6 +2461,7 @@ static void mode_finish_verified(bool stopped)
     test.finalizing=false;
     test.status.state=stopped?MODE_STOPPED:MODE_COMPLETE;
     if (test.end_after_stop) { test.heartbeat=false; test.status.state=MODE_OFF; }
+    mode_can_report("FINISHED");
 }
 
 static const char *mode_finish(bool stopped)
@@ -2865,6 +2875,7 @@ static const char *mode7_prepare(void)
     }
     test.status.step=0; test.status.total=motion_profile_total_cycles(&studio_mode7_profile);
     test.status.state=MODE_PREPARED; test.status.reason="NONE";
+    mode_can_report("PREPARED");
     test.lease=now()+3000000;
     return NULL;
 }

@@ -1,6 +1,6 @@
 """Engineering display definitions shared by results, comparison and history."""
 from . import storage
-from .analysis import _shutdown, number
+from .analysis import _shutdown, number, run_can
 
 UNAVAILABLE = "Unavailable"
 NOT_APPLICABLE = "Not applicable"
@@ -63,6 +63,7 @@ def report_rows(manifest, metrics):
     timing = diagnostics.get("MODE7_STREAM") or {}
     release = diagnostics.get("MODE7_RELEASE_DETAIL") or {}
     can = metrics.get("can") or {}
+    run = can.get("run") or {}
     hold = diagnostics.get("MODE7_FINAL_HOLD") or {}
     shutdown = metrics.get("shutdown") or {}
     export = metrics.get("firmware_export") or {}
@@ -93,6 +94,11 @@ def report_rows(manifest, metrics):
         ("Timing performance", "Maximum release lateness", only7(timing.get("release_max_us")), "microseconds", "Relative to cycle release"),
         ("Timing performance", "Maximum cycle duration", only7(release.get("cycle_max_us")), "microseconds", "Longest reported cycle"),
         ("Timing performance", "Maximum SYNC interval error", only7(timing.get("sync_interval_error_us")), "microseconds", "Largest deviation from nominal SYNC interval"),
+        ("CAN communication quality", "ACK errors in this run", run.get("ack_errors"), "errors", "Prepare to end of run. Each one was resent automatically"),
+        ("CAN communication quality", "Messages sent in this run", run.get("messages"), "messages", "Prepare to end of run"),
+        ("CAN communication quality", "Messages not delivered in this run", run.get("not_delivered"), "messages", "Prepare to end of run"),
+        ("CAN communication quality", "Transmit bit errors in this run", run.get("bit_errors"), "errors", "Prepare to end of run"),
+        ("CAN communication quality", "Receive errors in this run", run.get("receive_errors"), "errors", "Stuff, form and CRC errors, Prepare to end of run"),
         ("CAN communication quality", "Cumulative ACK observations", can.get("ack"), "observations", "Last reported controller counter"),
         ("CAN communication quality", "Run ACK observation delta", can.get("ack_delta"), "observations", "Requires counter snapshots near both run boundaries"),
         ("CAN communication quality", "ACK comparison span", can.get("ack_delta_span_s"), "s", "Time between the two controller snapshots"),

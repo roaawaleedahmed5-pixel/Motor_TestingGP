@@ -170,6 +170,43 @@ def _shutdown(events, samples, result):
             "stationary_evidence": summary.get("result")}
 
 
+def _run_can(events):
+    """CAN counters of this run: the firmware reports them after Prepare and at the end."""
+    names = ("tx_ok", "tx_att", "ack", "bit1", "bit0", "stuff", "form", "crc")
+    before = after = marker = None
+    for event in events:
+        if event["type"] == "MODE_CAN_REPORT":
+            marker = next(iter(event.get("labels", ())), None)
+        elif event["type"] == "TIVA_CAN_STATUS" and marker:
+            values = {name: number(event["fields"].get(name)) for name in names}
+            if marker == "PREPARED":
+                before, after = values, None
+            elif before and after is None:
+                after = values
+            marker = None
+    if not before or not after or None in (*before.values(), *after.values()):
+        return None
+    delta = {name: after[name] - before[name] for name in names}
+    if min(delta.values()) < 0:
+        return None     # the controller restarted in between
+    return {"messages": delta["tx_att"], "ack_errors": delta["ack"],
+            "not_delivered": delta["tx_att"] - delta["tx_ok"], "bit_errors": delta["bit1"] + delta["bit0"],
+            "receive_errors": delta["stuff"] + delta["form"] + delta["crc"]}
+
+
+def run_can(metrics):
+    """One line on the CAN health of a run. Older firmware did not record it."""
+    run = (metrics.get("can") or {}).get("run")
+    if not run:
+        return "Not recorded"
+    text = f"{run['ack_errors']} in {run['messages']} messages"
+    for key, name in (("not_delivered", "not delivered"), ("bit_errors", "bit errors"),
+                      ("receive_errors", "receive errors")):
+        if run[key]:
+            text += f", {run[key]} {name}"
+    return text
+
+
 def _can_metrics(events):
     counters = [(e["host_monotonic_ns"], e["fields"]) for e in events if e["type"] == "TIVA_CAN_STATUS"]
     fields = ("ack", "tec", "rec", "peak_tec", "peak_rec", "tx_ok", "tx_att", "rx_hw")
@@ -182,6 +219,7 @@ def _can_metrics(events):
     end = next((e["host_monotonic_ns"] for e in events if e["type"] == "MODE_STATE" and
                 e["fields"].get("state") in ("completed", "fault", "stopped") and
                 start is not None and e["host_monotonic_ns"] > start), None)
+    result["run"] = _run_can(events)
     result["ack_delta"] = None
     if start is not None and end is not None:
         prior = next(((t, number(v.get("ack"))) for t, v in reversed(counters) if t <= start), None)

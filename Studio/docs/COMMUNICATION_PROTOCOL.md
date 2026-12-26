@@ -184,6 +184,23 @@ STUDIO_TEL,1,<fixed-width hex payload>
 STUDIO_TEL_END,token=<token>,attempted=<decimal>,dropped=<decimal>,slot_wait=<decimal>,superseded=<decimal>,uart_rejected=<decimal>
 ```
 
+### CAN counters of a run (`RUN_CAN1`)
+
+The firmware prints two pairs of lines for each run, both with the drive disabled:
+
+```text
+MODE_CAN_REPORT,PREPARED|FINISHED|FAULT
+TIVA_CAN_STATUS,...,tx_ok=<n>,tx_att=<n>,...,ack=<n>,bit1=<n>,bit0=<n>,stuff=<n>,form=<n>,crc=<n>
+```
+
+The counters run since the controller started. The desktop subtracts the
+`PREPARED` values from the `FINISHED` or `FAULT` values. The result covers the time
+from Prepare to the end of the run, including any wait before Start. If a pair is
+missing or a counter went down, the result is "Not recorded". The firmware polls the
+error code, so the real number of ACK errors can be slightly higher.
+
+### Native telemetry
+
 Only a capable host sends the optional third STATUS field. The token is a
 nonzero unsigned 32-bit decimal value assigned to that capture. The usual MODE_STATE
 reply is still authoritative. Legacy commands keep their existing grammar. The

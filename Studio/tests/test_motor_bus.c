@@ -58,7 +58,14 @@ static void advance(int64_t us)
 static int64_t now_us(void) { return clock_us; }
 static void wait_step(void) { advance(500); }
 static bool clean(void) { return true; }
-static void report(void) {}
+static unsigned sent;
+/* Same line as the Tiva. One ACK error per 100 messages. Never while enabled. */
+static void report(void)
+{
+    assert(motors[0].cw==0);
+    printf("TIVA_CAN_STATUS,ready=1,fault=0,tx_ok=%u,tx_att=%u,ack=%u,bit1=0,bit0=0,stuff=0,form=0,crc=0\n",
+           sent,sent,sent/100);
+}
 static const char *ok(void) { head=tail; return NULL; }
 static CanBackendResult receive_timed(CanFrame *f,int64_t *t)
 {
@@ -71,6 +78,7 @@ static CanBackendResult receive(void *c,CanFrame *f) { int64_t t; (void)c; retur
 static CanBackendResult send(void *c,const CanFrame *f)
 {
     (void)c;
+    ++sent;
     advance(150);
     if (f->id==0x77f || f->id==0) {
         for (unsigned i=0;i<motor_count;++i)
