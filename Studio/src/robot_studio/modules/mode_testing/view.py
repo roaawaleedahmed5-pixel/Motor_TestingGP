@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 PROFILES = {
     1: "Position: 131072-count steps; "
        "2 absolute rounds and 2 relative moves (10 moves).",
-    3: "Velocity: 30/50 raw demands; "
+    3: "Velocity: 30 and 50 rpm at the motor (3.3 and 5.6 rpm at the output with the 9:1 gearbox); "
        "3 bidirectional rounds plus live speed changes (9 moves, 7 zero stops).",
     7: "Interpolation: 16384-count amplitude; 2 ms period; 2 s legs; "
        "0.8 s holds; one round (4800 cycles / 9.6 s).",
@@ -86,9 +86,9 @@ class ModeTestingView(QWidget):
             ("alarm", "Alarm"),
             ("sync", "SYNC state"),
             ("cache", "Position demand (raw)"),
-            ("velocity_target", "Velocity demand (raw)"),
+            ("velocity_target", "Motor speed demand (rpm)"),
             ("position", "Position feedback (counts)"),
-            ("velocity", "Velocity feedback (raw)"),
+            ("velocity", "Motor speed feedback (0.1 rpm)"),
             ("current", "Current feedback (raw)"),
         ):
             value = QLabel("—")
@@ -262,7 +262,7 @@ class ModeTestingView(QWidget):
         vel = r.velocity if r.velocity < 32768 else r.velocity - 65536
         units = " cycles" if r.mode == 7 else ""
         self.test_status.setText(f"{names[r.state]} | {r.step}/{r.total}{units} | Position {pos} | "
-                                 f"Velocity {vel} raw | SW 0x{r.statusword:04X} | {r.reason}")
+                                 f"Motor speed {vel / 10:g} rpm | SW 0x{r.statusword:04X} | {r.reason}")
         if r.state in (0,6):
             self.status.setText("Initialization no longer valid; requalify motor.")
         self._buttons()

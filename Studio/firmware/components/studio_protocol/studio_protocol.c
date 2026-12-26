@@ -430,6 +430,7 @@ void studio_dispatch(const char *line)
         }
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_PROFILE1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_SPEED166\n",id);
+        printf("STUDIO_CAP,3,%" PRIu32 ",MODE3_SPEED1494\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",BUS_SCAN1\n",id);
         printf("STUDIO_CAP,3,%" PRIu32 ",RUN_CAN1\n",id);
         printf("STUDIO,3,%" PRIu32 ",READY\n", id);

@@ -28,13 +28,16 @@ function [data, info, uniform] = load_motor_data(source)
 %   sample_id, time_us, operating_mode, target_velocity_raw, ... feedback_valid
 %                             unscaled drive values and Tiva times in microseconds,
 %                             for load_estimation_data
+%   gear_ratio, output_angle_deg, output_velocity_rpm, output_command_rpm
+%                             the same position and speed after the gearbox
 % Two columns are added here:
 %   velocity_rad_s            velocity_rpm * 2*pi/60
 %   applied_voltage_V         pwm_percent/100 * voltage_V
 %
-% The scales are the ones documented in the AVATAR M series manual. Which
-% shaft the velocity refers to, and the sign of the current, are not yet
-% confirmed by the manufacturer.
+% position_counts, velocity_rpm, command_velocity_rpm and velocity_rad_s are at
+% the MOTOR, before the gearbox (motor-end encoder, 32768 counts per turn, in the
+% AVATAR datasheet). The scales are from the AVATAR manual. The sign of the
+% current is not confirmed.
 arguments
     source (1,1) string
 end

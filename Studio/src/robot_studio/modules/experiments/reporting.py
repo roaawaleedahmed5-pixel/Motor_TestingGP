@@ -1,4 +1,5 @@
 """Engineering display definitions shared by results, comparison and history."""
+from ...communication.protocol import gear_ratio
 from . import storage
 from .analysis import _shutdown, number, run_can
 
@@ -32,8 +33,22 @@ def dataset_quality(manifest, metrics):
     return f"{status} · {lost} host drops, {reported} sequence gaps"
 
 
+def output_speeds(row, measured, requested):
+    """Measured (0.1 motor rpm) and requested (motor rpm) speed as output rpm.
+
+    Demonstration data is already in output rpm. A node with an unknown gear
+    ratio is shown at the motor side.
+    """
+    measured, requested = (None if value in (None, "") else float(value) for value in (measured, requested))
+    if row.get("source") in ("SYNTHETIC", "SYNTHETIC_SHUTDOWN"):
+        return measured, requested
+    gear = gear_ratio(row.get("node")) or 1
+    return (measured / 10 / gear if measured is not None else None,
+            requested / gear if requested is not None else None)
+
+
 def sequence_gaps(manifest, metrics):
-    if metrics.get("evidence_version") == 2:
+    if metrics.get("evidence_version") in (2, 3):
         return metrics.get("observed_sequence_gaps")
     # Older reports encoded absent sequence evidence as zero.
     if metrics.get("observed_sequence_gaps") or any(
@@ -48,7 +63,7 @@ def load_report(path):
     config = storage.json_file(path / "configuration.json")
     report = path / "metrics.json"
     metrics = storage.json_file(report) if report.is_file() else {}
-    if metrics.get("evidence_version") != 2:
+    if metrics.get("evidence_version") != 3:     # 3: requested speed in the unit of the measured one
         metrics = storage.analyze(path, manifest.get("firmware_result") or {})
     if (manifest.get("firmware_result") or {}).get("state") == "unknown" and (
             metrics.get("firmware_result") or {}).get("reported_by") == "MODE7_STREAM":
@@ -70,6 +85,10 @@ def report_rows(manifest, metrics):
     mode = manifest.get("mode")
     historical = manifest.get("provenance") == "historical activity"
 
+    def speed(value):
+        source = "SYNTHETIC" if manifest.get("provenance") == "synthetic" else None
+        return output_speeds({"source": source, "node": manifest.get("node")}, value, None)[0]
+
     def only7(value):
         return value if mode in (None, 7) else NOT_APPLICABLE
 
@@ -88,7 +107,7 @@ def report_rows(manifest, metrics):
          "Separate motor initialization readback"),
         ("Position performance", "Final observed position", metrics.get("final_position_snapshot"), "counts",
          "Last retained valid position · " + display(metrics.get("final_position_source"))),
-        ("Velocity performance", "Final observed velocity", metrics.get("final_velocity_snapshot"), "raw", "Last retained valid velocity"),
+        ("Velocity performance", "Final observed velocity", speed(metrics.get("final_velocity_snapshot")), "output rpm", "Last retained valid velocity"),
         ("Trajectory tracking", "Completed cycles", only7(timing.get("cycles")), "cycles", "Reported completed interpolation cycles"),
         ("Trajectory tracking", "Completion", only7(metrics.get("trajectory_completion_percent")), "%", "Completed cycles / planned cycles"),
         ("Timing performance", "Maximum release lateness", only7(timing.get("release_max_us")), "microseconds", "Relative to cycle release"),
@@ -139,12 +158,13 @@ def report_rows(manifest, metrics):
          if manifest.get("provenance") == "synthetic" else NOT_APPLICABLE, "Hz", "Generated sample series"),
     ]
     for category, key, unit in (("Position performance", "position_tracking", "counts"),
-                                ("Velocity performance", "velocity_tracking", "raw")):
+                                ("Velocity performance", "velocity_tracking", "output rpm")):
         data = metrics.get(key) or {}
         synthetic = manifest.get("provenance") == "synthetic"
         applicable = synthetic or (mode in (None, 7) if key == "position_tracking" else mode in (None, 3))
         for name, field in (("Mean absolute error", "mae"), ("RMS error", "rmse"), ("Peak error", "peak_absolute_error")):
-            rows.append((category, name, data.get(field) if applicable else NOT_APPLICABLE,
+            value = data.get(field) if key == "position_tracking" else speed(data.get(field))
+            rows.append((category, name, value if applicable else NOT_APPLICABLE,
                          unit, "Paired reference and feedback"))
     step = metrics.get("step_response") or {}
     for category, applicable_mode in (("Position performance", 1), ("Velocity performance", 3)):

@@ -41,7 +41,7 @@ On the motor (one motor, bolted down, nothing on the output):
 - [ ] T020 **BENCH** Fixed Mode 7 test, five times. Expected each time: `MODE7_STREAM,COMPLETE`. Save the `MODE7_FINAL_SAMPLE` lines of every run in `research.md`. If a run faults, record the reason and the samples before changing anything.
 - [ ] T021 Run `estimate_motor_parameters` on three real Mode 3 recordings with current and PWM. Compare R and Ke between them. Check the sign of the current against the direction of rotation and note it (question Q3).
 
-- [ ] T022 **BENCH** Speed steps for the 166 rpm limit, node 4, 5 or 6, bolted down, nothing on the output. One run each of 60, 80, 100, 130 and 166 rpm: hold 2 s, 0 rpm for 2 s, the same speed reversed for 2 s, 0 rpm. Go to the next speed only if the run completes, the overshoot is below 5 rpm and the voltage stays between 21.6 and 26.4 V. Write each result in `research.md`. Press STOP once at 100 rpm.
+- [ ] T022 **BENCH** Speed steps for the 166 rpm output limit, node 4, 5 or 6, bolted down, nothing on the output. One run each of 30, 50, 80, 120 and 166 rpm at the output (16.7 is done, runs b60087f1 and c9d1ea38): hold 2 s, 0 rpm for 2 s, the same speed reversed for 2 s, 0 rpm. Go to the next speed only if the run completes, the overshoot is below 5 % and the voltage stays between 21.6 and 26.4 V. Write each result in `research.md`. Press STOP once at 100 rpm.
 
 **Gate 1**: T010 to T022 done. Update the guide if anything behaved differently from what it says.
 

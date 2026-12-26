@@ -71,11 +71,13 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
  * copied at Prepare. Each step holds one speed for a fixed time and the last
  * step must be 0 rpm. Travel is not limited; speed and total time are. */
 #define MOTOR_PROFILE_MAX_STEPS 32U
-/* 166 rpm is the rated speed (Nn) on the M6030G9B nameplate: joints J4, J5 and
- * J6, nodes 4 to 6. The other joints are different models and stay at 50 rpm.
- * Bench evidence so far ends at 51 rpm; see research.md, "Speed limit 166 rpm",
- * for the steps that must pass before 166 rpm counts as verified. */
-#define MOTOR_PROFILE_MAX_RPM 166
+/* All speeds here are motor (rotor) rpm, the side the drive reports.
+ * 1494 is 166 rpm at the output times the 9:1 gearbox: the rated speed of the
+ * M6030G9 (joints J4, J5 and J6, nodes 4 to 6; the datasheet allows 1500 rated
+ * and 2000 maximum at the motor). Other joints are other models and stay at 50.
+ * Bench evidence so far ends at 150 motor rpm; see research.md, "Output speed
+ * limit", for the steps that must pass before 1494 counts as verified. */
+#define MOTOR_PROFILE_MAX_RPM 1494
 #define MOTOR_PROFILE_COMMON_RPM 50
 #define MOTOR_PROFILE_MIN_HOLD_MS 200U
 #define MOTOR_PROFILE_MAX_TOTAL_MS 60000U

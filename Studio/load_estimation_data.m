@@ -13,8 +13,8 @@ function data = load_estimation_data(source, motor, repository)
 %   data.channels  command, position, velocity and current with their own times
 %   data.applied_voltage_V   PWM fraction times supply voltage, one per row
 %
-% The scales are PROVISIONAL. They assume that the drive reports the motor
-% (rotor) side of the gearbox. See docs/PARAMETER_ESTIMATION.md.
+% The scales are PROVISIONAL: from the datasheet and manual (motor-end encoder,
+% gear 9:1 or 81:1), not yet measured. See docs/PARAMETER_ESTIMATION.md.
 arguments
     source (1,1) string
     motor (1,1) string {mustBeMember(motor, ["M6030G9","M8010","M8025"])}

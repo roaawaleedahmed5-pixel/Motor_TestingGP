@@ -16,14 +16,16 @@ from PySide6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
+from ...communication.protocol import gear_ratio
 from . import datasets, reporting, storage
 from .plot import MEASURED, REFERENCE, Plot, trace_segments
 from .profiles import preview, regression_profile, waypoint_csv
 from .segment_editor import SegmentEditor
 
+SPEED = "Output speed (rpm)"
 MEASURES = {
     "Position (counts)": ("actual_position", "reference_position", "position_time_us"),
-    "Velocity (raw)": ("actual_velocity", "reference_velocity", "velocity_time_us"),
+    SPEED: ("actual_velocity", "reference_velocity", "velocity_time_us"),
     "Current (raw)": ("current_raw", None, None),
     "Voltage (raw)": ("voltage_raw", None, "voltage_time_us"),
     "Statusword": ("statusword", None, "status_time_us"),
@@ -214,7 +216,7 @@ class ExperimentsView(QWidget):
             units = "velocity_raw" if mode == 3 else "counts"
             mode_help = {
                 1: "Position targets in counts. Set reference to absolute, previous_target, or experiment_start.",
-                3: "Velocity targets in raw units. Set ramp_ms to plan transitions.",
+                3: "Motor speed targets in rpm, before the gearbox. Set ramp_ms to plan transitions.",
                 7: "Smooth position segments in counts. Use even durations in ms, or import waypoints.",
             }
             self.custom_help.setText(mode_help[mode])
@@ -284,7 +286,7 @@ class ExperimentsView(QWidget):
         self.preview_note.setText(" · ".join(info))
         xy = [(p.time_ms/1000, p.value) for p in (points[1:] if mode == 1 else points)]
         self.preview_plot.draw([("Requested", xy, "line", REFERENCE[0])],
-                               "Planned time (s)", "Velocity (raw)" if mode == 3 else "Position (counts)", object())
+                               "Planned time (s)", "Motor speed (rpm)" if mode == 3 else "Position (counts)", object())
         if mode == 7:
             velocity = [((x+xp)/2, (y-yp)/(x-xp)) for (xp, yp), (x, y) in zip(xy, xy[1:]) if x > xp]
             self.preview_velocity.draw([("Estimated reference velocity", velocity, "line", REFERENCE[0])],
@@ -324,7 +326,7 @@ class ExperimentsView(QWidget):
         self.basis = QComboBox()
         self.basis.addItems(("Firmware acquisitions", "Host capture time", "Shutdown observations", "Synthetic model time"))
         self.signal = QComboBox()
-        self.signal.addItems(("No extra plot", "Position error (counts)", "Velocity error (raw)", "Current (raw)",
+        self.signal.addItems(("No extra plot", "Position error (counts)", "Output speed error (rpm)", "Current (raw)",
                               "Voltage (raw)", "Statusword", "Sampling interval (ms)", "CAN ACK observations",
                               "CAN transmit errors", "Feedback age (ms)"))
         self.autoscroll = QCheckBox("Auto-scroll")
@@ -379,7 +381,7 @@ class ExperimentsView(QWidget):
                     "node": recorder.configuration["node"], "host_monotonic_origin_ns": recorder.origin_ns,
                     "queue_drops": recorder.drops, "firmware_result": self.session.terminal,
                     "captured_count": recorder.sequence - recorder.drops["sample"]}
-        return [(manifest, list(self.session.events), [s.row() for s in self.session.samples], {})]
+        return [(manifest, list(self.session.events), [s.row() for s in list(self.session.samples)], {})]
 
     def _refresh_plot(self):
         key = (self.session.changed if not self._replays else 0, self._plot_revision)
@@ -416,7 +418,7 @@ class ExperimentsView(QWidget):
             scope = "Capture elapsed time (s) · historical logs use wall-clock offsets"
         extra = self.signal.currentText()
         self.extra_plot.setVisible(self.signal.currentIndex() != 0)
-        axes = [(self.plot, "Position (counts)"), (self.velocity_plot, "Velocity (raw)")]
+        axes = [(self.plot, "Position (counts)"), (self.velocity_plot, SPEED)]
         if self.signal.currentIndex():
             axes.append((self.extra_plot, extra))
         ranges = []
@@ -430,7 +432,7 @@ class ExperimentsView(QWidget):
                 synthetic = manifest.get("provenance") == "synthetic"
                 gap = 0.16 if synthetic else 0.40
                 step = (metric == "Position (counts)" and manifest["mode"] == 1) or (
-                    metric == "Velocity (raw)" and manifest["mode"] == 3)
+                    metric == SPEED and manifest["mode"] == 3)
                 if self.connect_lines.isChecked():
                     for segment in trace_segments(points, gap):
                         series.append((prefix+"Observed", segment, "solid" if len(segment) > 1 else "point",
@@ -485,11 +487,11 @@ class ExperimentsView(QWidget):
                     if event["type"] == "TIVA_CAN_STATUS" and str(raw).isdigit():
                         actual.append(((event["host_monotonic_ns"] - origin)/1e9, int(raw), len(actual)))
             return actual, reference, markers
-        error = metric in ("Position error (counts)", "Velocity error (raw)")
+        error = metric in ("Position error (counts)", "Output speed error (rpm)")
         rate = metric == "Sampling interval (ms)"
         age = metric == "Feedback age (ms)"
         if error:
-            metric = "Position (counts)" if metric.startswith("Position") else "Velocity (raw)"
+            metric = "Position (counts)" if metric.startswith("Position") else SPEED
         measured, requested, clock = MEASURES.get(metric, (None, None, None))
         rows = firmware if basis in (0, 3) else (statuses or firmware) if basis == 1 else rows
         previous = None
@@ -514,6 +516,8 @@ class ExperimentsView(QWidget):
                     continue
                 x = int(delta)/1e6
             value, demand = row.get(measured), row.get(requested)
+            if metric == SPEED:
+                value, demand = reporting.output_speeds(row, value, demand)
             if not error and measured == "actual_position" and demand in (None, ""):
                 demand = row.get("target_position")
             if rate:
@@ -526,12 +530,12 @@ class ExperimentsView(QWidget):
                     actual.append((x, (int(snapshot)-int(acquisition))/1000, seq))
             elif error:
                 if value not in (None, "") and demand not in (None, ""):
-                    actual.append((x, int(demand)-int(value), seq))
+                    actual.append((x, demand-value if metric == SPEED else int(demand)-int(value), seq))
             else:
                 if value not in (None, ""):
-                    actual.append((x, int(value), seq))
+                    actual.append((x, value if metric == SPEED else int(value), seq))
                 if demand not in (None, ""):
-                    reference.append((x, int(demand), seq))
+                    reference.append((x, demand if metric == SPEED else int(demand), seq))
         named_events = {"MOTION_PREFLIGHT": "Preflight", "MODE7_STREAM": "Stream ended",
                         "FAILURE": "Operation failed", "HISTORICAL_START_REQUEST": "Start requested",
                         "START_ACKNOWLEDGED": "Start accepted", "DEMO_START": "Demo start",
@@ -610,8 +614,9 @@ class ExperimentsView(QWidget):
         if self.session.capturing and not self._replays:
             age_ms = max(0, (monotonic_ns()-int(latest["host_monotonic_ns"]))/1e6)
             freshness += f" · last received {age_ms:.0f} ms ago"
+        speed, _ = reporting.output_speeds(latest, feedback("actual_velocity"), None)
         self.dashboard_details.setText(
-            f"Position {reporting.display(feedback('actual_position'))} counts · Velocity {reporting.display(feedback('actual_velocity'))} raw · "
+            f"Position {reporting.display(feedback('actual_position'))} counts · Output speed {reporting.display(None if speed is None else round(speed, 2))} rpm · "
             f"Current {reporting.display(feedback('current_raw'))} raw · Voltage {reporting.display(feedback('voltage_raw'))} raw · CAN {health}\n"
             f"{latest['source']} · {reporting.display(frequency)} Hz · {recorded} samples · {loss_label} sequence gaps · "
             f"{sum((manifest.get('queue_drops') or {}).values())} host drops · {freshness}")
@@ -642,7 +647,7 @@ class ExperimentsView(QWidget):
         self.timeline = table(("Capture (s)", "Wall timestamp", "Event", "Details"))
         self.timeline.setColumnWidth(1, 185)
         self.timeline.setColumnWidth(2, 160)
-        self.shutdown = table(("Phase", "From disable (s)", "Position (counts)", "Velocity (raw)",
+        self.shutdown = table(("Phase", "From disable (s)", "Position (counts)", "Motor speed (0.1 rpm)",
                                "Statusword", "Current (raw)", "NMT", "Source"))
         self.shutdown.setColumnWidth(0, 175)
         self.diagnostics = QTabWidget()
@@ -849,7 +854,7 @@ class ExperimentsView(QWidget):
             put_rows(self.timeline, [(None, None, "No events", "This dataset has no retained events.")])
         timed = [row for row in records if row[1] is not None]
         for plot, column, unit in ((self.shutdown_position, 2, "Position (counts)"),
-                                   (self.shutdown_velocity, 3, "Velocity (raw)")):
+                                   (self.shutdown_velocity, 3, "Motor speed (0.1 rpm)")):
             series = []
             for index, phase in enumerate(("Pre-disable hold", "Post-disable check", "Fault-triggering check", "Passive after fault")):
                 xy = [(row[1], row[column]) for row in timed if row[0] == phase and row[column] is not None]
@@ -1041,5 +1046,5 @@ class ExperimentsView(QWidget):
                     self._message(str(exc))
         elif (recorder and self.session.capturing and self.tabs.currentWidget() is self.results_page
               and self._selection_path in (None, recorder.path)):
-            self._show_timeline(self.session.events, recorder.origin_ns)
+            self._show_timeline(list(self.session.events), recorder.origin_ns)
         self._refresh_plot()

@@ -272,16 +272,34 @@ class SettlingSettings:
 
 
 PROFILE_MAX_STEPS = 32
-PROFILE_MAX_RPM = 166           # rated speed of the M6030G9B (J4, J5, J6), with capability MODE3_SPEED166
-PROFILE_COMMON_RPM = 50         # every other joint, and older firmware
+# The drive and the Tiva work in motor (rotor) rpm; the operator sees output rpm.
+# Reductions from the AVATAR datasheets: M6030G9 9:1, M8010 and M8025 81:1.
+GEAR_RATIOS = {1: 81, 2: 81, 3: 81, 4: 9, 5: 9, 6: 9}
+COUNTS_PER_MOTOR_TURN = 32768
+PROFILE_MAX_RPM = 1494          # motor side: 166 rpm at the output of the M6030G9 (J4, J5, J6)
+PROFILE_COMMON_RPM = 50         # motor side: every other joint, and older firmware
 PROFILE_FAST_NODES = (4, 5, 6)
 PROFILE_MIN_HOLD_MS = 200
 PROFILE_MAX_TOTAL_MS = 60_000
 
 
+def gear_ratio(node):
+    """Motor turns per output turn for this joint, or None for an unknown node."""
+    return GEAR_RATIOS.get(int(node)) if node not in (None, "") else None
+
+
+def profile_speed_limit(node, capabilities):
+    """Highest custom table speed in motor rpm for this motor and firmware."""
+    if node is not None and node not in PROFILE_FAST_NODES:
+        return PROFILE_COMMON_RPM
+    if "MODE3_SPEED1494" in capabilities:
+        return PROFILE_MAX_RPM
+    return 166 if "MODE3_SPEED166" in capabilities else PROFILE_COMMON_RPM
+
+
 @dataclass(frozen=True)
 class VelocityProfile:
-    """Custom Mode 3 table: ((speed in rpm, hold time in ms), ...).
+    """Custom Mode 3 table: ((motor speed in rpm, hold time in ms), ...).
 
     The firmware applies the same limits again. The last step must be 0 rpm.
     """

@@ -17,44 +17,56 @@ from PySide6.QtWidgets import (
 
 from ... import matlab_export
 from ...communication.protocol import (
-    PROFILE_COMMON_RPM, PROFILE_FAST_NODES, PROFILE_MAX_RPM, PROFILE_MAX_STEPS, PROFILE_MAX_TOTAL_MS, ProtocolError, VelocityProfile,
+    PROFILE_MAX_RPM, PROFILE_MAX_STEPS, PROFILE_MAX_TOTAL_MS, ProtocolError, VelocityProfile, gear_ratio,
+    profile_speed_limit,
 )
 from ..experiments.plot import MEASURED, REFERENCE, Plot
 
-READOUTS = (("position_counts", "Position", "counts", "{:.0f}"), ("velocity_rpm", "Velocity", "rpm", "{:.1f}"),
+READOUTS = (("position_counts", "Position", "counts", "{:.0f}"), ("output_velocity_rpm", "Output speed", "rpm", "{:.2f}"),
             ("current_A", "Current", "A", "{:.3f}"), ("voltage_V", "Voltage", "V", "{:.2f}"),
             ("pwm_percent", "PWM", "%", "{:.1f}"))
-PLOTS = (("velocity_rpm", "Velocity (rpm)", "command_velocity_rpm"),
+PLOTS = (("output_velocity_rpm", "Output speed (rpm)", "output_command_rpm"),
          ("position_counts", "Position (counts)", "command_position_counts"),
          ("current_A", "Current (A)", None), ("pwm_percent", "PWM (%)", None))
 CUSTOM = "custom"
 PROFILE_CAPABILITY = "MODE3_PROFILE1"
-SPEED_CAPABILITY = "MODE3_SPEED166"
+PROVEN_MOTOR_RPM = 150      # highest motor speed completed on the bench so far, see research.md
 AUXILIARY_CAPABILITY = "MODE_OBSERVE_AUX1"
 STOP_STEP = (0, 1000)       # added automatically when the table does not end at 0 rpm
-DEFAULT_TABLE = ((20, 3.0), (40, 3.0), (0, 2.0), (-20, 3.0))
-TABLE_HEADER = ["speed_rpm", "hold_s"]
+DEFAULT_TABLES = {81: ((0.2, 3.0), (0.4, 3.0), (0, 2.0), (-0.2, 3.0))}
+DEFAULT_TABLE = ((2, 3.0), (4, 3.0), (0, 2.0), (-2, 3.0))
+DEFAULT_GEAR = 9            # until a motor is detected
+TABLE_HEADER = ["output_rpm", "hold_s"]
+OLD_TABLE_HEADER = ["speed_rpm", "hold_s"]      # saved by older versions, in motor rpm
 
 
-def profile_from_rows(rows, max_rpm=PROFILE_MAX_RPM):
-    """Build the table sent to the Tiva from (speed rpm, hold s) text pairs.
+def limit_text(motor_rpm, gear):
+    """The limit at the output, rounded down so that the shown value is accepted."""
+    return f"{math.floor(motor_rpm / gear * 10) / 10:g}"
 
-    Raises ValueError with a message for the operator. A final stop step is
-    added when the last speed is not 0.
+
+def profile_from_rows(rows, max_motor_rpm=PROFILE_MAX_RPM, gear=DEFAULT_GEAR):
+    """Build the table sent to the Tiva from (output rpm, hold s) text pairs.
+
+    The drive takes whole motor rpm, so an output speed is rounded to the
+    nearest 1/gear rpm. Raises ValueError with a message for the operator. A
+    final stop step is added when the last speed is not 0.
     """
     steps = []
+    limit = limit_text(max_motor_rpm, gear)
     for number, (speed, hold) in enumerate(rows, 1):
         try:
             rpm, seconds = float(speed), float(hold)
         except (TypeError, ValueError):
             raise ValueError(f"Step {number}: type a number for speed and time") from None
-        if not math.isfinite(rpm) or rpm != int(rpm):
-            raise ValueError(f"Step {number}: speed must be a whole number of rpm")
-        if abs(rpm) > max_rpm:
-            raise ValueError(f"Step {number}: speed must be between -{max_rpm} and {max_rpm} rpm")
+        if not math.isfinite(rpm) or abs(round(rpm * gear)) > max_motor_rpm:
+            raise ValueError(f"Step {number}: output speed must be between -{limit} and {limit} rpm")
+        motor_rpm = round(rpm * gear)
+        if rpm and not motor_rpm:
+            raise ValueError(f"Step {number}: the slowest output speed is {1 / gear:.3f} rpm")
         if not 0 < seconds <= PROFILE_MAX_TOTAL_MS / 1000:
             raise ValueError(f"Step {number}: hold time must be between 0.2 and {PROFILE_MAX_TOTAL_MS // 1000} s")
-        steps.append((int(rpm), round(seconds * 1000)))
+        steps.append((motor_rpm, round(seconds * 1000)))
     if not steps:
         raise ValueError("Add at least one step")
     if steps[-1][0]:
@@ -127,7 +139,8 @@ class SimpleView(QWidget):
         mode_view.mode.currentIndexChanged.connect(self._follow_test)
         self.capabilities = frozenset()
         self._profile_error = ""
-        self._speed_limit = PROFILE_MAX_RPM
+        self._speed_limit = PROFILE_MAX_RPM     # motor rpm
+        self._gear = DEFAULT_GEAR
         self.name = QLineEdit(maxLength=100, placeholderText="Optional, e.g. J4 velocity test")
         self.name.textChanged.connect(experiments_view.run_name.setText)
         experiments_view.run_name.textChanged.connect(self.name.setText)
@@ -142,7 +155,7 @@ class SimpleView(QWidget):
         self.table_group = QGroupBox("Speed table")
         box = QVBoxLayout(self.table_group)
         self.table = QTableWidget(0, 2)
-        self.table.setHorizontalHeaderLabels([f"Speed (±{PROFILE_MAX_RPM} rpm)", "Hold (0.2–60 s)"])
+        self.table.setHorizontalHeaderLabels(self._table_titles())
         self.table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.Stretch)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setFixedHeight(125)
@@ -246,11 +259,11 @@ class SimpleView(QWidget):
         return self.motor_choice.currentData()
 
     def _limit_for(self, node, connected):
-        """Highest table speed the connected firmware accepts for this motor."""
-        if connected and (SPEED_CAPABILITY not in self.capabilities or
-                          node is not None and node not in PROFILE_FAST_NODES):
-            return PROFILE_COMMON_RPM
-        return PROFILE_MAX_RPM
+        """Highest table speed (motor rpm) the connected firmware accepts for this motor."""
+        return profile_speed_limit(node, self.capabilities) if connected else PROFILE_MAX_RPM
+
+    def _table_titles(self):
+        return [f"Output (±{limit_text(self._speed_limit, self._gear)} rpm)", "Hold (0.2–60 s)"]
 
     def _choose_supply(self, *_):
         value = self.supply.currentData()
@@ -301,7 +314,7 @@ class SimpleView(QWidget):
 
     def _add_row(self):
         if self.table.rowCount() < PROFILE_MAX_STEPS:
-            self._set_rows([*self._rows(), ("20", "2")])
+            self._set_rows([*self._rows(), (f"{DEFAULT_TABLES.get(self._gear, DEFAULT_TABLE)[0][0]:g}", "2")])
             self._table_changed()
 
     def _remove_row(self):
@@ -317,12 +330,15 @@ class SimpleView(QWidget):
         try:
             with Path(source).open(encoding="utf-8-sig", newline="") as stream:
                 rows = list(csv.reader(stream))
-            if not rows or [cell.strip() for cell in rows[0]] != TABLE_HEADER:
-                raise ValueError("The first line must be: speed_rpm,hold_s")
+            header = [cell.strip() for cell in rows[0]] if rows else None
+            if header not in (TABLE_HEADER, OLD_TABLE_HEADER):
+                raise ValueError("The first line must be: output_rpm,hold_s")
             rows = [tuple(cell.strip() for cell in row) for row in rows[1:] if row]
             if any(len(row) != 2 for row in rows) or len(rows) > PROFILE_MAX_STEPS:
                 raise ValueError(f"Use two columns and at most {PROFILE_MAX_STEPS} steps")
-            profile_from_rows(rows, self._speed_limit)
+            if header == OLD_TABLE_HEADER:      # the motor must turn as before
+                rows = [(f"{float(speed) / self._gear:.4g}", hold) for speed, hold in rows]
+            profile_from_rows(rows, self._speed_limit, self._gear)
         except (OSError, ValueError, csv.Error) as exc:
             self.table_note.setText(f"Not loaded: {exc}")
             return
@@ -343,14 +359,18 @@ class SimpleView(QWidget):
         self._profile_error = ""
         if self.test.currentData() == CUSTOM:
             try:
-                profile = profile_from_rows(self._rows(), self._speed_limit)
+                profile = profile_from_rows(self._rows(), self._speed_limit, self._gear)
                 steps = profile.steps
                 added = " A stop step (0 rpm, 1 s) is added at the end." if len(steps) > self.table.rowCount() else ""
-                fast = ("" if max(abs(s[0]) for s in steps) <= PROFILE_COMMON_RPM else
-                        " Above 50 rpm is not proven on the bench yet: go up in steps (60, 80, 100, 130, 166).")
+                top = max(abs(s[0]) for s in steps)
+                fast = ("" if top <= PROVEN_MOTOR_RPM else
+                        f" Above {limit_text(PROVEN_MOTOR_RPM, self._gear)} rpm is not proven on the bench yet: "
+                        "go up in steps (30, 50, 80, 120, 166).")
                 self.table_note.setText(
                     f"{len(steps)} steps, {sum(s[1] for s in steps) / 1000:g} s. Limits: "
-                    f"±{self._speed_limit} rpm, {PROFILE_MAX_TOTAL_MS // 1000} s in total. "
+                    f"±{limit_text(self._speed_limit, self._gear)} rpm at the output, "
+                    f"{PROFILE_MAX_TOTAL_MS // 1000} s in total. "
+                    f"Fastest step: {top / self._gear:.4g} rpm output = {top} rpm motor (gear {self._gear}:1). "
                     f"The motor turns freely with no travel limit.{added}{fast}")
             except ValueError as exc:
                 self._profile_error = str(exc)
@@ -383,9 +403,14 @@ class SimpleView(QWidget):
     def set_context(self, node, connected, busy, state, result, problem):
         self._context = (node, connected, busy, state, result, problem)
         limit = self._limit_for(node, connected)
-        if limit != self._speed_limit:
-            self._speed_limit = limit
-            self.table.setHorizontalHeaderLabels([f"Speed (±{limit} rpm)", "Hold (0.2–60 s)"])
+        gear = DEFAULT_GEAR if node is None else gear_ratio(node) or 1
+        if (limit, gear) != (self._speed_limit, self._gear):
+            untouched = self._rows() == [(f"{speed:g}", f"{hold:g}")
+                                         for speed, hold in DEFAULT_TABLES.get(self._gear, DEFAULT_TABLE)]
+            self._speed_limit, self._gear = limit, gear
+            if untouched:
+                self._set_rows(DEFAULT_TABLES.get(gear, DEFAULT_TABLE))
+            self.table.setHorizontalHeaderLabels(self._table_titles())
             self._table_changed()       # checks the table again, then returns here
             return
         moving = state in (3, 4)
@@ -452,7 +477,7 @@ class SimpleView(QWidget):
         recorder = self.session.recorder
         if self.session.changed != self._drawn and self.isVisible():
             self._drawn = self.session.changed
-            rows = matlab_export.table(sample.row() for sample in self.session.samples)
+            rows = matlab_export.table(sample.row() for sample in list(self.session.samples))
             for index, (key, title, command) in enumerate(PLOTS):
                 series = [("Measured", [(r["time_s"], r[key]) for r in rows if r[key] == r[key]],
                            "solid", MEASURED[0])]

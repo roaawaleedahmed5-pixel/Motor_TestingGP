@@ -49,7 +49,7 @@ def test_example_file_is_current():
     with EXAMPLE.open(newline="") as stream:
         saved = list(csv.reader(stream))
     assert saved[0] == list(matlab_export.COLUMNS)
-    expected = [[matlab_export._text(row[name]) for name in matlab_export.COLUMNS] for row in rows()]
+    expected = [[matlab_export._text(row.get(name, float("nan"))) for name in matlab_export.COLUMNS] for row in rows()]
     assert saved[1:] == expected and len(expected) == 800
 
 

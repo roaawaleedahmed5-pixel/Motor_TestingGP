@@ -236,9 +236,9 @@ def test_portable_wire_and_preview_against_c(tmp_path):
                     str(studio / "tests/test_studio_observation.c"), str(wire / "studio_protocol.c"),
                     "-o", str(executable)], check=True)
     lines = subprocess.check_output([str(executable)], text=True).splitlines()
-    assert lines[1:9] == ["STUDIO_CAP,3,11,MODE_OBSERVE1", "STUDIO_CAP,3,11,MODE_OBSERVE20",
+    assert lines[1:10] == ["STUDIO_CAP,3,11,MODE_OBSERVE1", "STUDIO_CAP,3,11,MODE_OBSERVE20",
                           "STUDIO_CAP,3,11,MODE_OBSERVE_AUX1", "STUDIO_CAP,3,11,MODE3_PROFILE1",
-                          "STUDIO_CAP,3,11,MODE3_SPEED166", "STUDIO_CAP,3,11,BUS_SCAN1",
+                          "STUDIO_CAP,3,11,MODE3_SPEED166", "STUDIO_CAP,3,11,MODE3_SPEED1494", "STUDIO_CAP,3,11,BUS_SCAN1",
                           "STUDIO_CAP,3,11,RUN_CAN1", "STUDIO,3,11,READY"]
     assert [line for line in lines if line.startswith(("STUDIO,3,31", "STUDIO,3,32", "STUDIO,3,33", "STUDIO,3,34"))] == [
         "STUDIO,3,31,NODES,2,4,5,6,127", "STUDIO,3,32,SELECTED,4", "STUDIO,3,33,ERR,BUS_SCAN_FIRST"]

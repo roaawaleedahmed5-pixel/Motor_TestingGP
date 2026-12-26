@@ -9,7 +9,7 @@ import pytest
 STUDIO = Path(__file__).resolve().parents[1]
 ROOT = STUDIO.parent
 SOURCE = STUDIO / "tests/test_motor_bus.c"
-SCENARIOS = ("speed", "short_steps", "overspeed_slow", "overspeed_fast", "stop_fast", "other_joint", "scan",
+SCENARIOS = ("speed", "rated", "rated_stop", "rated_overspeed", "too_weak", "short_steps", "overspeed_slow", "overspeed_fast", "stop_fast", "other_joint", "scan",
              "scan_seven", "scan_conflict", "scan_single", "new_motor", "six_run", "peer_silent", "peer_enabled",
              "peer_emergency", "peer_restart", "peer_stopped")
 

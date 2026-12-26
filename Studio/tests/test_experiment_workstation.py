@@ -209,7 +209,7 @@ def test_mode7_live_host_fallback_until_native_arrives(tmp_path, monkeypatch):
         page._refresh_plot()
         assert page.basis.currentIndex() == 0 and page._rendered_basis == 1
         assert [p.y() for p in page.plot.chart().series()[0].points()] == [301]
-        assert [p.y() for p in page.velocity_plot.chart().series()[0].points()] == [6]
+        assert [p.y() for p in page.velocity_plot.chart().series()[0].points()] == [pytest.approx(6 / 10 / 9)]     # output rpm
         assert "Host status fallback" in page.plot_note.text()
         session._sample(Sample(session.recorder.run_id, 5, 7, "MODE_OBSERVE1", "running",
                                now+20_000_000, time_ns(), firmware_sequence=0, firmware_time_us=12300,

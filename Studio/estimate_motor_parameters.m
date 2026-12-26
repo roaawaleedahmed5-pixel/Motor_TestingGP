@@ -43,6 +43,11 @@ if ~any(isfinite(i)) || ~any(isfinite(v))
     error("estimate_motor_parameters:noCurrent", ...
         "This recording has no current or PWM. Record a moving test with firmware that reports them.");
 end
+if max(abs(data.velocity_rpm)) > 5 && max(i) - min(i) <= 0.008
+    warning("estimate_motor_parameters:currentStuck", ...
+        "The reported current stays between %.3f and %.3f A while the motor moves. Only the speed and voltage are usable; R, J, B and Tc below are meaningless.", ...
+        min(i), max(i));
+end
 
 % A drive may report current as a magnitude. Give it the sign of the applied voltage.
 params.current_sign_assumed = false;

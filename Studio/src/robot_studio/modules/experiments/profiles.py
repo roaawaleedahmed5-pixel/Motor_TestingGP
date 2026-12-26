@@ -137,7 +137,7 @@ def regression_profile(mode):
                 (131072, 0, -131072, 0, 131072, 0, -131072, 0, 131072, -131072), 1)
         ]
     if mode == 3:
-        return "velocity request (raw)", [
+        return "motor speed request (rpm)", [
             Reference(index, target) for index, target in enumerate(
                 (30, 0, -30, 0, 30, 0, -30, 0, 30, 0, -30, 0, 30, 50, 30, 0), 1)
         ]

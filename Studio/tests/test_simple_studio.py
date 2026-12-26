@@ -1,5 +1,6 @@
 """Simple Test page, current/PWM recording and the MATLAB CSV. No hardware."""
 from datetime import datetime
+from unittest.mock import patch
 import csv
 import math
 
@@ -244,7 +245,7 @@ def test_simple_page_guides_the_operator(tmp_path):
         window.show()
         path = velocity_run(window.experiments)
         simple.refresh()
-        assert simple.readouts["velocity_rpm"].text() == "0.0" and simple.readouts["current_A"].text() == "0.000"
+        assert simple.readouts["output_velocity_rpm"].text() == "0.00" and simple.readouts["current_A"].text() == "0.000"
         assert str(path / matlab_export.FILE_NAME) in simple.saved.text() and simple.save_as.isEnabled()
         assert not math.isnan(float(simple.readouts["voltage_V"].text()))
     finally:
@@ -298,12 +299,15 @@ class FakeTiva:
 def test_custom_table_rules():
     from robot_studio.communication.protocol import ProtocolError, VelocityProfile, profile_command
     from robot_studio.modules.simple.view import profile_from_rows
-    assert profile_from_rows([("20", "3"), ("-40", "2.5")]).steps == ((20, 3000), (-40, 2500), (0, 1000))
-    assert profile_from_rows([("20", "3"), ("0", "2")]).steps == ((20, 3000), (0, 2000))
+    # Typed at the output, sent to the drive at the motor: 9 motor turns per output turn.
+    assert profile_from_rows([("20", "3"), ("-40", "2.5")]).steps == ((180, 3000), (-360, 2500), (0, 1000))
+    assert profile_from_rows([("20", "3"), ("0", "2")]).steps == ((180, 3000), (0, 2000))
+    assert profile_from_rows([("2.5", "1")]).steps[0] == (22, 1000)
+    assert profile_from_rows([("0.5", "1")], 50, 81).steps[0] == (40, 1000)
     for rows, message in (([("167", "1")], "between -166 and 166"), ([("20", "0.1")], "at least 0.2"),
-                          ([("20.5", "1")], "whole number"), ([("x", "1")], "type a number"),
-                          ([("inf", "1")], "whole number"), ([("1e999", "1")], "whole number"),
-                          ([("nan", "1")], "whole number"), ([("20", "inf")], "hold time"),
+                          ([("0.01", "1")], "slowest output speed is 0.111"), ([("x", "1")], "type a number"),
+                          ([("inf", "1")], "between"), ([("1e999", "1")], "between"),
+                          ([("nan", "1")], "between"), ([("20", "inf")], "hold time"),
                           ([("20", "30"), ("20", "30")], "at most 60"), ([], "at least one step"),
                           ([("10", "1")] * 32, "1 to 32")):
         with pytest.raises(ValueError, match=message):
@@ -314,10 +318,11 @@ def test_custom_table_rules():
     assert profile_command(9, 2, -30, 1500) == "PROFILE_STEP,9,2,-30,1500"
     assert len("PROFILE_STEP,4294967295,31,-50,60000") < 64      # Tiva line buffer
     with pytest.raises(ProtocolError):
-        profile_command(9, 0, 167, 1000)
-    assert profile_from_rows([("166", "1")]).steps[0] == (166, 1000)
-    with pytest.raises(ValueError, match="between -50 and 50"):
-        profile_from_rows([("51", "1")], 50)
+        profile_command(9, 0, 1495, 1000)
+    assert profile_from_rows([("166", "1")]).steps[0] == (1494, 1000)
+    with pytest.raises(ValueError, match="between -5.5 and 5.5"):
+        profile_from_rows([("6", "1")], 50)
+    assert profile_from_rows([("18.4", "1")], 166).steps[0] == (166, 1000)
     assert mode_command(9, "PREPARE", 3, SettlingSettings(), profile_steps=3) == "MODE_PREPARE,9,3,1200,3,20,3"
     assert mode_command(9, "PREPARE", 3, SettlingSettings()) == "MODE_PREPARE,9,3,1200,3,20"
     with pytest.raises(ProtocolError):
@@ -372,7 +377,7 @@ def test_simple_page_custom_speed_table(tmp_path):
         app.processEvents()
         assert window.minimumSizeHint().height() <= 700     # STOP must fit on a laptop screen
         assert not simple.table_group.isHidden() and modes.mode.currentData() == 3
-        assert modes.custom_profile.steps == ((20, 3000), (40, 3000), (0, 2000), (-20, 3000), (0, 1000))
+        assert modes.custom_profile.steps == ((18, 3000), (36, 3000), (0, 2000), (-18, 3000), (0, 1000))
         assert len(modes.prepare_args()) == 3 and "stop step" in simple.table_note.text()
 
         window._connected, window._mode_node = True, 4
@@ -389,12 +394,12 @@ def test_simple_page_custom_speed_table(tmp_path):
         assert modes.prepare_button.isEnabled()
         assert simple.prepare.isEnabled() and "Prepare" in simple.hint.text()
 
-        simple.table.item(1, 0).setText("80")
+        simple.table.item(1, 0).setText("8")
         assert modes.custom_profile is None and not simple.prepare.isEnabled()
-        assert "between -50 and 50" in simple.hint.text()
+        assert "between -5.5 and 5.5" in simple.hint.text()
         # An invalid table never falls back to the previous table or the fixed test.
         for text in ("inf", "1e999", "abc"):
-            simple.table.item(1, 0).setText("45")
+            simple.table.item(1, 0).setText("5")
             assert modes.prepare_button.isEnabled()
             simple.table.item(1, 0).setText(text)
             assert modes.custom_profile is None and "Step 2" in simple.table_note.text()
@@ -406,18 +411,18 @@ def test_simple_page_custom_speed_table(tmp_path):
         assert modes.prepare_button.isEnabled() and len(modes.prepare_args()) == 2
         simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
         assert not modes.prepare_button.isEnabled()
-        simple.table.item(1, 0).setText("45")
+        simple.table.item(1, 0).setText("5")
         assert modes.custom_profile.steps[1] == (45, 3000) and simple.prepare.isEnabled()
 
         # A recording keeps the table that was run.
         token = window.experiments.begin({"node": 4, "mode": 3, "name": "custom", "type": "custom velocity profile",
-                                          "profile": [{"speed_rpm": 20, "hold_ms": 3000},
-                                                      {"speed_rpm": 0, "hold_ms": 1000}]}, "MODE_START")
+                                          "profile": [{"speed_rpm": 18, "output_rpm": 2.0, "hold_ms": 3000},
+                                                      {"speed_rpm": 0, "output_rpm": 0.0, "hold_ms": 1000}]}, "MODE_START")
         assert token
         recorder = window.experiments.recorder
         window.experiments.finish("interrupted", "test")
         assert recorder.done.wait(5)
-        assert (recorder.path / "profile.csv").read_text().splitlines()[1:] == ["1,20,3000", "2,0,1000"]
+        assert (recorder.path / "profile.csv").read_text().splitlines()[1:] == ["1,18,2.0,3000", "2,0,0.0,1000"]
 
         simple.test.setCurrentIndex(simple.test.findData(1))
         assert simple.table_group.isHidden() and modes.custom_profile is None and modes.mode.currentData() == 1
@@ -469,20 +474,61 @@ def test_speed_limit_follows_firmware_and_motor(tmp_path):
         simple, modes = window.simple_view, window.mode_view
         simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
         simple.table.item(0, 0).setText("166")
-        assert modes.custom_profile.steps[0] == (166, 3000)
+        assert modes.custom_profile.steps[0] == (1494, 3000)
         assert "not proven on the bench" in simple.table_note.text()
         old = frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
         window._connected = True
-        for node, capabilities, allowed in ((4, old, False), (4, old | {"MODE3_SPEED166"}, True),
-                                            (2, old | {"MODE3_SPEED166"}, False), (6, old | {"MODE3_SPEED166"}, True)):
+        middle = old | {"MODE3_SPEED166"}
+        new = middle | {"MODE3_SPEED1494"}
+        # Shown at the output. The same motor limit is 9 times lower on joint 2 (gear 81).
+        for node, capabilities, limit in ((4, old, "5.5"), (4, middle, "18.4"), (4, new, "166"),
+                                          (2, new, "0.6"), (6, new, "166")):
             window._mode_node, window._capabilities = node, capabilities
             window._controls()
-            assert (modes.custom_profile is not None) == allowed, (node, capabilities)
-            limit = 166 if allowed else 50
+            assert (modes.custom_profile is not None) == (limit == "166"), (node, capabilities)
             assert f"±{limit} rpm" in simple.table.horizontalHeaderItem(0).text()
     finally:
         window.close()
         app.processEvents()
+
+
+def test_untouched_table_always_fits_the_detected_joint(tmp_path):
+    from robot_studio.main_window import MainWindow
+    from robot_studio.modules.simple.view import CUSTOM
+    app = QApplication.instance() or QApplication([])
+    window = MainWindow()
+    try:
+        window.experiments.root = tmp_path
+        simple, modes = window.simple_view, window.mode_view
+        simple.test.setCurrentIndex(simple.test.findData(CUSTOM))
+        window._connected, window._capabilities = True, frozenset({"MODE_OBSERVE1", "MODE3_PROFILE1"})
+        for node, first in ((4, 18), (1, 16), (5, 18)):
+            window._mode_node = node
+            window._controls()
+            assert modes.custom_profile.steps[0] == (first, 3000)
+        # A table saved by an older version holds motor rpm and must turn the motor as before.
+        saved = tmp_path / "old.csv"
+        saved.write_text("speed_rpm,hold_s\n45,2\n0,1\n", encoding="utf-8")
+        with patch("robot_studio.modules.simple.view.QFileDialog.getOpenFileName", return_value=(str(saved), "")):
+            simple._load_table()
+        assert modes.custom_profile.steps == ((45, 2000), (0, 1000)) and simple.table.item(0, 0).text() == "5"
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_csv_and_plots_show_the_output_side():
+    from robot_studio.modules.experiments.reporting import output_speeds
+    rows = [native(0, 100, speed=90, sent=50, node="4", actual_velocity="900"),
+            native(1, 200, speed=90, sent=50, node="4", actual_velocity="900", actual_position=str(7 + 9 * 32768))]
+    first, last = matlab_export.table(rows)
+    assert (first["velocity_rpm"], first["command_velocity_rpm"]) == (90, 90)       # motor
+    assert (last["output_velocity_rpm"], last["output_command_rpm"], last["gear_ratio"]) == (10, 10, 9)
+    assert (first["output_angle_deg"], last["output_angle_deg"]) == (0, 360)
+    unknown = matlab_export.table([native(0, 100, node="9", actual_velocity="900")])[0]
+    assert unknown["velocity_rpm"] == 90 and unknown["output_velocity_rpm"] != unknown["output_velocity_rpm"]
+    assert output_speeds(rows[0], "900", "90") == (10, 10)
+    assert output_speeds({"source": "SYNTHETIC", "node": None}, 50, 50) == (50, 50)
 
 
 def test_detect_scans_then_uses_only_the_chosen_motor(tmp_path):

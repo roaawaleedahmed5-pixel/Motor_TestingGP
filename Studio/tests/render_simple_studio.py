@@ -42,7 +42,8 @@ def main():
         capture("1-start")
         window._connected = True
         window._mode_node = 4
-        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1"})
+        window._capabilities = frozenset({"MODE_OBSERVE1", "MODE_OBSERVE20", "MODE_OBSERVE_AUX1", "MODE3_PROFILE1",
+                                          "MODE3_SPEED166"})
         window.status.setText("Detection complete")
         simple.supply.setCurrentIndex(simple.supply.findData(24))
         simple.test.setCurrentIndex(simple.test.findData(3))

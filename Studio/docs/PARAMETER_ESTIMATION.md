@@ -54,13 +54,17 @@ this is not yet a value for the model.
 
 ## Recordings to make
 
-Speeds are motor rpm. Start each run as usual in Studio, with a person at the bench.
+Speeds are output rpm, as Studio shows them (motor rpm = 9 x output rpm on joints 4 to 6).
+Start each run as usual in Studio, with a person at the bench. In the speed table, **Load...**
+`docs/parameter_estimation_profile.csv` for runs 2 and 5 together: 3, 6, 10 and 16 rpm for 3 s
+in both directions, then reversals between 10 and -10 rpm. The output turns about 1.9 times
+each way, so nothing may be attached that could wind up.
 
-1. **Shaft check.** Mark the output flange. Run 45 rpm for 10 s. About 0.8 turn: the drive reports the motor side. 7.5 turns: it reports the output, and the gear ratio in `load_estimation_data.m` must become 1.
-2. **Speed staircase, no load.** 20, 50, 100, 150 rpm, then the same negative, 3 s or longer each. Gives the voltage-speed line, B and Tc.
+1. **Shaft check.** Mark the output flange. Run 5 rpm for 10 s. The mark must turn about 300 degrees (0.83 turn), the last `output_angle_deg` in the CSV. If it makes about 7.5 turns, the gear ratio in Studio and `load_estimation_data.m` is wrong.
+2. **Speed staircase, no load.** 3, 6, 10 and 16 rpm, then the same negative, 3 s or longer each. Gives the voltage-speed line, B and Tc.
 3. **Known load.** A lever with a known mass, for example 1 kg at 0.20 m (1.96 N m; the rating is 5.4 N m). Pass slowly through horizontal, up and down. Half the difference between up and down is friction; the average is the load. Secure the mass and check the travel first.
 4. **Current reference.** An ammeter in the 24 V line during runs 2 and 3. Subtract the reading with the drive disabled. Motor current is approximately line current / PWM fraction.
-5. **Acceleration.** Steps between -100 and 100 rpm, for J.
+5. **Acceleration.** Reversals between -10 and 10 rpm, for J. At 17 samples per second only a few samples fall in each change, so repeat it several times.
 6. **Validation.** One different profile that is not used for fitting.
 
 Even without any current, run 3 gives R/Kt = V_load x gear / T_load, and run 2 gives Ke.

@@ -13,6 +13,7 @@ typedef struct {
     uint32_t cw, mode, target_velocity, target_position, producer, consumer, acceleration;
     double velocity, position;     /* raw rpm*10, counts */
     double overshoot;              /* extra rpm*10 the drive adds on its own */
+    double top_speed;              /* rpm*10 the supply allows; 0 for no limit */
     unsigned writes;
 } Motor;
 static Motor motors[7];
@@ -37,6 +38,7 @@ static void advance(int64_t us)
         Motor *m=&motors[i];
         double goal=m->cw==15 && m->mode==3 ? (double)(int32_t)m->target_velocity*10 : 0;
         if (goal && m->overshoot) goal+=goal>0 ? m->overshoot : -m->overshoot;
+        if (m->top_speed && goal>m->top_speed) goal=m->top_speed;
         double step=us*0.01;       /* 1000 rpm per second */
         m->velocity=m->velocity<goal-step ? m->velocity+step : m->velocity>goal+step ? m->velocity-step : goal;
         m->position+=m->velocity/600.0*32768*us/1e6;
@@ -183,6 +185,7 @@ static void peer_emergency(void) { motors[1].emergency=true; }
 static void peer_restart(void) { motors[1].restart=true; }
 static void peer_stopped(void) { motors[1].nmt=4; }
 static void runaway(void) { motors[0].overshoot=200; }
+static void runaway_top(void) { motors[0].overshoot=900; }
 static void stop(void) { same(motor_service_mode_stop(),NULL); }
 
 int main(int argc,char **argv)
@@ -203,13 +206,42 @@ int main(int argc,char **argv)
         same(motor_service_detect(&d),NULL);     /* works without a scan, as before */
         initialize(4);
         same(motor_service_profile_clear(),NULL);
-        same(motor_service_profile_step(0,167,1000),"PROFILE_SPEED_RANGE");
-        same(motor_service_profile_step(0,-167,1000),"PROFILE_SPEED_RANGE");
+        same(motor_service_profile_step(0,1495,1000),"PROFILE_SPEED_RANGE");
+        same(motor_service_profile_step(0,-1495,1000),"PROFILE_SPEED_RANGE");
         load(fast,5);
         same(motor_service_mode_prepare_profile(&settling,5),NULL);
         MotorModeStatus s=run(0,NULL);
         same(s.reason,"NONE");
         assert(s.state==5 && s.step==5 && motors[0].cw==0 && peak==1660);
+    } else if (!strcmp(scenario,"rated")) {
+        /* 166 rpm at the output, with a full reversal that takes 3 s. */
+        static const int32_t top[][2]={{1494,3000},{-1494,5000},{0,2000}};
+        add(4); initialize(4); load(top,3);
+        same(motor_service_mode_prepare_profile(&settling,3),NULL);
+        MotorModeStatus s=run(0,NULL);
+        same(s.reason,"NONE");
+        assert(s.state==5 && motors[0].cw==0 && peak==14940);
+    } else if (!strcmp(scenario,"rated_stop")) {
+        static const int32_t top[][2]={{1494,5000},{0,2000}};
+        add(4); initialize(4); load(top,2);
+        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+        assert(run(3000,stop).state==7 && motors[0].cw==0 && motors[0].velocity==0);
+    } else if (!strcmp(scenario,"rated_overspeed")) {
+        /* 5 % margin: 1494+90 rpm must trip. */
+        static const int32_t top[][2]={{1494,5000},{0,2000}};
+        add(4); initialize(4); load(top,2);
+        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+        MotorModeStatus s=run(3000,runaway_top);
+        same(s.reason,"PROFILE_OVERSPEED");
+        assert(s.state==6 && motors[0].cw==0);
+    } else if (!strcmp(scenario,"too_weak")) {
+        /* A supply too low for the speed: fault after the ramp limit, disabled. */
+        static const int32_t top[][2]={{1494,10000},{0,2000}};
+        add(4); initialize(4); load(top,2); motors[0].top_speed=9000;
+        same(motor_service_mode_prepare_profile(&settling,2),NULL);
+        MotorModeStatus s=run(0,NULL);
+        same(s.reason,"TARGET_TIMEOUT");
+        assert(s.state==6 && motors[0].cw==0);
     } else if (!strcmp(scenario,"short_steps")) {
         static const int32_t steps[][2]={{166,1000},{0,200},{20,200},{0,1000}};
         add(5); initialize(5); motors[0].acceleration=1000; load(steps,4);

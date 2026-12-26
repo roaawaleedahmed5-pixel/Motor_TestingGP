@@ -80,7 +80,7 @@ All six motors run their own profiles together, started on the same CAN SYNC, in
 - **FR-001** One screen for the normal workflow, with a hint that names the next step. Done, tested with simulated data.
 - **FR-002** One CSV per recording with fixed columns: `timestamp`, `time_s`, `position_counts`, `velocity_rpm`, `current_A`, `voltage_V`, `pwm_percent`, `command_velocity_rpm`, `command_position_counts`, `step`, `statusword`, and the read time of velocity, current, voltage and PWM. Done.
 - **FR-003** Current (0x6078) and PWM (0x2613) recorded during Mode 1 and Mode 3 motion. Firmware written, not built.
-- **FR-004** Custom Mode 3 speed table: up to 32 steps, speed between -166 and +166 rpm in whole numbers on nodes 4 to 6 (M6030G9B rated speed) and -50 to +50 rpm on every other node, hold at least 0.2 s, at most 60 s in total, last step 0 rpm, no travel limit. Verified on hardware up to 50 rpm on node 4. Above 50 rpm: verified by simulation only, see T022.
+- **FR-004** Custom Mode 3 speed table: up to 32 steps, typed in output rpm and sent as whole motor rpm: up to 166 rpm output (1494 motor) on nodes 4 to 6 (M6030G9B rated speed) and 50 rpm motor on every other node, hold at least 0.2 s, at most 60 s in total, last step 0 rpm, no travel limit. Verified on hardware up to 150 rpm motor (16.7 output) on node 5. Above that: verified by simulation only, see T022.
 - **FR-005** MATLAB functions `load_motor_data` and `estimate_motor_parameters`. Written, never run in MATLAB.
 - **FR-006** Mode 7 ends cleanly when the only motion after switch-off is the short relaxation of the joint. Firmware written, not built.
 - **FR-007** Mode 7 recording at 20 Hz or better with current and PWM, exported to the same CSV. Not started.

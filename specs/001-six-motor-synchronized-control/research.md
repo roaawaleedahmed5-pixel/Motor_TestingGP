@@ -22,7 +22,7 @@ Facts collected up to 2026-12-25. Each one says how it is known.
 | 0x6079 | supply voltage | raw / 327 = V |
 | 0x2613 | PWM | raw / 327.68 = percent |
 
-Measured on one real Mode 3 run: at 30 rpm the position changes by about 15 800 counts per second. Which shaft the speed refers to, the gear ratio, the torque constant and the sign of the current are unknown.
+Measured on one real Mode 3 run: at 30 rpm the position changes by about 15 800 counts per second. The speed and the counts are at the motor (see "Current reading and speed side"). The torque constant and the sign of the current are unknown.
 
 ## Behaviour seen on the bench
 
@@ -65,7 +65,8 @@ An earlier attempt (wider idle band, 7 samples, same instant fault above 5) did 
 | `STUDIO_CAP,3,<id>,MODE3_PROFILE1` | controller to PC | can run a custom Mode 3 speed table |
 | `MODE_STATUS,<id>,<token>,20,1` | PC to controller | status, 20 Hz samples, also current and PWM |
 | `STUDIO_AUX,1,<hex>` | controller to PC | after a `STUDIO_TEL` line: token 8, sequence 8, node 2, mode 2, time 16, current age 8, PWM age 8, current 4, PWM 4 hex digits |
-| `STUDIO_CAP,3,<id>,MODE3_SPEED166` | controller to PC | custom table up to 166 rpm on nodes 4 to 6 |
+| `STUDIO_CAP,3,<id>,MODE3_SPEED166` | controller to PC | custom table up to 166 motor rpm on nodes 4 to 6 |
+| `STUDIO_CAP,3,<id>,MODE3_SPEED1494` | controller to PC | custom table up to 1494 motor rpm (166 output) on nodes 4 to 6 |
 | `STUDIO_CAP,3,<id>,BUS_SCAN1` | controller to PC | can list the motors on the bus and select one |
 | `BUS_SCAN,<id>` | PC to controller | listen 3.5 s. Reply `STUDIO,3,<id>,NODES,<count>,<node>,<nmt>,...` |
 | `SELECT_NODE,<id>,<node>` | PC to controller | later commands address this scanned node. Reply `STUDIO,3,<id>,SELECTED,<node>` |
@@ -162,11 +163,25 @@ From seven saved Mode 1 and 3 recordings of J4 and J5 (2d2aa6b9, 9baafd22, 86235
 - The manual says only "actual current is x/2000(A)". It does not say supply or motor current. An earlier statement in this project that it measures supply current has no source.
 - Not known: whether the reading has a threshold below which it stays at its lowest value, or never works on this drive firmware. A run with a known load decides it (`Studio/docs/PARAMETER_ESTIMATION.md`, runs 3 and 4). There is no torque or phase current object in the manual or the EDS file.
 
-**The reported speed is most likely the motor side of the 9:1 gearbox, not the output. Not checked on hardware.**
+**The reported speed is the motor side of the gearbox, not the output.** From the datasheet and the recordings; the flange has not been watched yet.
+
+- The M6030G9 datasheet lists a motor-end encoder, 15 bit (32768 counts), 1500 rpm rated and 2000 maximum at the motor, reduction 9, and 0 to 166 rpm after reduction. The recordings show 32 760 to 33 100 counts per turn of the reported speed.
 
 - At a reported 150 rpm the applied voltage (PWM x supply) is about 2.0 V. If 150 rpm were the output, the motor would turn at 1350 rpm and need about 30 V with the datasheet constant, more than the 24.3 V supply.
 - The manual allows speed targets of +/-3000 rpm. The datasheet gives 1500 rpm for the motor and 166 rpm for the output.
 - If so, "166 rpm" in Studio is about 18 rpm at the output, and the motors have only been tested up to about a tenth of their rated speed.
-- Check: mark the output flange and run 45 rpm for 10 s. 0.8 turn means motor side, 7.5 turns means output side.
+- Check: mark the output flange and run 5 rpm output for 10 s. The mark must turn about 300 degrees.
 
 **Voltage against speed**, fit V = a w + b sign(w), motor side: J4 a = 0.103 V s/rad, b = 0.58 V; J5 a = 0.092 V s/rad, b = 0.59 V; error about 0.15 V rms. a is Ke plus a friction term. The datasheet estimate in the MATLAB model is 0.210. The meaning of 100 % PWM is not documented, so neither number is confirmed.
+
+## Output speed limit (2026-12-26)
+
+The team asked for the output speed in Studio, with the motor maximum as the limit. The section "Speed limit 166 rpm" above mistook motor rpm for output rpm: that limit was 18.4 rpm at the output.
+
+- Studio shows and accepts output rpm. The wire protocol, the firmware and the original CSV columns stay in motor rpm. Gear: 9 for nodes 4 to 6 (datasheet), 81 for nodes 1 to 3 (M8010 and M8025 files of the MATLAB repository).
+- New firmware limit on nodes 4 to 6: 1494 motor rpm = 166 output rpm, the datasheet rating. Other nodes stay at 50 motor rpm. **This is above the bench evidence, again an exception to rule 1 of the constitution, at the team's request.** Highest completed so far: 150 motor rpm (16.7 output), runs b60087f1 and c9d1ea38 on node 5.
+- The time allowed to reach a speed is now 0.5 s plus 1.5 times the drive's own ramp, never less than before (2 s, or 4 s to stop). A full reversal needs 3 s at 1000 rpm/s.
+- The overspeed margin is 10 motor rpm, or 5 % for steps above 200 motor rpm.
+- Verified by simulation: full reversal at 1494, STOP at 1494, overspeed at 1494, and a supply too weak for the speed. The firmware is built, not flashed.
+
+Not known: whether 24 V is enough. With the datasheet constant 0.21 V s/rad, 24.3 V gives at most about 1100 motor rpm (123 output). If the speed is not reached the run ends with `TARGET_TIMEOUT` and the motor is disabled. Braking from high speed can raise the supply above 26.4 V, which ends the run with `MOTOR_VOLTAGE`.

@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 )
 
 from .communication.serial_transport import available_ports
+from .communication.protocol import COUNTS_PER_MOTOR_TURN, gear_ratio
 from .worker import Worker
 from .modules.motor_testing.view import MotorTestingView
 from .modules.mode_testing.view import ModeTestingView
@@ -305,11 +306,13 @@ class MainWindow(QMainWindow):
         view = self.experiments_view
         if not view.record.isChecked() or not args or self._mode_node is None:
             return
+        gear = gear_ratio(self._mode_node)
         token = self.experiments.begin({
             "name": view.run_name.text().strip() or f"Mode {args[0]} regression",
             "notes": view.notes.text(),
             "type": "custom velocity profile" if len(args) > 2 else "fixed regression",
-            "profile": [{"speed_rpm": rpm, "hold_ms": hold} for rpm, hold in args[2].steps] if len(args) > 2 else None,
+            "profile": [{"speed_rpm": rpm, "output_rpm": round(rpm / gear, 4) if gear else None, "hold_ms": hold}
+                        for rpm, hold in args[2].steps] if len(args) > 2 else None,
             "node": self._mode_node, "mode": args[0],
             "settling": asdict(args[1]) if len(args) > 1 else None,
             "initialization": asdict(self._initialized_report) if self._initialized_report else None,
@@ -321,7 +324,7 @@ class MainWindow(QMainWindow):
             "status_poll_period_ms": 250,
             "native_observation_target_hz": (20 if args[0] in (1, 3) and
                                              "MODE_OBSERVE20" in self._capabilities else 5),
-            "encoder_resolution": None, "gear_ratio": None,
+            "encoder_resolution": COUNTS_PER_MOTOR_TURN, "gear_ratio": gear,
             "units": {"position": "counts", "velocity": "raw", "current": "raw", "voltage": "raw"},
         }, boundary)
         self.observation_token.emit(token)

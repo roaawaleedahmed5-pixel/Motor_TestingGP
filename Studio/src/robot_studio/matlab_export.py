@@ -9,6 +9,10 @@ that import_experiment_data.m of the team's MATLAB repository
 (GPRobot_ControlTestBench, ControlIntegration/ParameterEstimation) expects.
 That importer accepts Mode 3 (speed) recordings only.
 
+position_counts, velocity_rpm and command_velocity_rpm are at the motor, before
+the gearbox, as the drive reports them. The output_ columns are the same values
+after the gearbox. They are NaN for a node whose gear ratio is unknown.
+
 Command line, for a Studio run folder or a standstill capture folder:
     uv run python -m robot_studio.matlab_export FOLDER [--output FILE.csv]
 """
@@ -18,6 +22,8 @@ from datetime import datetime
 from math import nan
 from pathlib import Path
 
+from .communication.protocol import COUNTS_PER_MOTOR_TURN, gear_ratio
+
 VELOCITY_PER_RPM = 10       # 0x606C
 CURRENT_PER_AMP = 2000      # 0x6078
 VOLTAGE_PER_VOLT = 327      # 0x6079
@@ -25,14 +31,18 @@ PWM_PER_PERCENT = 327.68    # 0x2613, +/-32768 is +/-100 %
 
 # "timestamp" is the laptop's date and clock time of each sample (local time).
 TIMESTAMP = "timestamp"
-COLUMNS = (
-    TIMESTAMP, "time_s", "position_counts", "velocity_rpm", "current_A", "voltage_V", "pwm_percent",
-    "command_velocity_rpm", "command_position_counts", "step", "statusword",
-    "velocity_time_s", "current_time_s", "voltage_time_s", "pwm_time_s",
+RAW_COLUMNS = (
     "sample_id", "time_us", "operating_mode", "target_velocity_raw", "tx_time_us",
     "actual_position_raw", "position_rx_time_us", "actual_velocity_raw", "velocity_rx_time_us",
     "actual_current_raw", "current_rx_time_us", "system_voltage_raw", "voltage_rx_time_us",
     "pwm_output_raw", "pwm_rx_time_us", "feedback_valid",
+)
+OUTPUT_COLUMNS = ("gear_ratio", "output_angle_deg", "output_velocity_rpm", "output_command_rpm")
+COLUMNS = (
+    TIMESTAMP, "time_s", "position_counts", "velocity_rpm", "current_A", "voltage_V", "pwm_percent",
+    "command_velocity_rpm", "command_position_counts", "step", "statusword",
+    "velocity_time_s", "current_time_s", "voltage_time_s", "pwm_time_s",
+    *RAW_COLUMNS, *OUTPUT_COLUMNS,
 )
 FILE_NAME = "matlab_data.csv"
 NATIVE, AUXILIARY, SYNTHETIC = "MODE_OBSERVE1", "MODE_OBSERVE_AUX1", "SYNTHETIC"
@@ -92,7 +102,7 @@ class _RawColumns:
             # Otherwise the drive still holds the last target written.
         position = self._pair("position", row["actual_position"], row["position_time_us"])
         velocity = self._pair("velocity", row["actual_velocity"], row["velocity_time_us"])
-        return dict(zip(COLUMNS[-16:], (
+        return dict(zip(RAW_COLUMNS, (
             _number(row["firmware_sequence"]), float(row["position_time_us"]), float(row["mode"]),
             self.target if int(row["mode"]) == 3 else nan, sent, *position, *velocity,
             *self._pair("current", more.get("current_raw"), more.get("current_time_us")),
@@ -102,6 +112,17 @@ class _RawColumns:
         )))
 
 
+def _output(row, start):
+    """The same sample after the gearbox. The angle starts at 0 with the recording."""
+    ratio = gear_ratio(row.get("node"))
+    if ratio is None:
+        return dict.fromkeys(OUTPUT_COLUMNS, nan)
+    motor_rpm = _number(row["actual_velocity"]) / VELOCITY_PER_RPM
+    command = _number(row["reference_velocity"]) if int(row["mode"]) == 3 else nan
+    turns = (_number(row["actual_position"]) - start) / COUNTS_PER_MOTOR_TURN
+    return dict(zip(OUTPUT_COLUMNS, (float(ratio), 360 * turns / ratio, motor_rpm / ratio, command / ratio)))
+
+
 def table(rows):
     """Convert recorded Studio sample rows (live or read from telemetry.csv)."""
     rows = list(rows)
@@ -109,7 +130,7 @@ def table(rows):
     clock = _clock_origin(rows)
     result = []
     raw = _RawColumns()
-    origin = last = None
+    origin = last = start = None
     for row in rows:
         if row["source"] not in (NATIVE, SYNTHETIC) or row["validity"] not in ("fresh", "synthetic"):
             continue
@@ -120,6 +141,7 @@ def table(rows):
             continue    # the firmware may resend its latest sample
         last = stamp
         origin = stamp if origin is None else origin
+        start = _number(row["actual_position"]) if start is None else start
         more = extra.get(int(row["firmware_sequence"]), {}) if row["source"] == NATIVE else row
 
         def seconds(source, key):
@@ -140,7 +162,7 @@ def table(rows):
             _number(command), _number(row["step"]), _number(row["statusword"]),
             seconds(row, "velocity_time_us"), seconds(more, "current_time_us"),
             seconds(row, "voltage_time_us"), seconds(more, "pwm_time_us"),
-        ))) | raw.row(row, more))
+        ))) | raw.row(row, more) | _output(row, start))
     return result
 
 

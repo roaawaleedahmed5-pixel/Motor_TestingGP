@@ -64,7 +64,7 @@ const char *motor_service_profile_clear(void) { profile_count=0; profile_total=0
 const char *motor_service_profile_step(unsigned index,int32_t rpm,uint32_t hold_ms)
 {
     if (index!=profile_count) return "PROFILE_INDEX";
-    if (rpm< -166 || rpm>166) return "PROFILE_SPEED_RANGE";
+    if (rpm< -1494 || rpm>1494) return "PROFILE_SPEED_RANGE";
     profile_last_rpm=rpm; profile_total+=hold_ms; ++profile_count;
     return NULL;
 }
@@ -248,7 +248,7 @@ int main(void)
     studio_dispatch("PROFILE_STEP,20,1,0,1000");
     assert(profile_count==2 && profile_last_rpm==0 && profile_total==2500);
     studio_dispatch("PROFILE_STEP,21,1,10,1000");   /* wrong index */
-    studio_dispatch("PROFILE_STEP,22,2,167,1000");   /* too fast */
+    studio_dispatch("PROFILE_STEP,22,2,1495,1000");   /* too fast */
     studio_dispatch("PROFILE_STEP,23,2,10");        /* malformed: no reply */
     assert(profile_count==2);
     studio_dispatch("MODE_PREPARE,24,3,1200,3,20");

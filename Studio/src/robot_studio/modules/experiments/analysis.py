@@ -298,6 +298,8 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
             reference = row.get(f"reference_{name}")
             measured = row.get(f"actual_{name}")
             if reference not in ("", None) and measured not in ("", None):
+                if name == "velocity" and row["source"] == "MODE_OBSERVE1":
+                    reference = int(reference) * 10     # requested in rpm, measured in 0.1 rpm
                 acquired = number(row.get(f"{name}_time_us"))
                 if acquired is not None and (not pairs or acquired/1e6 > pairs[-1].time_s):
                     pairs.append(Pair(acquired / 1e6, int(reference), int(measured), seq))
@@ -393,7 +395,7 @@ def calculate(samples, events, result, configuration=None, *, sliced=False):
             "initialization_position": init_raw, "final_position_source": final_source,
             "capture_duration_s": span, "motion_duration_s": cycles_number * 0.002 if matched_stream else None,
             "start_request_to_terminal_s": terminal_latency, "feedback_freshness": ", ".join(sorted(freshness)) or "Unknown",
-            "shutdown": shutdown_result, "can": can, "evidence_version": 2,
+            "shutdown": shutdown_result, "can": can, "evidence_version": 3,
             "disable_verified": disable == "1" if disable is not None else None,
             "host_status_sampling": sampling([int(r["host_monotonic_ns"]) / 1e9 for r in observations]),
             "firmware_sampling": sampling(confirmed_times), "synthetic_sampling": sampling(synthetic_times),

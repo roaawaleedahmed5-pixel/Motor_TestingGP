@@ -59,6 +59,7 @@ static struct {
     bool custom, tracked;
     int64_t step_start;
     int32_t speed_base; /* highest speed still allowed while changing step */
+    int64_t ramp_us; /* longest time allowed to reach the step's speed */
     struct { int16_t rpm; uint16_t hold_ms; } profile[MOTOR_PROFILE_MAX_STEPS];
 } test;
 /* Table being loaded by the host. Never read by a running test. */
@@ -2058,6 +2059,15 @@ bool motor_service_dynamic_observation(MotorObservation *out, uint32_t *count)
     return true;
 }
 
+/* Longest time to change speed by `change` motor rpm: half a second more than
+ * 1.5 times the drive's own ramp, and never less than the earlier fixed limit. */
+static int64_t ramp_limit_us(int64_t change,int64_t shortest)
+{
+    uint32_t rate=test.settings.profile_acceleration; /* rpm per second */
+    int64_t limit=500000+change*1500000/(rate?rate:100);
+    return limit>shortest ? limit : shortest;
+}
+
 static const char *mode_sample(void)
 {
     uint32_t alarm=0, voltage=0;
@@ -2441,9 +2451,11 @@ static const char *mode_issue(void)
         if ((e=mode_wr(0x60ff,4,(uint32_t)test.target))) return e;
         test.step_start=now();
         test.tracked=false;
-        test.deadline=now()+(test.target?2000000:4000000);
+        test.ramp_us=ramp_limit_us(distance(signed16(test.status.velocity),test.target*10)/10,
+                                   test.target?2000000:4000000);
+        test.deadline=test.step_start+test.ramp_us;
         mode_observation.reference=test.target;
-        mode_observation.reference_us=test.deadline-(test.target?2000000:4000000);
+        mode_observation.reference_us=test.step_start;
     }
     if (test.status.mode==1) {
         mode_observation.reference=test.target;
@@ -2516,13 +2528,14 @@ static const char *profile_tick(void)
     int64_t elapsed=now()-test.step_start;
     int64_t hold=(int64_t)test.profile[test.status.step].hold_ms*1000;
     /* Up to 50 rpm the trip stays at 60 rpm. Above that it follows the commanded
-     * speed with the same 10 rpm margin. While slowing down, the earlier speed
-     * counts until the new one is reached. */
+     * speed with a margin of 10 rpm, or 5 % above 200 rpm. While slowing down,
+     * the earlier speed counts until the new one is reached. */
     int32_t allowed=test.tracked ? magnitude : test.speed_base;
-    if (distance(velocity,0)>(allowed>MOTOR_PROFILE_COMMON_RPM ? allowed*10+100 : 600))
+    int32_t margin=allowed>200 ? allowed/2 : 100;
+    if (distance(velocity,0)>(allowed>MOTOR_PROFILE_COMMON_RPM ? allowed*10+margin : 600))
         return "PROFILE_OVERSPEED";
     if (reached) test.tracked=true;
-    else if (!test.tracked && elapsed>(test.target?2000000:4000000)) return "TARGET_TIMEOUT";
+    else if (!test.tracked && elapsed>test.ramp_us) return "TARGET_TIMEOUT";
     if (test.tracked && ((test.target>0 && velocity< -10) || (test.target<0 && velocity>10)))
         return "PROFILE_DIRECTION";
     if (elapsed<hold) return NULL;
@@ -2538,7 +2551,7 @@ static const char *profile_tick(void)
         ++test.status.step;
         return mode_finish(false);
     }
-    return elapsed>hold+4000000 ? "TARGET_TIMEOUT" : NULL;
+    return elapsed>hold+test.ramp_us ? "TARGET_TIMEOUT" : NULL;
 }
 
 /* Cooperative steps, with UART dispatch between steps. */
@@ -2579,7 +2592,9 @@ static void mode_tick(void)
             mode_observation.reference_us=0;
             e=test.status.mode==3 ? mode_wr(0x60ff,4,0) : mode_wr(0x6040,2,0x10f);
             if (e) { mode_fault(e); return; }
-            test.stage=1; test.deadline=now()+4000000; test.samples=0;
+            test.stage=1; test.samples=0;
+            test.deadline=now()+(test.status.mode==3 ?
+                ramp_limit_us(distance(signed16(test.status.velocity),0)/10,4000000) : 4000000);
             test.settle_window=(MotorSettleWindow){0};
             test.next_poll=now();
             return;

@@ -32,8 +32,8 @@ class ExperimentSession:
         x_label = "time_ms" if mode == 7 else "step"
         profile = [(x_label, label), *((p.time_ms, p.value) for p in points)]
         if configuration.get("profile"):
-            profile = [("step", "velocity request (rpm)", "hold_ms"),
-                       *((index, step["speed_rpm"], step["hold_ms"])
+            profile = [("step", "motor speed request (rpm)", "output speed request (rpm)", "hold_ms"),
+                       *((index, step["speed_rpm"], step.get("output_rpm"), step["hold_ms"])
                          for index, step in enumerate(configuration["profile"], 1))]
         self.recorder = Recorder(self.root, configuration, profile)
         self.token = int(self.recorder.run_id[:8], 16) or 1
