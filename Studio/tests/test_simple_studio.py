@@ -134,7 +134,7 @@ def test_simple_page_guides_the_operator(tmp_path):
         simple = window.simple_view
         assert window.tabs.currentWidget() is simple
         tabs = [window.tabs.tabText(i) for i in range(window.tabs.count())]
-        assert tabs == ["Run Test", "Results", "Standstill Capture", "Motor Settings"]
+        assert tabs == ["Run Test", "Results", "Standstill Capture", "Motor Settings", "Sync Testing"]
         assert not window.log.isHidden() and window.stop_button.isHidden()
         window.tabs.setCurrentWidget(window.experiments_view)
         assert window.log.isHidden() and not window.stop_button.isHidden()
@@ -498,3 +498,4 @@ def test_detect_scans_then_uses_only_the_chosen_motor(tmp_path):
     finally:
         window.close()
         app.processEvents()
+
