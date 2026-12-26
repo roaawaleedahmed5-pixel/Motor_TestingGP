@@ -97,7 +97,12 @@ class CampaignExecutor:
     def finish(self, outcome):
         folder = Path(self.folder)
         folder.mkdir(parents=True, exist_ok=True)
-        prefix = f"experiment_{self.current.number:03d}"
+        base = f"experiment_{self.current.number:03d}"
+        prefix = base
+        attempt = 1
+        while any(folder.glob(f"{prefix}*")):
+            attempt += 1
+            prefix = f"{base}_attempt_{attempt:03d}"
         self.recorder.export(folder / f"{prefix}_trajectory.csv")
         (folder / f"{prefix}_quality.json").write_text(
             json.dumps(self.recorder.quality(), indent=2),
@@ -111,12 +116,13 @@ class CampaignExecutor:
 
             row = {
                 "experiment": experiment.number,
+                "attempt": attempt,
                 "repetition": experiment.repetition,
                 "node": node,
                 "desired_rpm": profile.desired_rpm,
                 "period_ms": profile.period_ms,
                 "duration_ms": profile.duration_ms,
-                "tracking_tolerance_deg": profile.tracking_deg,
+                "tracking_tolerance_deg": None,
                 "outcome": outcome,
                 **self.metrics.get(node, {}),
             }
@@ -138,7 +144,7 @@ class CampaignExecutor:
 
         self.folder.mkdir(parents=True, exist_ok=True)
 
-        (self.folder / f"experiment_{experiment.number:03d}.log").write_text(
+        (self.folder / f"{prefix}.log").write_text(
             "\n".join(self.diagnostics),
             encoding="utf-8",
         )

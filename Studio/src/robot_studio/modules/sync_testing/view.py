@@ -70,15 +70,6 @@ class SyncTestingView(QWidget):
         timing.addWidget(self.speed)
         self.speed.valueChanged.connect(self._angle_changed)
         timing.addStretch()
-        tracking_row = QHBoxLayout()
-        tracking_row.addWidget(QLabel("Tracking tolerance (output degrees)"))
-        self.tracking = QDoubleSpinBox()
-        self.tracking.setDecimals(4)
-        self.tracking.setRange(0, 233597)
-        self.tracking.setSpecialValueText("Legacy regression")
-        self.tracking.setValue(0)
-        tracking_row.addWidget(self.tracking)
-        layout.addLayout(tracking_row)
         layout.addLayout(timing)
         self.period.currentIndexChanged.connect(self._period_changed)
         self.status_note=QLabel(f"Joint angle from starting position; returns to start. User-selected rotor speed; {MODE7_HOLD_MS} ms holds. Auto duration includes 10% time margin.")
@@ -168,7 +159,6 @@ class SyncTestingView(QWidget):
             offset.setEnabled(not self.active and not self._busy and node in MOTOR_CONFIG)
         self.period.setEnabled(not self.active and not self._busy)
         self.speed.setEnabled(not self.active and not self._busy)
-        self.tracking.setEnabled(not self.active and not self._busy)
         self.auto_duration.setEnabled(not self.active and not self._busy)
         self.duration.setEnabled(not self.active and not self._busy and not self.auto_duration.isChecked())
         self.preview.setEnabled(not self.active and not self._busy and len([r for r in self._rows if r[0] in MOTOR_CONFIG])>=2)
@@ -179,8 +169,7 @@ class SyncTestingView(QWidget):
     def _profile(self):
         chosen = self.selected_angles()
         return SyncProfile.from_degrees(tuple(n for n, _ in chosen), tuple(v for _, v in chosen),
-                                        self.duration.value(), self.period.currentData(), self.speed.value(),
-                                        self.tracking.value() or None)
+                                        self.duration.value(), self.period.currentData(), self.speed.value())
 
     def _period_changed(self, *_):
         step = 2 * self.period.currentData()

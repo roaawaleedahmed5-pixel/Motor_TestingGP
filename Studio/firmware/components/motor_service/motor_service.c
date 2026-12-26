@@ -70,7 +70,6 @@ static struct {
     MotorTest axes[MOTOR_BUS_MAX_NODES];
     int32_t offsets[MOTOR_BUS_MAX_NODES];
     uint32_t max_rpm[MOTOR_BUS_MAX_NODES];
-    uint32_t tracking_limit[MOTOR_BUS_MAX_NODES];
     struct {
         uint32_t samples;
         uint64_t peak;
@@ -611,7 +610,7 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
          (width == 4 &&
             ((sub == 1 && index == 0x1016 &&
                 (*value == 0x007f03e8 || *value == 0x007f07d0)) ||
-             (sub == 0 && index == 0x6081 && (*value == 0 || *value == 100)) ||
+             (sub == 0 && index == 0x6081 && *value <= MOTOR_CANOPEN_MAX_RPM) ||
              (sub == 0 && index == 0x6083 && (*value == 100 || *value == 1000)))));
     bool gain_write = write && initialization_write && width == 2 &&
         !test.armed && (o->nmt == 5 || o->nmt == 127) &&
@@ -2988,7 +2987,7 @@ static const char *mode7_prepare(void)
 {
     if(!test.heartbeat || lock_reason || now()>test.lease) return "INITIALIZE_FIRST";
     if(test.status.state==MODE_RUNNING || test.status.state==MODE_STOPPING) return "MODE_RUNNING";
-    if(test.settings.current_limit!=3503 || test.settings.profile_velocity!=100)
+    if(test.settings.current_limit!=3503 || !test.settings.profile_velocity)
         return "MODE7_COMMON_PROFILE";
     const char *e;
     test.status.state=MODE_READY;

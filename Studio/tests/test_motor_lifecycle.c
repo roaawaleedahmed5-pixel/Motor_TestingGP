@@ -172,6 +172,18 @@ static void test_initialization_recovery(void)
     /* The logged -0.5 rpm blip and both +/-3 rpm boundaries pass
      * the common tolerance with unchanged position/demand. Higher speed
      * or actual position/cache drift must still fail. */
+    const uint32_t commanded_rpm[]={600,1500,MOTOR_CANOPEN_MAX_RPM};
+    for(unsigned i=0;i<sizeof commanded_rpm/sizeof commanded_rpm[0];++i) {
+        FakeFault f=cold_fixture(2);
+        MotorInitIo io={.context=&f,.read=fault_read,.disable=fault_disable,.configure=fake_configure,
+            .preoperational=fake_unexpected,.restore_heartbeat=fake_unexpected,.pause=fault_pause,.nmt=fault_nmt};
+        MotorInitSettings configured=settings;
+        configured.profile_velocity=commanded_rpm[i];
+        assert(!motor_initialization_run(&io,2,&configured,&result));
+        assert(result.profile_velocity==commanded_rpm[i] && result.cw==0 && result.pwm==0);
+        configured.profile_velocity=MOTOR_CANOPEN_MAX_RPM+1U;
+        assert(!strcmp(motor_initialization_run(&io,2,&configured,&result),"INIT_SETTINGS_RANGE"));
+    }
     const uint32_t transients[]={0xfffb,30,0xffe2};
     for(unsigned i=0;i<sizeof transients/sizeof transients[0];++i) {
         FakeFault f=cold_fixture(2);

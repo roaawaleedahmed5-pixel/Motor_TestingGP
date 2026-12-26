@@ -34,7 +34,7 @@ static bool settings_valid(const MotorInitSettings *s)
     return s && gains_valid(s) && (s->producer == 100 || s->producer == 1000) &&
         (s->consumer_timeout == 1000 || s->consumer_timeout == 2000) &&
         (s->current_limit == 3503 || s->current_limit == 7003) &&
-        (s->profile_velocity == 0 || s->profile_velocity == 100) &&
+        (s->profile_velocity <= MOTOR_CANOPEN_MAX_RPM) &&
         (s->profile_acceleration == 100 || s->profile_acceleration == 1000) &&
         s->pending_clearance_confirmed <= 1 &&
         motor_supply_profile(s->nominal_voltage).nominal != 0;
@@ -241,27 +241,86 @@ static const char *configure_gains(const MotorInitIo *io, uint8_t expected,
         return "INIT_GAIN_PARITY";
 
     for(unsigned i=0;i<3;++i) {
-        if((e=motor_lifecycle_snapshot(io,&state))) return e;
+        if((e=motor_lifecycle_snapshot(io,&state))) goto gain_failed;
         if(motor_lifecycle_classify(&state,expected,confirmed)!=ENTRY_DISABLED ||
-           !motor_lifecycle_unchanged(anchor,&state)) return "INIT_GAIN_STATE";
+           !motor_lifecycle_unchanged(anchor,&state)) {
+            e="INIT_GAIN_STATE";
+            goto gain_failed;
+        }
         if(original[i]!=desired[i]) {
-            if((e=io->configure(io->context,index[i],sub[i],2,desired[i]))) return e;
+            if((e=io->configure(io->context,index[i],sub[i],2,desired[i])))
+                goto gain_failed;
         }
         uint32_t actual=0;
-        if((e=io->read(io->context,index[i],sub[i],2,&actual))) return e;
-        if(actual!=desired[i]) return "INIT_GAIN_READBACK";
+        if((e=io->read(io->context,index[i],sub[i],2,&actual)))
+            goto gain_failed;
+        if(actual!=desired[i]) {
+            e="INIT_GAIN_READBACK";
+            goto gain_failed;
+        }
     }
+
     for(unsigned i=0;i<3;++i) {
         uint32_t actual=0;
-        if((e=io->read(io->context,index[i],sub[i],2,&actual))) return e;
-        if(actual!=desired[i]) return "INIT_GAIN_FINAL_READBACK";
+        if((e=io->read(io->context,index[i],sub[i],2,&actual)))
+            goto gain_failed;
+        if(actual!=desired[i]) {
+            e="INIT_GAIN_FINAL_READBACK";
+            goto gain_failed;
+        }
     }
-    if((e=motor_lifecycle_snapshot(io,&state))) return e;
+
+    if((e=motor_lifecycle_snapshot(io,&state))) goto gain_failed;
     if(motor_lifecycle_classify(&state,expected,confirmed)!=ENTRY_DISABLED ||
-       !motor_lifecycle_unchanged(anchor,&state)) return "INIT_GAIN_STATE";
+       !motor_lifecycle_unchanged(anchor,&state)) {
+        e="INIT_GAIN_STATE";
+        goto gain_failed;
+    }
     printf("INIT_GAIN_VERIFIED,node=%u,kpv=%lu,ti=%lu,kpp=%lu\n",(unsigned)expected,
         (unsigned long)desired[0],(unsigned long)desired[1],(unsigned long)desired[2]);
     return NULL;
+
+gain_failed:
+    for(unsigned i=0;i<3;++i) {
+        uint32_t actual=0;
+
+        if(motor_lifecycle_snapshot(io,&state) ||
+           motor_lifecycle_classify(&state,expected,confirmed)!=ENTRY_DISABLED ||
+           !motor_lifecycle_unchanged(anchor,&state))
+            return "INIT_GAIN_ROLLBACK_UNVERIFIED";
+
+        if(io->read(io->context,index[i],sub[i],2,&actual))
+            return "INIT_GAIN_ROLLBACK_UNVERIFIED";
+
+        if(actual!=original[i]) {
+            if(io->configure(io->context,index[i],sub[i],2,original[i]))
+                return "INIT_GAIN_ROLLBACK_UNVERIFIED";
+        }
+
+        if(io->read(io->context,index[i],sub[i],2,&actual) ||
+           actual!=original[i])
+            return "INIT_GAIN_ROLLBACK_UNVERIFIED";
+    }
+
+    for(unsigned i=0;i<3;++i) {
+        uint32_t actual=0;
+        if(io->read(io->context,index[i],sub[i],2,&actual) ||
+           actual!=original[i])
+            return "INIT_GAIN_ROLLBACK_UNVERIFIED";
+    }
+
+    if(motor_lifecycle_snapshot(io,&state) ||
+       motor_lifecycle_classify(&state,expected,confirmed)!=ENTRY_DISABLED ||
+       !motor_lifecycle_unchanged(anchor,&state))
+        return "INIT_GAIN_ROLLBACK_UNVERIFIED";
+
+    printf("INIT_GAIN_ROLLBACK_VERIFIED,node=%u,kpv=%lu,ti=%lu,kpp=%lu\\n",
+        (unsigned)expected,
+        (unsigned long)original[0],
+        (unsigned long)original[1],
+        (unsigned long)original[2]);
+
+    return e;
 }
 
 const char *motor_initialization_run(const MotorInitIo *io, uint8_t expected,

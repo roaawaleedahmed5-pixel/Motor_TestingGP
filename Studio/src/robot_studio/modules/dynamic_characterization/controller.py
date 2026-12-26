@@ -32,7 +32,12 @@ class CampaignController(QObject):
         if self.active:
             raise RuntimeError("Campaign already active")
 
-        self.executor = CampaignExecutor(campaign, folder)
+        self.start_executor(CampaignExecutor(campaign, folder))
+
+    def start_executor(self, executor):
+        if self.active:
+            raise RuntimeError("Campaign already active")
+        self.executor = executor
         self._cancelled = False
         self._prepare_next()
 
@@ -47,6 +52,18 @@ class CampaignController(QObject):
             f"{profile.desired_rpm} RPM | "
             f"{profile.period_ms} ms | Preparing"
         )
+
+        trials = getattr(self.executor, "trials", [])
+
+        if trials:
+            latest = trials[-1]["cost"]
+            best = min(t["cost"] for t in trials)
+
+            self.progress_changed.emit(
+                f"Experiment {index + 1}/{total} | "
+                f"Latest cost: {latest:.6f} | "
+                f"Best cost: {best:.6f}"
+            )
 
         self.prepare_requested.emit(profile)
 
@@ -90,7 +107,22 @@ class CampaignController(QObject):
             self.progress_changed.emit(
                 "Prepared; awaiting start authorization"
             )
-            self.prepared.emit()
+            hook = getattr(self.executor, "ready_action", None)
+            if hook is None:
+                self.prepared.emit()
+                return
+            try:
+                action = hook()
+            except Exception as exc:
+                self.executor.abort_reason = str(exc)
+                action = "abort"
+            if action == "start":
+                self.prepared.emit()
+            else:
+                self.progress_changed.emit(
+                    self.executor.abort_reason or "Verified gains; closing disabled session"
+                )
+                self.stop_requested.emit()
 
     def terminal_collected(self):
         if not self.active:
@@ -146,7 +178,13 @@ class CampaignController(QObject):
             advance = self.executor.finish(outcome)
         except Exception as exc:
             self.executor.phase = "failed"
-            self.finished.emit(f"Export failed: {exc}")
+            if hasattr(self.executor, "abort_reason"):
+                self.executor.abort_reason = str(exc)
+                try:
+                    self.executor._save()
+                except OSError:
+                    pass
+            self.finished.emit(f"Experiment processing failed: {exc}")
             return
 
         if advance and not self._cancelled:

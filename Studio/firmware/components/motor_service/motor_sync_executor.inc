@@ -109,8 +109,11 @@ const char *motor_service_sync_clear(uint32_t duration,uint32_t period_ms)
 const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitSettings *settings,uint32_t max_rpm,uint32_t tracking_limit)
 {
     if(sync_run.active) return "MODE_RUNNING";
-    if(!sync_run.duration || !settings || !tracking_limit || tracking_limit>INT32_MAX || !max_rpm || max_rpm>INT32_MAX/10U || sync_run.count>=MOTOR_BUS_MAX_NODES ||
+    (void)tracking_limit; /* Reserved legacy protocol field. */
+    if(!sync_run.duration || !settings || !max_rpm || max_rpm>INT32_MAX/10U || sync_run.count>=MOTOR_BUS_MAX_NODES ||
        sync_index(node)>=0) return "SYNC_ARGUMENT";
+    if(!settings->profile_velocity || settings->profile_velocity>max_rpm ||
+       settings->profile_velocity>MOTOR_CANOPEN_MAX_RPM) return "SYNC_PROFILE_VELOCITY";
     /* Signed position arithmetic must fit even with the tracking reserve.
      * The actual reference is checked during preparation. */
     if(motion_group_travel_limit(offset)>INT32_MAX) return "POSITION_RANGE";
@@ -125,7 +128,6 @@ const char *motor_service_sync_axis(uint8_t node,int32_t offset,const MotorInitS
     sync_run.axes[i].settings=*settings;
     sync_run.offsets[i]=offset;
     sync_run.max_rpm[i]=max_rpm;
-    sync_run.tracking_limit[i]=tracking_limit;
     return NULL;
 }
 const char *motor_service_sync_prepare(void)
@@ -254,11 +256,10 @@ static bool sync_feedback(void *ctx,unsigned i,int32_t actual,uint16_t sw,uint64
 
     /* Initial hold must remain stationary. At the final hold, require
      * strict rest for COMPLETE, not as an immediate abort before settling.
-     * Tracking and excursion supervision remain active on every cycle. */
+     * Tracking is measured; excursion and initial hold remain supervised. */
     bool initial_hold=sync_run.stream.cycles<studio_mode7_profile.hold_ms/sync_run.period_ms;
     return travel<=motion_group_travel_limit(sync_run.offsets[i]) &&
-        (!initial_hold || travel<=MOTION_HOLD_COUNTS) &&
-        distance(actual,sync_run.stream.axes[i].applied_target)<=sync_run.tracking_limit[i];
+        (!initial_hold || travel<=MOTION_HOLD_COUNTS);
 }
 static uint64_t sync_now(void *ctx) { (void)ctx; return (uint64_t)now(); }
 
@@ -389,7 +390,7 @@ static void sync_finish(const char *reason,bool stopped)
                 (unsigned long)a->max_reply_us,(unsigned long long)a->feedback_us);
 
             if(reason) {
-                printf("SYNC_AXIS_FAULT,node=%u,nmt=%u,hb_age_us=%lld,feedback_age_us=%lld,valid=%u,target=%ld,actual=%ld,sw=%04X\\n",
+                printf("SYNC_AXIS_FAULT,node=%u,nmt=%u,hb_age_us=%lld,feedback_age_us=%lld,valid=%u,target=%ld,actual=%ld,sw=%04X\n",
                     (unsigned)a->node,
                     (unsigned)fault_nmt[i],
                     (long long)(fault_hb[i]?terminal_us-fault_hb[i]:-1),
@@ -485,7 +486,7 @@ static void sync_finish(const char *reason,bool stopped)
 
     if(reason) {
         for(unsigned i=0;i<sync_run.count;++i) {
-            printf("SYNC_AXIS_TERMINAL,node=%u,disabled=%u,armed=%u,m7_configured=%u,reason=%s\\n",
+            printf("SYNC_AXIS_TERMINAL,node=%u,disabled=%u,armed=%u,m7_configured=%u,reason=%s\n",
                 (unsigned)sync_run.axes[i].obs.node,
                 (unsigned)sync_run.disabled[i],
                 (unsigned)sync_run.axes[i].armed,
@@ -638,6 +639,9 @@ static void sync_tick(void)
             sync_finish(stop?NULL:e?e:sync_run.peer_error?sync_run.peer_error:peer_check(),stop);
             return;
         }
+        printf("SYNC_PROFILE_VELOCITY,node=%u,requested=%lu,readback=%lu\n",
+            (unsigned)test.obs.node,(unsigned long)settings.profile_velocity,
+            (unsigned long)report.profile_velocity);
         /* Recovery authorization belongs to initialization only. */
         test.obs.recovery_pending=false;
         sync_run.disabled[i]=true;

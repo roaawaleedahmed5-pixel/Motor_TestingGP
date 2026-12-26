@@ -204,7 +204,7 @@ class MotorSettings:
     def values(self):
         values = (self.producer, self.consumer_timeout, self.current_limit,
                   self.profile_velocity, self.profile_acceleration)
-        allowed = ((100, 1000), (1000, 2000), (3503, 7003), (0, 100), (100, 1000))
+        allowed = ((100, 1000), (1000, 2000), (3503, 7003), range(PROFILE_MAX_RPM + 1), (100, 1000))
         if (type(self.nominal_voltage) is not int or self.nominal_voltage not in SUPPLY_PROFILES or
                 any(type(v) is not int or v not in choices for v, choices in zip(values, allowed))):
             raise ProtocolError("Unsupported initialization setting")

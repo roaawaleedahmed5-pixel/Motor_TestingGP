@@ -334,9 +334,10 @@ static void drain_hw_rx(void)
         for (unsigned obj = 1U; obj <= RX_FIFO_COUNT; ++obj) {
             if (!(pending & (1U << (obj - 1U)))) continue;
             if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
-            /* TivaWare CANMessageGet read, then separate NEWDAT clear below. */
+            /* Read and acknowledge the same message object transaction. */
             C(IF2CMSK) = CAN_IF1CMSK_MASK | CAN_IF1CMSK_ARB | CAN_IF1CMSK_CONTROL |
-                         CAN_IF1CMSK_DATAA | CAN_IF1CMSK_DATAB | CAN_IF1CMSK_CLRINTPND;
+                         CAN_IF1CMSK_DATAA | CAN_IF1CMSK_DATAB |
+                         CAN_IF1CMSK_CLRINTPND | CAN_IF1CMSK_NEWDAT;
             C(IF2CRQ) = obj;
             if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
             uint32_t mc = C(IF2MCTL);
@@ -351,10 +352,6 @@ static void drain_hw_rx(void)
                 if (2U * i < dlc) frame.data[2U * i] = (uint8_t)(w & 0xFFU);
                 if (2U * i + 1U < dlc) frame.data[2U * i + 1U] = (uint8_t)((w >> 8) & 0xFFU);
             }
-            if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
-            C(IF2CMSK) = CAN_IF1CMSK_NEWDAT;
-            C(IF2CRQ) = obj;
-            if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
             if (mc & CAN_IF1MCTL_MSGLST) {
                 rx_overrun = true;
                 latch_fault("RX_HW_OVERRUN");

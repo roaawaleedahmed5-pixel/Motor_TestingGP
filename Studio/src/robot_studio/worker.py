@@ -46,7 +46,7 @@ class Worker(QObject):
         self.experiment_observation.emit(kind, value, time.monotonic_ns(), time.time_ns())
 
     def _log_line(self, line):
-        if line.startswith(("SYNC_", "TIVA_CAN_STATUS,")):
+        if line.startswith(("SYNC_", "TIVA_CAN_STATUS,", "INIT_GAIN_")):
             self.sync_telemetry.emit(line)
         self.log.emit(line)
         if self._observation_token is not None:
@@ -227,7 +227,7 @@ class Worker(QObject):
                 if "SYNC_GROUP5" not in self._connection.capabilities:
                     raise DeviceError("SYNC_GROUP_UNSUPPORTED")
                 if action == "sync_prepare":
-                    if args[0].gains and "SYNC_GAINS1" not in self._connection.capabilities:
+                    if (args[0].gains or args[0].read_gains) and "SYNC_GAINS1" not in self._connection.capabilities:
                         raise DeviceError("SYNC_GAINS_UNSUPPORTED")
                     self._chain = self._sync.prepare_requests(*args)
                     self._chain.pop(0)()

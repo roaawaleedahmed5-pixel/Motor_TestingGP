@@ -84,7 +84,6 @@ const char *motor_service_mode_prepare(uint8_t mode, const MotorSettling *settli
  * J6, nodes 4 to 6. The other joints are different models and stay at 50 rpm.
  * Bench evidence so far ends at 51 rpm; see research.md, "Speed limit 166 rpm",
  * for the steps that must pass before 166 rpm counts as verified. */
-#define MOTOR_CANOPEN_MAX_RPM 3000
 #define MOTOR_PROFILE_COMMON_RPM 50
 #define MOTOR_PROFILE_MIN_HOLD_MS 200U
 #define MOTOR_PROFILE_MAX_TOTAL_MS 60000U

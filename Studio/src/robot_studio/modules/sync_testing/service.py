@@ -49,8 +49,11 @@ class SyncProfile:
     desired_rpm: int = MODE7_DEFAULT_RPM
     tracking_deg: float | None = None
     gains: tuple = ()
+    read_gains: bool = False
 
     def __post_init__(self):
+        if self.read_gains and self.gains:
+            raise ValueError("Gain read and configuration are mutually exclusive")
         if self.gains:
             from ..dynamic_characterization.gain_parameters import GainParameters
             if len(self.gains) != len(self.nodes):
@@ -67,12 +70,6 @@ class SyncProfile:
             raise ValueError("Select a 2 ms or 4 ms synchronization period")
         if not 0 < self.desired_rpm <= min(MOTOR_CONFIG[n]["max_rpm"] for n in self.nodes):
             raise ValueError("Desired RPM must be within selected motor ratings")
-        if self.tracking_deg is not None:
-            if not math.isfinite(self.tracking_deg) or self.tracking_deg <= 0:
-                raise ValueError("Enter a positive tracking tolerance")
-            if any(not 1 <= degrees_to_counts(n, self.tracking_deg) <= 2147483647
-                   for n in self.nodes):
-                raise ValueError("Tracking tolerance exceeds encoder representation")
         step = 2 * self.period_ms
         if (type(self.duration_ms) is not int or not MODE7_MIN_ROUND_TRIP_MS <= self.duration_ms <= MODE7_MAX_ROUND_TRIP_MS
                 or self.duration_ms % step):
@@ -160,11 +157,13 @@ class SyncTestingService:
     def prepare_requests(self, profile, settings, confirmed):
         from dataclasses import replace
         def add(node, offset):
-            axis = replace(settings, nominal_voltage=MOTOR_CONFIG[node]["voltage"])
+            axis = replace(settings, nominal_voltage=MOTOR_CONFIG[node]["voltage"],
+                           profile_velocity=profile.desired_rpm)
             fields = (node, offset, axis.nominal_voltage, *axis.values(), int(confirmed), MOTOR_CONFIG[node]["max_rpm"],
-                      2048 if profile.tracking_deg is None else
-                      degrees_to_counts(node, profile.tracking_deg))
-            if profile.gains:
+                      0)  # Reserved legacy wire field.
+            if profile.read_gains:
+                fields += ("READ_GAINS",)
+            elif profile.gains:
                 fields += profile.gains[
                     profile.nodes.index(node)
                 ].as_tuple()

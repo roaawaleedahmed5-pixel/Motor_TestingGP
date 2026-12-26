@@ -157,6 +157,48 @@ class BayesianOptimizer:
         self.last_expected_improvement = float(ei[index])
         return candidates[index].copy()
 
+    def checkpoint(self):
+        return {
+            "dimensions": self.dimensions,
+            "seed": self.seed,
+            "sampler_generated": int(self.sampler.num_generated),
+            "last_expected_improvement": self.last_expected_improvement,
+            "observations": [
+                {
+                    "parameters": [float(x) for x in o.parameters],
+                    "cost": float(o.cost),
+                }
+                for o in self.observations
+            ],
+        }
+
+    @classmethod
+    def from_checkpoint(cls, state):
+        optimizer = cls(
+            dimensions=state["dimensions"],
+            seed=state["seed"],
+        )
+        for observation in state["observations"]:
+            optimizer.observe(
+                observation["parameters"],
+                observation["cost"],
+            )
+
+        generated = state["sampler_generated"]
+        if type(generated) is not int or generated < 0:
+            raise ValueError("Invalid Sobol checkpoint")
+
+        if generated:
+            optimizer.sampler.fast_forward(generated)
+
+        improvement = state["last_expected_improvement"]
+        if improvement is not None:
+            if not np.isfinite(improvement) or improvement < 0:
+                raise ValueError("Invalid expected improvement")
+
+        optimizer.last_expected_improvement = improvement
+        return optimizer
+
     def history(self):
         return [
             {

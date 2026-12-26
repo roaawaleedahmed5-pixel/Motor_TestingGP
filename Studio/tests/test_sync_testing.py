@@ -80,7 +80,7 @@ def test_sync_wire_and_per_motor_configuration():
     assert sent[-1] == "SYNC_PREPARE,4294967295"
     for node, offset, command in zip(profile.nodes, profile.offsets, sent[1:-1]):
         assert command.startswith(f"SYNC_ADD,4294967295,{node},{offset},{MOTOR_CONFIG[node]['voltage']},")
-        assert command.endswith(f",{MOTOR_CONFIG[node]['max_rpm']},2048")
+        assert command.endswith(f",{MOTOR_CONFIG[node]['max_rpm']},0")
         assert len(command) < 80
     result = parse_sync_status("STUDIO,3,9,SYNC_STATE,3,2,2,10,2800,4,-100,123,1079,1,0,NONE", 9)
     assert result.target == -100 and result.actual == 123 and result.feedback_valid

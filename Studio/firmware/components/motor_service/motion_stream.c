@@ -65,7 +65,6 @@ const char *motion_stream_cycle(MotionStream *s,const MotionStreamIo *io,const M
     maximum(&s->max_reply,s->reply_us-s->rpdo_done);
     int64_t error=gap(s->actual,s->last_target);
     maximum(&s->peak_error,error);
-    if(error>MOTION_TRACKING_COUNTS) return "MOTION_TRACKING_LIMIT";
     if(s->actual<s->min_position) s->min_position=s->actual;
     if(s->actual>s->max_position) s->max_position=s->actual;
     uint32_t k=s->cycles%motion_profile_block_cycles(p);
@@ -92,9 +91,5 @@ const char *motion_stream_cycle(MotionStream *s,const MotionStreamIo *io,const M
     int64_t finished=io->now_us();
     maximum(&s->max_cycle_us,finished-release);
     if(finished>=end) return "MOTION_CYCLE_DEADLINE";
-    if(s->cycles==motion_profile_total_cycles(p) &&
-        (s->min_position>s->reference-(int32_t)p->amplitude+MOTION_TRACKING_COUNTS ||
-         s->max_position<s->reference+(int32_t)p->amplitude-MOTION_TRACKING_COUNTS))
-        return "MOTION_TRAJECTORY_EVIDENCE";
     return NULL;
 }

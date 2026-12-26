@@ -1,6 +1,9 @@
 #pragma once
 #include <stdint.h>
 
+/* AVATAR 0x6081 / 0x60FF speed-register range, not a motor rating. */
+#define MOTOR_CANOPEN_MAX_RPM 3000
+
 /* Internal outcome: exact ACK fault recovered, fresh correlated readback
  * differs from requested value. Not a generic SDO failure or permission
  * to replay. Only the isolated lifecycle FSM may requalify the state. */

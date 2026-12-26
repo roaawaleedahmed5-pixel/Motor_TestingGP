@@ -133,7 +133,7 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
                     done,staging,remaining,(int)rc,rx,f.id);
                 if (io->feedback && !io->feedback(io->context,i,feedback[i].actual_position,
                                                   feedback[i].statusword,rx))
-                    return tpdo_failure(g,io,i,"SYNC_TRACKING","TRACKING",
+                    return tpdo_failure(g,io,i,"SYNC_FEEDBACK_GUARD","FEEDBACK_GUARD",
                         done,staging,remaining,(int)rc,rx,f.id);
                 g->fault_rx_dlc=0; g->fault_statusword=0; g->fault_actual=0;
                 StudioSyncAxis *a=&g->axes[i];

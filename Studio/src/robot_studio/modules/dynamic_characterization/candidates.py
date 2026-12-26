@@ -46,3 +46,50 @@ class CandidatePool:
             raise RuntimeError("No admissible candidates")
 
         return np.asarray(list(candidates.values()))
+
+
+def generate_group_candidates(baseline, envelopes, samples=4096, seed=42):
+    baseline = tuple(baseline)
+    envelopes = tuple(envelopes)
+
+    if not baseline or len(baseline) != len(envelopes):
+        raise ValueError("Gain envelope axis count mismatch")
+
+    for gains, envelope in zip(baseline, envelopes):
+        envelope.validate_baseline(gains)
+
+    sampler = Sobol(
+        d=3 * len(baseline),
+        scramble=True,
+        seed=seed,
+    )
+
+    groups = {}
+
+    for point in sampler.random(samples):
+        group = []
+
+        for i, (original, envelope) in enumerate(
+            zip(baseline, envelopes)
+        ):
+            low = envelope.lower.normalized()
+            high = envelope.upper.normalized()
+
+            x = low + point[3*i:3*i+3] * (high-low)
+            gains = GainParameters.from_normalized(x, original)
+
+            if not envelope.contains(gains):
+                break
+
+            group.append(gains)
+
+        if len(group) == len(baseline):
+            group = tuple(group)
+
+            if group != baseline:
+                groups[group] = None
+
+    if not groups:
+        raise ValueError("No distinct candidates in gain envelope")
+
+    return tuple(groups)
