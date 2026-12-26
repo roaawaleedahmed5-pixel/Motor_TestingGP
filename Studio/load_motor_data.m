@@ -25,6 +25,9 @@ function [data, info, uniform] = load_motor_data(source)
 %   step, statusword          test step and drive statusword
 %   velocity_time_s, current_time_s, voltage_time_s, pwm_time_s
 %                             when each signal was actually read
+%   sample_id, time_us, operating_mode, target_velocity_raw, ... feedback_valid
+%                             unscaled drive values and Tiva times in microseconds,
+%                             for load_estimation_data
 % Two columns are added here:
 %   velocity_rad_s            velocity_rpm * 2*pi/60
 %   applied_voltage_V         pwm_percent/100 * voltage_V

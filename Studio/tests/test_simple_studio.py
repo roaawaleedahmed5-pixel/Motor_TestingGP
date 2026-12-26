@@ -102,6 +102,63 @@ def test_recording_writes_one_matlab_csv(tmp_path):
     assert quality["all_groups_received"] and quality["current_available"] and quality["current_pwm_groups"] == 80
 
 
+def check_importer_rules(rows):
+    """The rules of import_experiment_data.m in the team's MATLAB repository."""
+    def column(name):
+        return [None if row[name] in ("NaN", "") else float(row[name]) for row in rows]
+
+    def increasing(values):
+        return all(a < b for a, b in zip(values, values[1:]))
+
+    for name in ("sample_id", "time_us", "operating_mode", "feedback_valid", "target_velocity_raw"):
+        assert None not in column(name), name
+    assert increasing(column("sample_id")) and increasing(column("time_us"))
+    assert set(column("operating_mode")) == {3} and set(column("feedback_valid")) <= {0, 1}
+    for value, stamp in (("actual_position_raw", "position_rx_time_us"),
+                         ("actual_velocity_raw", "velocity_rx_time_us"),
+                         ("actual_current_raw", "current_rx_time_us"),
+                         ("system_voltage_raw", "voltage_rx_time_us"),
+                         ("pwm_output_raw", "pwm_rx_time_us")):
+        assert [v is None for v in column(value)] == [t is None for t in column(stamp)], value
+        assert increasing([t for t in column(stamp) if t is not None]), stamp
+        assert all(v is None or v == int(v) for v in column(value))
+    assert increasing([t for t in column("tx_time_us") if t is not None])
+
+
+def test_mode3_csv_fits_the_parameter_estimation_importer(tmp_path):
+    path = velocity_run(ExperimentSession(tmp_path))
+    with (path / matlab_export.FILE_NAME).open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    check_importer_rules(rows)
+    moving = rows[5]
+    assert (moving["target_velocity_raw"], moving["actual_velocity_raw"]) == ("30", "300")
+    assert (moving["actual_current_raw"], moving["pwm_output_raw"], moving["feedback_valid"]) == ("600", "6000", "1")
+
+
+def native(sequence, stamp, phase="running", speed=None, sent=None, **values):
+    row = dict.fromkeys(("position_time_us", "velocity_time_us", "voltage_time_us", "reference_time_us",
+                         "reference_position", "reference_velocity", "target_position", "host_wall_ns"), "")
+    return row | {"source": "MODE_OBSERVE1", "validity": "fresh", "mode": "3", "phase": phase, "step": "0",
+                  "statusword": "1079", "firmware_sequence": str(sequence), "firmware_time_us": str(stamp + 5),
+                  "position_time_us": str(stamp), "velocity_time_us": str(stamp + 1),
+                  "voltage_time_us": str(stamp + 5), "actual_position": "7", "actual_velocity": "0",
+                  "voltage_raw": "7959", "reference_velocity": "" if speed is None else str(speed),
+                  "reference_time_us": "" if sent is None else str(sent)} | values
+
+
+def test_target_is_what_the_drive_holds_and_unknown_times_stay_empty():
+    rows = [native(0, 100), native(1, 200, speed=20, sent=150), native(2, 300, speed=20, sent=150),
+            native(4, 400), native(5, 500, phase="stopping"),
+            {"source": "MODE_OBSERVE_AUX1", "firmware_sequence": "1", "current_raw": "8", "pwm_raw": "900",
+             "current_time_us": "", "pwm_time_us": "210"}]
+    result = matlab_export.table(rows)
+    assert [row["target_velocity_raw"] for row in result] == [0, 20, 20, 20, 0]
+    assert [row["tx_time_us"] == 150 for row in result] == [False, True, False, False, False]
+    # Early firmware sent current without its time: kept in amperes, not offered to the importer.
+    assert result[1]["current_A"] == 0.004 and result[1]["actual_current_raw"] != result[1]["actual_current_raw"]
+    assert (result[1]["pwm_output_raw"], result[1]["pwm_rx_time_us"]) == (900, 210)
+
+
 def test_old_firmware_leaves_current_and_pwm_empty(tmp_path):
     path = velocity_run(ExperimentSession(tmp_path), auxiliary=False)
     with (path / matlab_export.FILE_NAME).open(newline="") as stream:

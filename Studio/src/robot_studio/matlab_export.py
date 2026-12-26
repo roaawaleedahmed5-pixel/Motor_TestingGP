@@ -4,6 +4,11 @@ Every file has the same columns, whatever test produced it. Values use the
 scales documented in the AVATAR M series manual. Missing values are NaN; this
 module never interpolates, repeats or invents a measurement.
 
+The last columns hold the unscaled drive values and Tiva times under the names
+that import_experiment_data.m of the team's MATLAB repository
+(GPRobot_ControlTestBench, ControlIntegration/ParameterEstimation) expects.
+That importer accepts Mode 3 (speed) recordings only.
+
 Command line, for a Studio run folder or a standstill capture folder:
     uv run python -m robot_studio.matlab_export FOLDER [--output FILE.csv]
 """
@@ -24,6 +29,10 @@ COLUMNS = (
     TIMESTAMP, "time_s", "position_counts", "velocity_rpm", "current_A", "voltage_V", "pwm_percent",
     "command_velocity_rpm", "command_position_counts", "step", "statusword",
     "velocity_time_s", "current_time_s", "voltage_time_s", "pwm_time_s",
+    "sample_id", "time_us", "operating_mode", "target_velocity_raw", "tx_time_us",
+    "actual_position_raw", "position_rx_time_us", "actual_velocity_raw", "velocity_rx_time_us",
+    "actual_current_raw", "current_rx_time_us", "system_voltage_raw", "voltage_rx_time_us",
+    "pwm_output_raw", "pwm_rx_time_us", "feedback_valid",
 )
 FILE_NAME = "matlab_data.csv"
 NATIVE, AUXILIARY, SYNTHETIC = "MODE_OBSERVE1", "MODE_OBSERVE_AUX1", "SYNTHETIC"
@@ -57,12 +66,49 @@ def _clock_text(nanoseconds):
         return ""
 
 
+class _RawColumns:
+    """Unscaled columns for import_experiment_data.m, one row at a time."""
+
+    def __init__(self):
+        self.target = 0     # the firmware checks that 0x60FF is 0 before it enables the drive
+        self.last = {}
+
+    def _pair(self, name, value, stamp):
+        """A value counts only with its own, newer receive time."""
+        if not _present(value) or not _present(stamp) or int(stamp) <= self.last.get(name, -1):
+            return nan, nan
+        self.last[name] = int(stamp)
+        return float(value), float(stamp)
+
+    def row(self, row, more):
+        sent = nan
+        if int(row["mode"]) == 3:
+            if _present(row["reference_velocity"]):
+                self.target = float(row["reference_velocity"])
+                # The time the drive confirmed a new target, once per command.
+                sent = self._pair("command", self.target, row["reference_time_us"])[1]
+            elif row["phase"] == "stopping":
+                self.target = 0     # an operator stop writes 0
+            # Otherwise the drive still holds the last target written.
+        position = self._pair("position", row["actual_position"], row["position_time_us"])
+        velocity = self._pair("velocity", row["actual_velocity"], row["velocity_time_us"])
+        return dict(zip(COLUMNS[-16:], (
+            _number(row["firmware_sequence"]), float(row["position_time_us"]), float(row["mode"]),
+            self.target if int(row["mode"]) == 3 else nan, sent, *position, *velocity,
+            *self._pair("current", more.get("current_raw"), more.get("current_time_us")),
+            *self._pair("voltage", row["voltage_raw"], row["voltage_time_us"]),
+            *self._pair("pwm", more.get("pwm_raw"), more.get("pwm_time_us")),
+            float(position[0] == position[0] and velocity[0] == velocity[0]),
+        )))
+
+
 def table(rows):
     """Convert recorded Studio sample rows (live or read from telemetry.csv)."""
     rows = list(rows)
     extra = {int(r["firmware_sequence"]): r for r in rows if r["source"] == AUXILIARY}
     clock = _clock_origin(rows)
     result = []
+    raw = _RawColumns()
     origin = last = None
     for row in rows:
         if row["source"] not in (NATIVE, SYNTHETIC) or row["validity"] not in ("fresh", "synthetic"):
@@ -94,14 +140,15 @@ def table(rows):
             _number(command), _number(row["step"]), _number(row["statusword"]),
             seconds(row, "velocity_time_us"), seconds(more, "current_time_us"),
             seconds(row, "voltage_time_us"), seconds(more, "pwm_time_us"),
-        ))))
+        ))) | raw.row(row, more))
     return result
 
 
 def capture_table(rows):
     """Convert hybrid_samples.csv from a 100 Hz standstill capture.
 
-    These captures do not store the laptop clock, so "timestamp" is empty.
+    These captures do not store the laptop clock, so "timestamp" is empty. They
+    contain no motion or command, so the parameter estimation columns stay NaN.
     """
     result = []
     origin = None
@@ -138,7 +185,7 @@ def write(rows, destination):
     with Path(destination).open("w", encoding="utf-8", newline="") as output:
         writer = csv.writer(output)
         writer.writerow(COLUMNS)
-        writer.writerows([_text(row[name]) for name in COLUMNS] for row in rows)
+        writer.writerows([_text(row.get(name, nan)) for name in COLUMNS] for row in rows)
     return Path(destination)
 
 

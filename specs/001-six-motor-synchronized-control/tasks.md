@@ -29,7 +29,7 @@ Setup and checks without the motor:
 - [ ] T011 Compile and run the host C test `Studio/tests/test_motor_lifecycle.c`. It must print `MOTOR_LIFECYCLE_POLICY PASS`. It includes the new rest rule with the recorded values. This test has never been run.
 - [ ] T012 Compile and run `Studio/tests/test_studio_observation.c` (pytest does this in T010). It covers the new `PROFILE_` commands and the `STUDIO_AUX` line.
 - [ ] T013 Build: `Firmware\TivaC\build.ps1 -Studio`. It must end with `BUILD_OK`. Record the size and SHA-256.
-- [ ] T014 In MATLAB run `estimate_motor_parameters("docs\example_matlab_data.csv")` from `Studio/`. Expected: R 1.5, Ke 1.2, J 0.02, B 0.05, Tc 0.15, each within 8 %. Fix the .m files if they fail.
+- [x] T014 In MATLAB run `estimate_motor_parameters("docs\example_matlab_data.csv")` from `Studio/`. Expected: R 1.5, Ke 1.2, J 0.02, B 0.05, Tc 0.15, each within 8 %. Fix the .m files if they fail. Done 2026-12-26 in R2025b: 1.50, 1.20, 0.0200, 0.0491, 0.150.
 
 On the motor (one motor, bolted down, nothing on the output):
 

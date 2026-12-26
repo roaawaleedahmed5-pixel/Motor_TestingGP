@@ -149,3 +149,24 @@ First runs with the counters, motor 5, firmware SHA-256 `8463303E...` flashed 20
 - Both runs completed with reason `NONE`. The peak transmit error counter was 8, the value one failed send adds. It reached 97 in the fault of 2026-12-21.
 - The rate is about 200 times lower than in the runs of 20 and 21 December (6.2 % in Mode 1, 3.9 % in Mode 7). The cause of the improvement is not confirmed.
 - It is not zero, and two runs is a small sample. T065 asks for zero errors, so check termination and connectors before connecting six motors.
+
+## Current reading and speed side (2026-12-26)
+
+From seven saved Mode 1 and 3 recordings of J4 and J5 (2d2aa6b9, 9baafd22, 86235064, 32b23635, b60087f1, c9d1ea38, c16f5427).
+
+**0x6078 does not follow the motor. Verified in the recordings.**
+
+- It is 8 raw (0.004 A) in every J5 sample, and 8 or 16 on J4, with the drive disabled, at 20 to 150 rpm, in both directions and during acceleration of 1000 rpm/s.
+- PWM, read by the same firmware function in the same sample group, varies normally. So the CAN read and the export are not the cause. The export scale is the manual's: raw / 2000 = A.
+- Estimate, not measured: accelerating only the datasheet rotor inertia (0.69e-4 kg m2) at that rate needs about 0.04 A (75 raw) with the datasheet Kt of 0.21 N m/A, without friction.
+- The manual says only "actual current is x/2000(A)". It does not say supply or motor current. An earlier statement in this project that it measures supply current has no source.
+- Not known: whether the reading has a threshold below which it stays at its lowest value, or never works on this drive firmware. A run with a known load decides it (`Studio/docs/PARAMETER_ESTIMATION.md`, runs 3 and 4). There is no torque or phase current object in the manual or the EDS file.
+
+**The reported speed is most likely the motor side of the 9:1 gearbox, not the output. Not checked on hardware.**
+
+- At a reported 150 rpm the applied voltage (PWM x supply) is about 2.0 V. If 150 rpm were the output, the motor would turn at 1350 rpm and need about 30 V with the datasheet constant, more than the 24.3 V supply.
+- The manual allows speed targets of +/-3000 rpm. The datasheet gives 1500 rpm for the motor and 166 rpm for the output.
+- If so, "166 rpm" in Studio is about 18 rpm at the output, and the motors have only been tested up to about a tenth of their rated speed.
+- Check: mark the output flange and run 45 rpm for 10 s. 0.8 turn means motor side, 7.5 turns means output side.
+
+**Voltage against speed**, fit V = a w + b sign(w), motor side: J4 a = 0.103 V s/rad, b = 0.58 V; J5 a = 0.092 V s/rad, b = 0.59 V; error about 0.15 V rms. a is Ke plus a friction term. The datasheet estimate in the MATLAB model is 0.210. The meaning of 100 % PWM is not documented, so neither number is confirmed.

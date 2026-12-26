@@ -39,11 +39,18 @@ def rows():
         volts = TRUE["R_ohm"] * current + TRUE["Ke_Vs_per_rad"] * omega
         measured = round(speed * 10 + noise.uniform(-1, 1)) / 10
         clock = (START + timedelta(seconds=time)).strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        stamp = round(time * 1e6) + 1_000_000
+        amps, supply = round(current * 2000), round(SUPPLY_V * 327)
+        duty = round(volts / SUPPLY_V * 32768)
+        new = step != (result[-1]["step"] if result else None)
         result.append(dict(zip(matlab_export.COLUMNS, (
             clock, time, round(position), measured, round(current * 2000) / 2000,
             round(SUPPLY_V * 327) / 327, round(volts / SUPPLY_V * 32768) / 327.68,
             DEMANDS_RPM[step], float("nan"), step, 0x437,
-            time + 0.0003, time + 0.0012, time + 0.0009, time + 0.0015))))
+            time + 0.0003, time + 0.0012, time + 0.0009, time + 0.0015,
+            len(result), stamp, 3, DEMANDS_RPM[step], stamp if new else float("nan"),
+            round(position), stamp, round(measured * 10), stamp + 300, amps, stamp + 1200,
+            supply, stamp + 900, duty, stamp + 1500, 1))))
     return result
 
 
