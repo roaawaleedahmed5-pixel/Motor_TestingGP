@@ -16,7 +16,7 @@ typedef struct {
     unsigned writes, velocity_reads;
     int velocity_noise_case, final_noise_case;
     uint32_t pdo_type, sync, pending_target, voltage, alarm;
-    bool pending, drop_reply;
+    bool pending, drop_reply, target_not_reached;
     int64_t next_tpdo3;
 } Motor;
 static Motor motors[7];
@@ -43,8 +43,11 @@ static void push(uint16_t id,uint8_t dlc,const uint8_t *data)
     queue[tail++%256]=f;
     assert(tail-head<256);
 }
-static uint32_t status_of(const Motor *m) { return m->enabled_report || m->cw==15 || (group_sim && m->cw==7) ? 0x0437 :
-    group_sim && m->cw==6 ? 0x0434 : 0x0414; }
+static uint32_t status_of(const Motor *m) {
+    uint32_t sw=m->enabled_report || m->cw==15 || (group_sim && m->cw==7) ? 0x0437 :
+        group_sim && (m->cw==6 || m->target_not_reached) ? 0x0434 : 0x0414;
+    return m->target_not_reached ? (sw & ~0x0400U) : sw;
+}
 static void advance(int64_t us)
 {
     clock_us+=us;
@@ -296,20 +299,25 @@ int main(int argc,char **argv)
         bool six=!strcmp(scenario,"sync_six");
         bool large=!strncmp(scenario,"sync_large",10);
         bool watchdog_retained=!strcmp(scenario,"sync_watchdog_retained");
+        bool watchdog_variant=!strcmp(scenario,"sync_watchdog_variant");
         bool unknown_alarm=!strcmp(scenario,"sync_unknown_alarm");
         expected_group=six?6:2;
         if(six) {
             for(uint8_t n=1;n<=6;++n) { add(n); if(n<=3) motors[n-1].voltage=11772; }
-        } else if(large) {
+        } else if(large || watchdog_variant) {
             add(2);add(3);add(6);motors[0].voltage=motors[1].voltage=11772;
         } else { add(4);add(5);add(6); }
-        if(!strcmp(scenario,"sync_watchdog") || watchdog_retained || unknown_alarm)
+        if(!strcmp(scenario,"sync_watchdog") || watchdog_retained || unknown_alarm || watchdog_variant)
             for(unsigned i=0;i<expected_group;++i) {
                 motors[i].nmt=4;motors[i].alarm=0x20;
                 if(watchdog_retained || unknown_alarm) {
                     motors[i].cw=15;motors[i].mode=7;
                 }
             }
+        if(watchdog_variant) {
+            for(unsigned i=0;i<expected_group;++i) { motors[i].mode=7; motors[i].sync=1; }
+            motors[1].target_not_reached=true;
+        }
         if(unknown_alarm) motors[1].alarm=0x40;
         same(motor_service_bus_scan(nodes,&count),NULL);assert(count==(six?6:3));
         /* J2/J3 360-degree nominal displacement; automatic 333.3 s round trip.
@@ -326,7 +334,7 @@ int main(int argc,char **argv)
         }
         if(!strcmp(scenario,"sync_settle")) motors[1].velocity_noise_case=1;
         if(!strcmp(scenario,"sync_moving")) motors[1].velocity_noise_case=2;
-        if(!strcmp(scenario,"sync_settle_timeout")) motors[1].velocity_noise_case=3;
+        if(!strcmp(scenario,"sync_settle_jitter")) motors[1].velocity_noise_case=3;
         if(!strncmp(scenario,"sync_final_settle",17)) motors[1].final_noise_case=1;
         if(!strncmp(scenario,"sync_final_timeout",18)) motors[1].final_noise_case=2;
         if(!strcmp(scenario,"sync_final_jitter")) motors[1].final_noise_case=3;
@@ -343,9 +351,9 @@ int main(int argc,char **argv)
             printf("MOTOR_BUS PASS %s\n",scenario);
             return 0;
         }
-        if(motors[1].velocity_noise_case>=2) {
+        if(motors[1].velocity_noise_case==2) {
             assert(status.state==6 && status.prepared==1 && status.cycles==0);
-            same(status.reason,motors[1].velocity_noise_case==2?"MODE_NOT_DISABLED":"MODE_DISABLED_SETTLING_TIMEOUT");
+            same(status.reason,"MODE_NOT_DISABLED");
             assert(!sync_count && !rpdo_count && !motors[0].cw && !motors[1].cw);
             printf("MOTOR_BUS PASS %s\n",scenario);
             return 0;

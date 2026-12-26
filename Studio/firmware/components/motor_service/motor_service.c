@@ -1059,6 +1059,10 @@ const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *resu
     return aq_read_object(index,sub,result,aq_optional_survey_read(index,sub));
 }
 
+/* Standstill Capture is a measurement, not motor settling authorization.
+ * Preserve its original near-zero measurement criterion. */
+static bool aq_idle_velocity(uint32_t v) { return v==0 || v==1 || v==0xffff; }
+
 static bool aq_verified(const MotorAqPreparation *step)
 {
     uint32_t raw = step->actual;
@@ -1066,13 +1070,13 @@ static bool aq_verified(const MotorAqPreparation *step)
     case AQ_CHECK_EQUAL: return (raw & step->mask) == step->expected;
     case AQ_CHECK_DISABLED_STATUS: return motor_lifecycle_disabled_status(raw);
     case AQ_CHECK_IDLE_VELOCITY:
-        /* Use the current idle tolerance without aliasing a four-byte
+        /* Use the standstill acquisition tolerance without aliasing a four-byte
          * 0x0000ffff to the two-byte representation of -1. */
         if (step->response.size == 4U) {
             if (raw == UINT32_MAX) raw = UINT16_MAX;
             else if (raw == UINT16_MAX) return false;
         }
-        return motor_lifecycle_idle_velocity(raw);
+        return aq_idle_velocity(raw);
     case AQ_CHECK_MAXIMUM: return raw <= step->expected;
     default: return true;
     }
@@ -1177,7 +1181,7 @@ const char *motor_service_aq_guarded_disable(bool torque_inhibited, bool disable
         else if (!motor_lifecycle_disabled_status(observed.sw)) e = "AQ_POST_DISABLE_STATUSWORD";
         else if (observed.pwm) e = "AQ_POST_DISABLE_PWM";
         else if (observed.alarm) e = "AQ_POST_DISABLE_ALARM";
-        else if (!motor_lifecycle_idle_velocity(observed.velocity)) e = "AQ_NOT_STATIONARY";
+        else if (!aq_idle_velocity(observed.velocity)) e = "AQ_NOT_STATIONARY";
     }
     aq.status.reason = e ? e : "DISABLE_VERIFIED";
     return e && observed.disable_writes ? lock(e) : e;
@@ -2048,6 +2052,12 @@ static const char *mode_eq(uint16_t idx,uint8_t sub,uint8_t width,uint32_t value
     const char *e = mode_read(idx,sub,width,&actual);
     return e ? e : actual == value ? NULL : "MODE_READBACK";
 }
+static const char *mode_state_eq(uint32_t expected)
+{
+    uint32_t actual=0;
+    const char *e=mode_read(0x6041,0,2,&actual);
+    return e?e:motor_lifecycle_status_matches(actual,expected)?NULL:"MODE_READBACK";
+}
 static const char *mode_wr(uint16_t idx,uint8_t width,uint32_t value)
 {
     const char *e = exchange_sub(&test.obs,idx,0,width,true,&value,false,false);
@@ -2178,9 +2188,8 @@ static const char *mode_disabled(void)
         if(!i) anchor=pos;
         if(!motor_lifecycle_disabled_status(test.status.statusword) ||
            distance(pos,anchor)>32) return "MODE_NOT_DISABLED";
-        /* Already idle: retain the normal fast path. On a low-speed
-         * transient, require the shared consecutive-rest sequence. */
-        if(!i && speed_idle()) return NULL;
+        /* Require consecutive samples in the common tolerance before
+         * treating a disabled axis as settled. The position window remains. */
         MotorRest rest=motor_lifecycle_prepare_rest(&idle,test.status.velocity);
         if(rest==REST_PASS) return NULL;
         if(rest==REST_MOVING) {
@@ -2886,7 +2895,7 @@ static void mode7_record_post(uint32_t current,bool current_valid)
 static const char *mode7_stationary(int32_t anchor,bool active,bool preparing)
 {
     int64_t deadline=now()+M7_STATIONARY_TIMEOUT_US;
-    unsigned good=0,outliers=0;
+    unsigned good=0;
     for(unsigned i=0;i<(preparing?MOTOR_PREP_SETTLE_SAMPLES:9U) && now()<deadline;++i) {
         uint32_t current=0;
         const char *e=mode_sample();
@@ -2905,12 +2914,9 @@ static const char *mode7_stationary(int32_t anchor,bool active,bool preparing)
                     (unsigned)test.obs.node,(long)signed16(test.status.velocity));
                 return "MODE7_STATIONARY_VELOCITY";
             }
-        } else if(speed_idle()) { if(++good==3 && now()<deadline) return NULL; }
-        else {
-            if(distance(signed16(test.status.velocity),0)>5 || ++outliers>3)
-                return "MODE7_STATIONARY_VELOCITY";
-            good=0;
-        }
+        } else if(speed_idle()) {
+            if(++good==MOTOR_PREP_IDLE_SAMPLES && now()<deadline) return NULL;
+        } else return "MODE7_STATIONARY_VELOCITY";
         if((e=init_pause(&test.obs))) return e;
     }
     return "MODE7_STATIONARY_TIMEOUT";
@@ -3130,7 +3136,7 @@ static const char *mode7_observe(void *ctx,const CanFrame *f,int64_t t)
             const int64_t hold_begin=test.m7.release-
                 (int64_t)(test.m7.cycles-(test.status.total-hold_cycles))*MOTION_CYCLE_US;
             if(t>=hold_begin) mode7_hold_observe(&m7_terminal.hold,t,
-                signed32(mode7_le32(f->data)),speed,test.reference,MOTION_HOLD_COUNTS,1);
+                signed32(mode7_le32(f->data)),speed,test.reference,MOTION_HOLD_COUNTS,MOTOR_PREP_SETTLE_VELOCITY);
         }
     } else return "MOTION_UNEXPECTED_RX";
     return distance(signed32(mode7_le32(f->data)),test.reference)<=MOTION_TRAVEL_COUNTS?NULL:"MOTION_TRAVEL";
@@ -3370,7 +3376,7 @@ static const char *mode7_arm_axis(void)
         return e;
     if(atomic_load(&stop_requested) || now()>test.lease) return "MODE_STOP_REQUESTED";
     test.armed=true;
-    if((e=mode_wr(0x6040,2,6)) || (e=mode_eq(0x6041,0,2,0x0434)) ||
+    if((e=mode_wr(0x6040,2,6)) || (e=mode_state_eq(0x0434)) ||
         (e=mode7_stationary(test.reference,false,true)) ||
         (e=mode_wr(0x6040,2,7)) || (e=mode7_stationary(test.reference,true,true)) ||
         (e=mode_wr(0x6040,2,15)) || (e=mode7_stationary(test.reference,true,true)) ||

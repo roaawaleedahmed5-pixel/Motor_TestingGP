@@ -92,7 +92,7 @@ static void test_fault_disable(void)
                     .pause=fault_pause,.nmt=fault_nmt};
     MotorInitReport r={0};
     assert(motor_lifecycle_fault_disable(&io,3,&r) && !f.writes);
-    f.s.velocity=2;
+    f.s.velocity=31;
     assert(motor_lifecycle_fault_disable(&io,2,&r) && !f.writes);
     f=fault_fixture(2);f.s.alarm=0x21;
     assert(motor_lifecycle_fault_disable(&io,2,&r) && !f.writes);
@@ -169,9 +169,9 @@ static void test_initialization_recovery(void)
         assert(!strcmp(motor_initialization_run(&io,(uint8_t)n,&settings,&result),"SDO_TX"));
         assert(f.writes==1 && !f.config_writes);
     }
-    /* The logged -0.5 rpm blip and both +/-3 rpm boundaries can settle.
-     * No moving sample is counted as rest; sustained movement and higher
-     * speeds still fail, including on a disabled drive. */
+    /* The logged -0.5 rpm blip and both +/-3 rpm boundaries pass
+     * the common tolerance with unchanged position/demand. Higher speed
+     * or actual position/cache drift must still fail. */
     const uint32_t transients[]={0xfffb,30,0xffe2};
     for(unsigned i=0;i<sizeof transients/sizeof transients[0];++i) {
         FakeFault f=cold_fixture(2);
@@ -179,10 +179,10 @@ static void test_initialization_recovery(void)
         MotorInitIo io={.context=&f,.read=fault_read,.disable=fault_disable,.configure=fake_configure,
             .preoperational=fake_unexpected,.restore_heartbeat=fake_unexpected,.pause=fault_pause,.nmt=fault_nmt};
         assert(!motor_initialization_run(&io,2,&settings,&result));
-        assert(f.writes==1 && result.velocity==0 && f.pauses>=6);
+        assert(f.writes==1 && result.velocity==0 && f.pauses>=4);
         f=cold_fixture(2);f.disable_velocity=transients[i];
-        assert(!strcmp(motor_initialization_run(&io,2,&settings,&result),"INIT_DISABLE_SETTLING_TIMEOUT"));
-        assert(f.writes==1 && !f.config_writes);
+        assert(!motor_initialization_run(&io,2,&settings,&result));
+        assert(f.writes==1 && f.config_writes && result.velocity==transients[i]);
         f=cold_fixture(2);f.disable_velocity=transients[i];f.bad_readback=true;
         assert(!strcmp(motor_initialization_run(&io,2,&settings,&result),"INIT_DISABLE_READBACK"));
         assert(f.writes==1 && !f.config_writes);
@@ -229,6 +229,24 @@ int main(void)
         .producer=1000,.current_limit=3503,.current=8,.voltage=11325};
     assert(motor_lifecycle_classify(&s,3,false)==ENTRY_BLOCKED);
     assert(motor_lifecycle_classify(&s,3,true)==ENTRY_WATCHDOG);
+    /* J3 bench: alarm 0020, NMT stopped, CW/PWM zero, bit10 clear. */
+    s.sw=0x0034;
+    assert(motor_lifecycle_classify(&s,3,true)==ENTRY_WATCHDOG);
+    assert(motor_lifecycle_classify(&s,3,false)==ENTRY_BLOCKED);
+    s.velocity=30;
+    assert(motor_lifecycle_classify(&s,3,true)==ENTRY_WATCHDOG);
+    s.velocity=0xffe2;
+    assert(motor_lifecycle_classify(&s,3,true)==ENTRY_WATCHDOG);
+    s.velocity=31;
+    assert(motor_lifecycle_classify(&s,3,true)==ENTRY_BLOCKED);
+    s.velocity=0xffe1;
+    assert(motor_lifecycle_classify(&s,3,true)==ENTRY_BLOCKED);
+    s.velocity=1;
+    assert(motor_lifecycle_disabled_status(0x0034) && motor_lifecycle_disabled_status(0x0014));
+    assert(!motor_lifecycle_disabled_status(0x0037) && !motor_lifecycle_disabled_status(0x003c));
+    assert(!motor_lifecycle_disabled_status(0x1034) && !motor_lifecycle_disabled_status(0x10034));
+    assert(motor_lifecycle_status_matches(0x0034,0x0434));
+    assert(!motor_lifecycle_status_matches(0x0037,0x0434));
     s.alarm=0x0021;
     assert(motor_lifecycle_classify(&s,3,true)==ENTRY_BLOCKED);
     s.alarm=0x0020; s.pwm=1;
@@ -280,35 +298,25 @@ int main(void)
         assert(motor_lifecycle_classify(&c,n,true)==ENTRY_BLOCKED);
     }
     {
-        /* Recorded J5/J6 shutdowns: -18, -32 and -14 raw at 13 ms, then rest. */
-        static const struct { uint32_t velocity; int64_t at_us; } recorded[]={
-            {0xffe0,12961},{0xfff9,40387},{0xffff,67635},{0xffff,95264},{0,123000},
-            {0,150000},{1,178000},{0,205000},{0,232000}};
+        /* Recorded J5/J6 shutdowns: brief -3.2 rpm before shared settling. */
         MotorRestWindow w={0};
-        MotorRest r=REST_WAIT;
-        for(unsigned i=0;i<sizeof recorded/sizeof recorded[0];++i) {
-            assert(r==REST_WAIT);
-            r=motor_lifecycle_post_disable_rest(&w,recorded[i].velocity,recorded[i].at_us);
-        }
-        assert(r==REST_PASS);                      /* seven idle samples in a row */
+        assert(motor_lifecycle_post_disable_rest(&w,0xffe0,12961)==REST_WAIT);
+        for(unsigned i=0;i<6;++i)
+            assert(motor_lifecycle_post_disable_rest(&w,i%2?30:0xffe2,200000+i*20000)==REST_WAIT);
+        assert(motor_lifecycle_post_disable_rest(&w,30,320000)==REST_PASS);
         w=(MotorRestWindow){0};
         assert(motor_lifecycle_post_disable_rest(&w,50,13000)==REST_WAIT);
-        assert(motor_lifecycle_post_disable_rest(&w,51,13000)==REST_MOVING);       /* too fast */
-        assert(motor_lifecycle_post_disable_rest(&w,0xffcd,13000)==REST_MOVING);   /* -51 */
+        assert(motor_lifecycle_post_disable_rest(&w,51,13000)==REST_MOVING);
+        assert(motor_lifecycle_post_disable_rest(&w,0xffcd,13000)==REST_MOVING);
         assert(motor_lifecycle_post_disable_rest(&w,0x8000,13000)==REST_MOVING);
-        assert(motor_lifecycle_post_disable_rest(&w,0x10000,13000)==REST_MOVING);  /* not a 16-bit value */
-        w=(MotorRestWindow){0};
-        assert(motor_lifecycle_post_disable_rest(&w,6,150000)==REST_WAIT);         /* last instant of the window */
-        assert(motor_lifecycle_post_disable_rest(&w,6,150001)==REST_MOVING);       /* strict again afterwards */
-        assert(motor_lifecycle_post_disable_rest(&w,0xfffa,300000)==REST_MOVING);
-        assert(motor_lifecycle_post_disable_rest(&w,18,-1)==REST_MOVING);          /* no verified disable time */
-        w=(MotorRestWindow){0};
-        for(unsigned i=0;i<3;++i)                  /* small outliers after the window: three allowed */
-            assert(motor_lifecycle_post_disable_rest(&w,5,400000)==REST_WAIT);
-        assert(motor_lifecycle_post_disable_rest(&w,5,400000)==REST_MOVING);
+        assert(motor_lifecycle_post_disable_rest(&w,0x10000,13000)==REST_MOVING);
+        assert(motor_lifecycle_post_disable_rest(&w,31,150000)==REST_WAIT);
+        assert(motor_lifecycle_post_disable_rest(&w,31,150001)==REST_MOVING);
+        assert(motor_lifecycle_post_disable_rest(&w,0xffe1,300000)==REST_MOVING);
+        assert(motor_lifecycle_post_disable_rest(&w,31,-1)==REST_MOVING);
         w=(MotorRestWindow){0};
         for(unsigned i=0;i<6;++i) assert(motor_lifecycle_post_disable_rest(&w,0,200000)==REST_WAIT);
-        assert(motor_lifecycle_post_disable_rest(&w,2,200000)==REST_WAIT);         /* a blip restarts the count */
+        assert(motor_lifecycle_post_disable_rest(&w,31,200000)==REST_MOVING);
         for(unsigned i=0;i<6;++i) assert(motor_lifecycle_post_disable_rest(&w,1,200000)==REST_WAIT);
         assert(motor_lifecycle_post_disable_rest(&w,0xffff,200000)==REST_PASS);
     }

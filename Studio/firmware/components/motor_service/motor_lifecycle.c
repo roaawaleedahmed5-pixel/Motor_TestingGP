@@ -7,23 +7,30 @@
 
 bool motor_lifecycle_idle_velocity(uint32_t v)
 {
-    return v==0 || v==1 || v==0xffff;
+    return v <= MOTOR_PREP_SETTLE_VELOCITY ||
+        (v >= 65536U-MOTOR_PREP_SETTLE_VELOCITY && v < 65536U);
 }
 bool motor_lifecycle_prepare_velocity(uint32_t v)
 {
-    return v <= MOTOR_PREP_SETTLE_VELOCITY ||
-        (v >= 65536U-MOTOR_PREP_SETTLE_VELOCITY && v < 65536U);
+    return motor_lifecycle_idle_velocity(v);
 }
 MotorRest motor_lifecycle_prepare_rest(unsigned *idle, uint32_t v)
 {
     if(motor_lifecycle_idle_velocity(v))
         return ++*idle >= MOTOR_PREP_IDLE_SAMPLES ? REST_PASS : REST_WAIT;
     *idle=0;
-    return motor_lifecycle_prepare_velocity(v) ? REST_WAIT : REST_MOVING;
+    return REST_MOVING;
+}
+bool motor_lifecycle_status_matches(uint32_t sw,uint32_t expected)
+{
+    /* AVATAR CANopen manual v1.6 p.15: bit 10 is goal reached.
+     * All other status bits must match exactly, including alarm/enable. */
+    return (sw & ~UINT32_C(0x0400)) == (expected & ~UINT32_C(0x0400));
 }
 bool motor_lifecycle_disabled_status(uint32_t sw)
 {
-    return sw==0x0414 || sw==0x0434;
+    return motor_lifecycle_status_matches(sw,0x0414) ||
+        motor_lifecycle_status_matches(sw,0x0434);
 }
 MotorRest motor_lifecycle_post_disable_rest(MotorRestWindow *w, uint32_t velocity, int64_t since_disable_us)
 {
@@ -34,7 +41,7 @@ MotorRest motor_lifecycle_post_disable_rest(MotorRestWindow *w, uint32_t velocit
     if(velocity>65535U) return REST_MOVING;
     if(since_disable_us>=0 && since_disable_us<=MOTOR_REST_RELAX_US)
         return speed>MOTOR_REST_RELAX_VELOCITY ? REST_MOVING : REST_WAIT;
-    return speed>5 || ++w->outliers>3 ? REST_MOVING : REST_WAIT;
+    return REST_MOVING;
 }
 
 typedef struct { uint16_t index; uint8_t sub, width; size_t offset; } Field;
@@ -112,7 +119,7 @@ MotorEntry motor_lifecycle_classify(const MotorInitReport *s,uint8_t expected,bo
      * only permitted first write is disable, with physical isolation and
      * qualified history. Do not require factory heartbeat/current values.
      * A retained position cache needs explicit independent qualification. */
-    if(s->nmt==5 && s->cw==2 && s->sw==0x0414 &&
+    if(s->nmt==5 && s->cw==2 && motor_lifecycle_status_matches(s->sw,0x0414) &&
         s->mode==1 && !s->sync && (!s->cache || confirmed))
         return ENTRY_COLD;
     return ENTRY_BLOCKED;
@@ -197,7 +204,7 @@ static bool watchdog_disabled(const MotorInitReport *s,uint8_t expected)
 }
 bool motor_lifecycle_fault_disable_eligible(const MotorInitReport *s,uint8_t expected)
 {
-    if(!watchdog_fault_base(s,expected) || (s->sw!=0x0037 && s->sw!=0x0437))
+    if(!watchdog_fault_base(s,expected) || !motor_lifecycle_status_matches(s->sw,0x0437))
         return false;
     /* DCAN02 and the inhibited absolute-SDO regression provide these
      * candidate signatures; no joint ID or factory-setting constants. */
@@ -223,7 +230,7 @@ const char *motor_lifecycle_fault_disable(const MotorInitIo *io,uint8_t expected
         if(!motor_lifecycle_unchanged(&anchor,&sample) ||
            (already ? !watchdog_disabled(&sample,expected) :
              (!motor_lifecycle_fault_disable_eligible(&sample,expected) ||
-              sample.cw!=anchor.cw || sample.sw!=anchor.sw)))
+              sample.cw!=anchor.cw || !motor_lifecycle_status_matches(sample.sw,anchor.sw))))
             return "FAULT_DISABLE_ENTRY_UNSTABLE";
     }
     if(!already) {

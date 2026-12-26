@@ -63,15 +63,13 @@ static const char *stable_entry(const MotorInitIo *io, uint8_t expected, bool co
                                 const MotorInitReport *anchor, MotorEntry entry, MotorInitReport *sample)
 {
     *sample = *anchor;
-    /* The anchor and two more stationary observations precede any download.
-     * A low-speed transient resets the consecutive sample count. */
+    /* The anchor and two more in-tolerance observations precede any download.
+     * Position and retained demand must remain unchanged. */
     unsigned idle=1;
     for (unsigned i=1; i<MOTOR_PREP_SETTLE_SAMPLES; ++i) {
         const char *e=io->pause(io->context);
         if(e || (e=motor_lifecycle_snapshot(io,sample))) return e;
-        MotorInitReport check=*sample;
-        if(motor_lifecycle_prepare_velocity(check.velocity)) check.velocity=0;
-        if(motor_lifecycle_classify(&check,expected,confirmed)!=entry ||
+        if(motor_lifecycle_classify(sample,expected,confirmed)!=entry ||
            !motor_lifecycle_unchanged(anchor,sample)) return "INIT_ENTRY_UNSTABLE";
         MotorRest rest=motor_lifecycle_prepare_rest(&idle,sample->velocity);
         if(rest==REST_PASS) return NULL;
@@ -88,13 +86,9 @@ static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, b
     unsigned idle = 0;
     for (unsigned i = 0; i < MOTOR_PREP_SETTLE_SAMPLES; ++i) {
         if ((i && (e = io->pause(io->context))) || (e = motor_lifecycle_snapshot(io,sample))) return e;
-        /* Allow a brief +/-3 rpm transient only after the disable command.
-         * Independently verify every other entry condition and the original
-         * position window; do not count a moving sample as verified rest. */
-        MotorInitReport check = *sample;
-        const bool slow = motor_lifecycle_prepare_velocity(sample->velocity);
-        if (slow) check.velocity = 0;
-        if (!slow || motor_lifecycle_classify(&check, expected, confirmed) != ENTRY_DISABLED ||
+        /* Apply the shared velocity tolerance to the real sample, while
+         * independently verifying disable and unchanged position/demand. */
+        if (motor_lifecycle_classify(sample, expected, confirmed) != ENTRY_DISABLED ||
             !motor_lifecycle_unchanged(anchor, sample)) {
 
             printf("INIT_DISABLE_DIAG,"

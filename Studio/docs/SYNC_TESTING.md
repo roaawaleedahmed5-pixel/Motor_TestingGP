@@ -122,3 +122,11 @@ attempts/confirmations. Counts are observed controller events, not an
 external bus trace. A confirmed CAN transmission can be ACKed by any peer,
 so it does not prove the intended motor consumed it. A missing TPDO with
 no observed ACK error is not evidence of a missing CAN ACK.
+
+Watchdog entry and Mode 7 arming compare the documented AVATAR statusword
+with only bit 10 (target reached) ignored; all remaining state bits, controlword,
+PWM, alarm, supply and retained-demand checks stay intact. In particular the
+observed J3 stopped-watchdog 0034 and 0434 follow the same common recovery
+procedure. Initialization and motion settling use the common +/-3 motor RPM
+tolerance with their existing position/readback and consecutive-sample checks.
+Standstill Capture retains its prior near-zero acquisition measurement criterion.

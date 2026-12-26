@@ -5,6 +5,9 @@
 typedef enum { ENTRY_BLOCKED, ENTRY_DISABLED, ENTRY_COLD, ENTRY_WATCHDOG } MotorEntry;
 
 bool motor_lifecycle_idle_velocity(uint32_t velocity);
+/* AVATAR 6041h bit 10 reports target attainment, not drive enable state.
+ * Use only for lifecycle state comparisons, not target attainment tests. */
+bool motor_lifecycle_status_matches(uint32_t sw,uint32_t expected);
 bool motor_lifecycle_disabled_status(uint32_t sw);
 const char *motor_lifecycle_snapshot(const MotorInitIo *, MotorInitReport *);
 const char *motor_lifecycle_entry_reason(const MotorInitReport *,uint8_t,bool);
@@ -36,18 +39,17 @@ const char *motor_lifecycle_normalize_sync(const MotorInitIo *, uint8_t,
  * With torque removed the joint relaxes briefly: bench runs showed up to 32
  * raw (3.2 rpm) about 13 ms after the verified disable, gone by about 70 ms,
  * with less than 20 counts of movement. That relaxation is tolerated only
- * inside a short window and below a fixed speed. Afterwards the earlier limits
- * apply again and rest needs more consecutive idle samples than before. The
+ * inside a short window and below a fixed speed. Normal settling uses the
+ * common +/-3 rpm tolerance and consecutive samples. The
  * caller still checks position, statusword and current on every sample. */
 #define MOTOR_REST_RELAX_US 150000LL
 #define MOTOR_REST_RELAX_VELOCITY 50
 #define MOTOR_REST_SAMPLES 7U
-typedef struct { unsigned good, outliers; } MotorRestWindow;
+typedef struct { unsigned good; } MotorRestWindow;
 typedef enum { REST_WAIT, REST_PASS, REST_MOVING } MotorRest;
 
-/* Shared preparation settling: tolerate +/-3 rpm briefly, retaining the
- * strict idle criterion before enabling. Callers verify position, drive
- * state and their other invariants independently on every sample. */
+/* Shared initialization/settling tolerance. Callers independently verify
+ * position, drive state and other invariants on every sample. */
 #define MOTOR_PREP_SETTLE_VELOCITY 30U /* 0x606C units: 0.1 rpm */
 #define MOTOR_PREP_SETTLE_SAMPLES 10U
 #define MOTOR_PREP_IDLE_SAMPLES 3U
