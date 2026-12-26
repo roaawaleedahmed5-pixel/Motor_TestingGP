@@ -248,7 +248,10 @@ int main(void)
     studio_dispatch("PROFILE_STEP,20,1,0,1000");
     assert(profile_count==2 && profile_last_rpm==0 && profile_total==2500);
     studio_dispatch("PROFILE_STEP,21,1,10,1000");   /* wrong index */
-    studio_dispatch("PROFILE_STEP,22,2,1495,1000");   /* too fast */
+    /* Too fast must be refused with a reply: silence is a timeout in Studio.
+     * test_experiments.py checks the reply text. */
+    studio_dispatch("PROFILE_STEP,22,2,1495,1000");
+    studio_dispatch("PROFILE_STEP,30,2,-2147483647,1000");
     studio_dispatch("PROFILE_STEP,23,2,10");        /* malformed: no reply */
     assert(profile_count==2);
     studio_dispatch("MODE_PREPARE,24,3,1200,3,20");
@@ -260,6 +263,12 @@ int main(void)
     studio_dispatch("PROFILE_STEP,26,2,10,1000");
     assert(profile_count==2 && replies==before+1);
     realtime=false;
+    /* The highest speed must pass the parser, not only the motor service. */
+    studio_dispatch("PROFILE_CLEAR,27");
+    studio_dispatch("PROFILE_STEP,28,0,1494,3000");
+    assert(profile_count==1 && profile_last_rpm==1494);
+    studio_dispatch("PROFILE_STEP,29,1,-1494,3000");
+    assert(profile_count==2 && profile_last_rpm==-1494);
     puts("Studio observation framing, deferral, backpressure, Stop and terminal accounting passed");
     studio_dispatch("BUS_SCAN,31");
     studio_dispatch("SELECT_NODE,32,4");

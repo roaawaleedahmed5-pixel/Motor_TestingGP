@@ -242,6 +242,10 @@ def test_portable_wire_and_preview_against_c(tmp_path):
                           "STUDIO_CAP,3,11,RUN_CAN1", "STUDIO,3,11,READY"]
     assert [line for line in lines if line.startswith(("STUDIO,3,31", "STUDIO,3,32", "STUDIO,3,33", "STUDIO,3,34"))] == [
         "STUDIO,3,31,NODES,2,4,5,6,127", "STUDIO,3,32,SELECTED,4", "STUDIO,3,33,ERR,BUS_SCAN_FIRST"]
+    # Every speed gets an answer: the top speed is stored, a higher one is refused by name.
+    assert [line for line in lines if line.startswith(("STUDIO,3,22", "STUDIO,3,28", "STUDIO,3,29", "STUDIO,3,30"))] == [
+        "STUDIO,3,22,ERR,PROFILE_SPEED_RANGE", "STUDIO,3,30,ERR,PROFILE_SPEED_RANGE",
+        "STUDIO,3,28,PROFILE,1,3000", "STUDIO,3,29,PROFILE,2,6000"]
 
 
 def test_connected_status_failure_seals_capture(tmp_path, monkeypatch):

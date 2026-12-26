@@ -314,7 +314,9 @@ void studio_dispatch(const char *line)
         if (profile_step) {
             if (*p++ != ',' || !decimal(&p,&index) || *p++ != ',') return;
             if (*p=='-') { reverse=true; ++p; }
-            if (!decimal(&p,&speed) || speed>1000 || *p++ != ',' || !decimal(&p,&hold)) return;
+            /* Only what fits an int32_t here; motor_service owns the speed limit
+             * and refuses with a reply. */
+            if (!decimal(&p,&speed) || speed>INT32_MAX || *p++ != ',' || !decimal(&p,&hold)) return;
         }
         if (*p) return;
         const char *e=profile_clear ? motor_service_profile_clear() :
