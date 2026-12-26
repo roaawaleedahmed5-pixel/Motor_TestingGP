@@ -58,8 +58,13 @@ Without a current the recordings give Ke + R B/Kt: 0.103 (J4, slow runs only) an
 0.092 V s/rad (J5), less than half of the datasheet estimate. The meaning of 100 % PWM is not
 documented, so this is not yet a value for the model.
 
-What replaces the current: the motor current follows from the voltage, `i = (V - Ke w)/R`, once run 3
-has given R/Kt. No current sensor is needed for that. It rests on Kt = Ke, as the model assumes.
+Ke and Kt are estimated separately. Kt = Ke in the model is only a preliminary assumption (team
+decision, 26 December 2026), so it is not used to derive one from the other:
+
+- Ke comes from voltage and speed without load (run 2).
+- Kt = T_load / (gear x i). The voltage alone gives only R/Kt, so the ammeter must be in the
+  24 V line during run 3. Motor current: i = line current / PWM fraction (drive losses neglected).
+- R then follows from R/Kt and Kt. Compare the two constants at the end as a check.
 
 ## Recordings to make
 
@@ -76,5 +81,5 @@ each way, so nothing may be attached that could wind up.
 5. **Acceleration.** Reversals between -10 and 10 rpm, for J. At 17 samples per second only a few samples fall in each change, so repeat it several times.
 6. **Validation.** One different profile that is not used for fitting.
 
-Even without any current, run 3 gives R/Kt = V_load x gear / T_load, and run 2 gives Ke.
-With the model's assumption Kt = Ke, R follows and can be compared with the datasheet 0.86 ohm.
+Without the ammeter, run 3 gives only R/Kt = V_load x gear / T_load. Kt then needs R from
+somewhere else, for example the datasheet 0.86 ohm, whose winding convention is not stated.
