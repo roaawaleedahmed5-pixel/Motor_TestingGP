@@ -168,6 +168,24 @@ class CampaignController(QObject):
             return
 
         self.progress_changed.emit(str(reason))
+
+        # Accept only an already verified, fully collected result.
+        # Never automatically prepare another experiment after link loss.
+        if not self._cancelled and self.executor.outcome() == "complete":
+            self._telemetry_timer.stop()
+            self._terminal_ready = False
+            try:
+                self.executor.finish("complete")
+            except Exception as exc:
+                self.executor.phase = "failed"
+                self.finished.emit(f"Experiment processing failed: {exc}")
+                return
+
+            self.finished.emit(
+                "Completed result saved; campaign paused after communication loss"
+            )
+            return
+
         self._finish("communication_failure")
 
     def _finish(self, outcome):
