@@ -409,11 +409,23 @@ static const char *aq_observe(Observation *o, const CanFrame *frame)
     return NULL;
 }
 
+/* Vendor and drive-profile addresses the manual and the EDS file leave out, plus
+ * their documented neighbours. Upload only: used to look for a motor current. */
+static bool aq_hidden_object(uint16_t index, uint8_t sub)
+{
+    if (sub) return false;
+    if (index == 0x260eU || index == 0x2612U || index == 0x2613U || index == 0x6078U ||
+        index == 0x6079U || index == 0x60f9U || index == 0x60fbU) return false; /* have their own rules */
+    return (index >= 0x2600U && index <= 0x262fU) || (index >= 0x6070U && index <= 0x607fU) ||
+           (index >= 0x60f0U && index <= 0x60ffU);
+}
+
 /* Only survey reads of these optional fields can use timeout recovery.
  * Internal capture and timer verification reads still require a response. */
 static bool aq_optional_survey_read(uint16_t index, uint8_t sub)
 {
-    return (sub == 0U && (index == 0x1000U || index == 0x1008U || index == 0x1009U ||
+    return aq_hidden_object(index, sub) ||
+           (sub == 0U && (index == 0x1000U || index == 0x1008U || index == 0x1009U ||
                          index == 0x100aU || index == 0x260aU || index == 0x260bU)) ||
            (index == 0x1018U && sub <= 4U) ||
            ((index == 0x60f9U || index == 0x60fbU) && sub <= 2U) ||
@@ -1008,7 +1020,7 @@ static const char *aq_read_object(uint16_t index, uint8_t sub, MotorAqRead *resu
         ((index == 0x60f9U || index == 0x60fbU) && sub <= 2U) ||
         (index >= 0x1800U && index <= 0x1803U && (sub <= 3U || sub == 5U)) ||
         (index >= 0x1a00U && index <= 0x1a03U && sub <= 64U);
-    if (!allowed) return "AQ_OBJECT";
+    if (!allowed && !aq_hidden_object(index, sub)) return "AQ_OBJECT";
     if (aq_retired(aq.obs.response_node, index, sub)) {
         if (!optional_survey_read) return "AQ_SDO_RETIRED";
         result->retired = true;

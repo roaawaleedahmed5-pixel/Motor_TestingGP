@@ -423,8 +423,10 @@ void studio_dispatch(const char *line)
         return;
     }
     if (hello) {
-        if (acquisition_handler)
+        if (acquisition_handler) {
             printf("STUDIO_CAP,3,%" PRIu32 ",AQ1\n",id);
+            printf("STUDIO_CAP,3,%" PRIu32 ",REG_SCAN1\n",id);
+        }
         if(observation_output) {
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE1\n",id);
             printf("STUDIO_CAP,3,%" PRIu32 ",MODE_OBSERVE20\n",id);

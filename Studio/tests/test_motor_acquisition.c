@@ -86,7 +86,7 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     reply_pending = true;
     reply_at_us = clock_us;
     if (frame->data[0] == 0x80U) {
-        assert((index == 0x100a || index == 0x1008 || index == 0x1800) && frame->data[6] == 4);
+        assert((index == 0x100a || index == 0x1008 || index == 0x1800 || index == 0x2616) && frame->data[6] == 4);
         assert(frame->data[4] == (index == 0x100a ? 1 : 0) && frame->data[7] == 5);
         reply_pending = false;
         ++cancel_requests;
@@ -140,6 +140,7 @@ static CanBackendResult send(void *context, const CanFrame *frame)
     reply.data[0] = 0x4bU;
     switch (index) {
     case 0x100a: reply.data[0] = 0x41U; value = 9; break;
+    case 0x2610: value = 321; break;
     case 0x2615: value = 5; break;
     case 0x6060: reply.data[0] = 0x4fU; value = 1; break;
     case 0x6078: value = 8; break;
@@ -200,6 +201,28 @@ static void test_optional_configuration(bool strict)
         assert(cancel_requests == 1);
     }
     assert(writes == 0 && !motor_service_aq_active());
+}
+
+/* Undocumented addresses: present, refused by the drive, or no answer at all.
+ * None of the three may lock the motor service or write anything. */
+static void test_hidden(void)
+{
+    MotorAqRead r;
+    assert(!motor_service_aq_read(0x2610,0,&r) && r.size == 2U && r.frame.data[4] == 0x41);
+    abort_index = 0x2611;
+    assert(!motor_service_aq_read(0x2611,0,&r) && r.aborted);
+    missing_index = 0x2616;
+    assert(!motor_service_aq_read(0x2616,0,&r) && r.timed_out && !r.retired);
+    unsigned submitted = upload_requests;
+    assert(!motor_service_aq_read(0x2616,0,&r) && r.retired && upload_requests == submitted);
+    assert(!strcmp(motor_service_aq_read(0x2630,0,&r),"AQ_OBJECT"));
+    assert(!strcmp(motor_service_aq_read(0x2610,1,&r),"AQ_OBJECT"));
+    assert(!strcmp(motor_service_aq_read(0x5fff,0,&r),"AQ_OBJECT"));
+    assert(!motor_service_aq_read(0x6064,0,&r) && r.size == 4U);
+    assert(writes == 0 && disable_requests == 0);
+    motor_service_aq_close();
+    assert(!strcmp(motor_service_aq_read(0x2610,0,&r),"AQ_READ_STATE"));
+    puts("Undocumented register reads passed");
 }
 
 static void test_discovery(const char *scenario)
@@ -646,6 +669,7 @@ int main(int argc, char **argv)
     assert(!motor_service_aq_open(5));
     if (argc > 1 && strcmp(argv[1],"transport")) {
         if (!strcmp(argv[1],"wire")) test_wire();
+        else if (!strcmp(argv[1],"hidden")) test_hidden();
         else if (!strncmp(argv[1],"align_",6)) test_aligned(argv[1]);
         else if (!strncmp(argv[1],"stream_",7)) test_stream(argv[1]);
         else if (!strncmp(argv[1],"hybrid_",7)) test_hybrid(argv[1]);
