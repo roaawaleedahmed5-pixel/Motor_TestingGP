@@ -14,6 +14,9 @@
 #include <stdio.h>
 
 #define INIT_WRITE_ATTEMPTS 3U
+#define INIT_DISABLE_SETTLE_RAW 30U /* 0x606C: 0.1 rpm per count */
+#define INIT_DISABLE_SETTLE_SAMPLES 10U
+#define INIT_DISABLE_IDLE_SAMPLES 3U
 
 static bool requalification_required(const char *e)
 {
@@ -78,9 +81,17 @@ static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, b
 {
     const char *e = cold_disable(io,expected,confirmed,anchor,writes);
     if (e) return e;
-    for (unsigned i = 0; i < 3; ++i) {
+    unsigned idle = 0;
+    for (unsigned i = 0; i < INIT_DISABLE_SETTLE_SAMPLES; ++i) {
         if ((i && (e = io->pause(io->context))) || (e = motor_lifecycle_snapshot(io,sample))) return e;
-        if (motor_lifecycle_classify(sample, expected, confirmed) != ENTRY_DISABLED ||
+        /* Allow a brief +/-3 rpm transient only after the disable command.
+         * Independently verify every other entry condition and the original
+         * position window; do not count a moving sample as verified rest. */
+        MotorInitReport check = *sample;
+        const bool slow = sample->velocity <= INIT_DISABLE_SETTLE_RAW ||
+            (sample->velocity >= 65536U-INIT_DISABLE_SETTLE_RAW && sample->velocity < 65536U);
+        if (slow) check.velocity = 0;
+        if (!slow || motor_lifecycle_classify(&check, expected, confirmed) != ENTRY_DISABLED ||
             !motor_lifecycle_unchanged(anchor, sample)) {
 
             printf("INIT_DISABLE_DIAG,"
@@ -113,8 +124,10 @@ static const char *disable_and_verify(const MotorInitIo *io, uint8_t expected, b
 
             return "INIT_DISABLE_READBACK";
         }
+        idle = motor_lifecycle_idle_velocity(sample->velocity) ? idle+1 : 0;
+        if (idle >= INIT_DISABLE_IDLE_SAMPLES) return NULL;
     }
-    return NULL;
+    return "INIT_DISABLE_SETTLING_TIMEOUT";
 }
 
 const char *motor_initialization_guarded_disable(const MotorInitIo *io, uint8_t expected,

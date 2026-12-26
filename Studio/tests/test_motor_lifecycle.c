@@ -11,6 +11,8 @@ typedef struct {
     bool fail_write,bad_readback;
     unsigned disable_recoveries,config_recoveries,config_writes;
     bool apply_on_recover,drift_on_recover;
+    uint32_t disable_velocity;
+    unsigned settle_pauses;
 } FakeFault;
 static const char *fault_read(void *ctx,uint16_t i,uint8_t sub,uint8_t width,uint32_t *v)
 {
@@ -50,12 +52,16 @@ static const char *fault_disable(void *ctx)
         return MOTOR_INIT_WRITE_REQUALIFY;
     }
     f->s.cw=0;f->s.sw=0x0434;f->s.pwm=0;
+    if(f->disable_velocity) f->s.velocity=f->disable_velocity;
     if(f->bad_readback) ++f->s.cache;
     return NULL;
 }
 static const char *fault_pause(void *ctx)
 {
-    ++((FakeFault *)ctx)->pauses;return NULL;
+    FakeFault *f=ctx;
+    ++f->pauses;
+    if(f->writes && f->settle_pauses && !--f->settle_pauses) f->s.velocity=0;
+    return NULL;
 }
 static uint8_t fault_nmt(void *ctx){return (uint8_t)((FakeFault *)ctx)->s.nmt;}
 static FakeFault fault_fixture(uint8_t node)
@@ -161,6 +167,32 @@ static void test_initialization_recovery(void)
         assert(f.writes==1 && f.config_writes==1);
         f=cold_fixture((uint8_t)n);f.fail_write=true;
         assert(!strcmp(motor_initialization_run(&io,(uint8_t)n,&settings,&result),"SDO_TX"));
+        assert(f.writes==1 && !f.config_writes);
+    }
+    /* The logged -0.5 rpm blip and both +/-3 rpm boundaries can settle.
+     * No moving sample is counted as rest; sustained movement and higher
+     * speeds still fail, including on a disabled drive. */
+    const uint32_t transients[]={0xfffb,30,0xffe2};
+    for(unsigned i=0;i<sizeof transients/sizeof transients[0];++i) {
+        FakeFault f=cold_fixture(2);
+        f.disable_velocity=transients[i];f.settle_pauses=2;
+        MotorInitIo io={.context=&f,.read=fault_read,.disable=fault_disable,.configure=fake_configure,
+            .preoperational=fake_unexpected,.restore_heartbeat=fake_unexpected,.pause=fault_pause,.nmt=fault_nmt};
+        assert(!motor_initialization_run(&io,2,&settings,&result));
+        assert(f.writes==1 && result.velocity==0 && f.pauses>=6);
+        f=cold_fixture(2);f.disable_velocity=transients[i];
+        assert(!strcmp(motor_initialization_run(&io,2,&settings,&result),"INIT_DISABLE_SETTLING_TIMEOUT"));
+        assert(f.writes==1 && !f.config_writes);
+        f=cold_fixture(2);f.disable_velocity=transients[i];f.bad_readback=true;
+        assert(!strcmp(motor_initialization_run(&io,2,&settings,&result),"INIT_DISABLE_READBACK"));
+        assert(f.writes==1 && !f.config_writes);
+    }
+    const uint32_t too_fast[]={31,0xffe1,0x10000};
+    for(unsigned i=0;i<sizeof too_fast/sizeof too_fast[0];++i) {
+        FakeFault f=cold_fixture(2);f.disable_velocity=too_fast[i];
+        MotorInitIo io={.context=&f,.read=fault_read,.disable=fault_disable,.configure=fake_configure,
+            .preoperational=fake_unexpected,.restore_heartbeat=fake_unexpected,.pause=fault_pause,.nmt=fault_nmt};
+        assert(!strcmp(motor_initialization_run(&io,2,&settings,&result),"INIT_DISABLE_READBACK"));
         assert(f.writes==1 && !f.config_writes);
     }
     puts("MOTOR_INITIALIZATION_RECOVERY 882 scenarios PASS");
