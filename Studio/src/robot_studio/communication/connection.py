@@ -4,7 +4,7 @@ All methods run in the serial worker's thread. No receive loop monopolizes
 the Qt event loop. Motor services retain the same request interface.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import secrets
 import time
 
@@ -103,6 +103,16 @@ class Connection:
         except Exception:
             self.close()
             raise
+
+    def extend_pending_deadline(self, deadline):
+        pending = self._pending
+        if (pending is not None
+                and not pending.connecting
+                and pending.command.split(",", 1)[0] == "SYNC_STATUS"):
+            self._pending = replace(
+                pending,
+                deadline=deadline,
+                retries=0)
 
     def _retry_expired(self):
         pending = self._pending

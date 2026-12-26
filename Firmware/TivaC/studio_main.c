@@ -75,6 +75,17 @@ static void poll_uart(void)
     /* RX (including Stop) stays first; TX work is bounded and never waits. */
     tiva_uart_tx_poll();
     poll_uart_ingress();
+
+    /* During cleanup, service only read-only group status.
+     * Never dispatch a command that can acquire CAN ownership. */
+    if (!queue_fault && cmd_count &&
+        motor_service_sync_finalizing()) {
+        if (studio_dispatch_finalization_status(
+                cmd_queue[cmd_tail].text)) {
+            cmd_tail = (cmd_tail + 1U) % COMMAND_QUEUE_DEPTH;
+            --cmd_count;
+        }
+    }
 }
 
 static bool realtime_output(const char *line)

@@ -120,6 +120,7 @@ bool motor_service_observation_slot(void);
 void motor_service_signal_stop(void);
 /* True only between live 2 ms interpolation cycles; single CAN owner. */
 bool motor_service_realtime(void);
+bool motor_service_sync_finalizing(void);
 /* Single-owner diagnostic; called after dispatch, never from UART tasks. */
 void motor_service_note_dispatch(int64_t elapsed_us);
 

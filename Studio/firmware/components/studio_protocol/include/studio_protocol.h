@@ -3,6 +3,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 void studio_dispatch(const char *line);
+bool studio_dispatch_finalization_status(const char *line);
 void studio_set_realtime_output(bool (*enqueue)(const char *));
 void studio_set_observation_output(bool (*enqueue_optional)(const char *));
 /* Optional cooperative output; call only after pending commands. */

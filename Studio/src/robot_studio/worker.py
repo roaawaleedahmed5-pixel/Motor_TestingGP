@@ -33,6 +33,7 @@ class Worker(QObject):
         self._sync = SyncTestingService(self._connection)
         self._sync_session = False
         self._sync_phase = 0
+        self._sync_finalize_deadline = None
         self._sync_index = 0
         self._sync_terminal = set()
         self._timer = None
@@ -46,6 +47,12 @@ class Worker(QObject):
         self.experiment_observation.emit(kind, value, time.monotonic_ns(), time.time_ns())
 
     def _log_line(self, line):
+        if (self._sync_session and
+                line.startswith("SYNC_FINALIZE,")):
+            if self._sync_finalize_deadline is None:
+                self._sync_finalize_deadline = time.monotonic() + 85.0
+            self._connection.extend_pending_deadline(
+                self._sync_finalize_deadline)
         if line.startswith(("SYNC_", "TIVA_CAN_STATUS,", "INIT_GAIN_")):
             self.sync_telemetry.emit(line)
         self.log.emit(line)
@@ -64,6 +71,7 @@ class Worker(QObject):
         self._timer.start()
 
     def _failure(self, action, exc):
+        self._sync_finalize_deadline = None
         self._action = None
         self._chain = []
         queued, self._queued = self._queued, None
@@ -105,6 +113,7 @@ class Worker(QObject):
                 if action in ("sync_prepare", "sync_start", "sync_stop", "sync_status"):
                     value = completion.value
                     if action == "sync_prepare":
+                        self._sync_finalize_deadline = None
                         self._sync_terminal.clear()
                         self._sync_index = 0
                     self._sync_phase = value.state
@@ -119,6 +128,7 @@ class Worker(QObject):
                     if action != "sync_status":
                         self.completed.emit(action, value)
                     if value.state in (5, 6, 7) and not self._sync_session:
+                        self._sync_finalize_deadline = None
                         self.sync_terminal_collected.emit()
                 elif action == "mode_status":
                     self.mode_status.emit(completion.value)
@@ -145,6 +155,13 @@ class Worker(QObject):
                 self._action = "sync_status"
                 if self._sync_phase == 1:
                     self._sync.request("STATUS", self._sync_index, timeout=85)
+                elif self._sync_finalize_deadline is not None:
+                    remaining = self._sync_finalize_deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError("Synchronization finalization timed out")
+                    self._sync.request(
+                        "STATUS", self._sync_index,
+                        timeout=remaining, retries=0)
                 else:
                     self._sync.request(
                         "STATUS", self._sync_index,

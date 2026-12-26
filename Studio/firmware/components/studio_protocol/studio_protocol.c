@@ -326,10 +326,22 @@ static bool sync_dispatch(const char *line,size_t len,uint32_t id,const char *p)
             r.target,r.actual,(unsigned)r.statusword,(unsigned)r.feedback_valid,
             (unsigned)r.disable_verified,r.reason,r.reference);
     }
-    if(motor_service_realtime()) {
+    if(motor_service_realtime() || motor_service_sync_finalizing()) {
         if(!realtime_output || !realtime_output(reply)) motor_service_signal_stop();
     } else { puts(reply); fflush(stdout); }
     return true;
+}
+
+bool studio_dispatch_finalization_status(const char *line)
+{
+    if (!motor_service_sync_finalizing()) return false;
+    if (strncmp(line,"SYNC_STATUS,",12)) return false;
+
+    const char *p=line+12;
+    uint32_t id=0;
+    if (!decimal(&p,&id) || !id) return false;
+
+    return sync_dispatch(line,11,id,p);
 }
 
 void studio_dispatch(const char *line)

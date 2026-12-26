@@ -169,13 +169,19 @@ const char *motor_service_sync_stop(void)
     if(sync_run.active) sync_signal_stop();
     return NULL;
 }
+bool motor_service_sync_finalizing(void)
+{
+    return sync_run.active && sync_run.cleanup;
+}
+
 void motor_service_sync_status(unsigned i,MotorSyncStatus *out)
 {
     if(!out) return;
     *out=(MotorSyncStatus){.state=sync_run.state,.count=sync_run.count,
         .prepared=sync_run.prepared,.cycles=sync_run.stream.cycles,.total=sync_run.total,
         .reason=sync_run.reason?sync_run.reason:"NONE"};
-    if(sync_run.active && now()<=sync_run.lease) sync_run.lease=now()+3000000;
+    if(sync_run.active && !sync_run.cleanup && now()<=sync_run.lease)
+        sync_run.lease=now()+3000000;
     if(i>=sync_run.count) return;
     MotorTest *a=&sync_run.axes[i];
     StudioSyncAxis *f=&sync_run.stream.axes[i];
@@ -365,6 +371,9 @@ static void sync_finish(const char *reason,bool stopped)
         if(disable_result[i])
             printf("SYNC_DISABLE,node=%u,result=%s\n",(unsigned)sync_run.axes[i].obs.node,disable_result[i]);
     fflush(stdout);
+    printf("SYNC_FINALIZE,node=0,stage=BEGIN\n");
+    fflush(stdout);
+
     /* Diagnostics are emitted only after every disable has been attempted.
      * Do not add UART output or CAN requests to live interpolation. */
     if(was_streaming) {
@@ -455,19 +464,47 @@ static void sync_finish(const char *reason,bool stopped)
         for(unsigned i=0;i<sync_run.count;++i) {
             sync_select(i);
             if(!test.m7_configured || test.armed) continue;
+            int64_t cleanup_start=now();
+            printf("SYNC_FINALIZE,node=%u,stage=SAMPLE_BEGIN\n",
+                (unsigned)test.obs.node);
+            fflush(stdout);
             const char *e=mode_sample();
+            printf("SYNC_FINALIZE,node=%u,stage=SAMPLE_END,result=%s,elapsed_us=%lld\n",
+                (unsigned)test.obs.node,e?e:"OK",
+                (long long)(now()-cleanup_start));
+            fflush(stdout);
             if(!e) {
                 int32_t anchor=(stopped || reason)?signed32(test.status.position):test.reference;
                 if(distance(anchor,test.reference)>motion_group_travel_limit(sync_run.offsets[i])) e="MODE7_TRAVEL";
                 else if(stopped || reason || !sync_run.disabled_at[i])
                     e=mode7_stationary(anchor,false,false);
-                else e=sync_settle_disabled(anchor);
+                else {
+                    cleanup_start=now();
+                    printf("SYNC_FINALIZE,node=%u,stage=SETTLE_BEGIN\n",
+                        (unsigned)test.obs.node);
+                    fflush(stdout);
+                    e=sync_settle_disabled(anchor);
+                    printf("SYNC_FINALIZE,node=%u,stage=SETTLE_END,result=%s,elapsed_us=%lld\n",
+                        (unsigned)test.obs.node,e?e:"OK",
+                        (long long)(now()-cleanup_start));
+                    fflush(stdout);
+                }
             }
             if(!e && sync_run.stream.cycles) {
                 e=mode_eq(0x607a,0,4,(uint32_t)sync_run.stream.axes[i].applied_target);
                 if(!e) e=mode_eq(0x261c,0,2,1);
             }
-            if(!e) e=mode7_restore();
+            if(!e) {
+                cleanup_start=now();
+                printf("SYNC_FINALIZE,node=%u,stage=RESTORE_BEGIN\n",
+                    (unsigned)test.obs.node);
+                fflush(stdout);
+                e=mode7_restore();
+                printf("SYNC_FINALIZE,node=%u,stage=RESTORE_END,result=%s,elapsed_us=%lld\n",
+                    (unsigned)test.obs.node,e?e:"OK",
+                    (long long)(now()-cleanup_start));
+                fflush(stdout);
+            }
             if(!e) sync_run.disabled[i]=true;
             if(e && !reason) reason=e;
         }

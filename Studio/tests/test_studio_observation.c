@@ -294,3 +294,9 @@ const char *motor_service_sync_prepare(void) { return NULL; }
 const char *motor_service_sync_start(void) { return NULL; }
 const char *motor_service_sync_stop(void) { return NULL; }
 void motor_service_sync_status(unsigned i,MotorSyncStatus *out) { (void)i; *out=(MotorSyncStatus){.reason="NONE"}; }
+
+/* Default mock: no synchronization finalization in progress. */
+bool motor_service_sync_finalizing(void)
+{
+    return false;
+}

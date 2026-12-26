@@ -180,10 +180,8 @@ class CampaignController(QObject):
             self.executor.phase = "failed"
             if hasattr(self.executor, "abort_reason"):
                 self.executor.abort_reason = str(exc)
-                try:
-                    self.executor._save()
-                except OSError:
-                    pass
+                # Preserve the last atomically committed checkpoint.
+                # Processing may have partially mutated optimizer state.
             self.finished.emit(f"Experiment processing failed: {exc}")
             return
 
