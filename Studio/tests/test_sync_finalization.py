@@ -10,7 +10,8 @@ from robot_studio.worker import Worker
 def pending():
     return PendingRequest(
         request_id=1,
-        command="SYNC_STATUS",
+        command=lambda rid: f"SYNC_STATUS,{rid},0",
+        command_name="SYNC_STATUS",
         parser=lambda line, request_id: None,
         deadline=100.6,
         timeout=0.6,
@@ -82,9 +83,28 @@ def test_normal_motion_does_not_extend_deadline():
 
 def test_finalization_does_not_extend_stop():
     conn = Connection(lambda _: None)
-    original = replace(pending(), command="SYNC_STOP")
+    original = replace(pending(), command=lambda rid: f"SYNC_STOP,{rid}", command_name="SYNC_STOP")
     conn._pending = original
 
     conn.extend_pending_deadline(185.0)
 
     assert conn._pending == original
+
+
+def test_real_sync_request_finalization():
+    from unittest.mock import Mock
+    from robot_studio.modules.sync_testing.service import SyncTestingService
+
+    conn = Connection(lambda _: None)
+    conn._transport = Mock()
+    conn._ready = True
+
+    SyncTestingService(conn).request("STATUS", 0, timeout=0.6, retries=2)
+
+    assert callable(conn._pending.command)
+    assert conn._pending.command_name == "SYNC_STATUS"
+
+    conn.extend_pending_deadline(185.0)
+
+    assert conn._pending.deadline == 185.0
+    assert conn._pending.retries == 0

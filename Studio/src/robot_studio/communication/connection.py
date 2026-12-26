@@ -21,6 +21,7 @@ class PendingRequest:
     command: object = None
     timeout: float = 0.0
     retries: int = 0
+    command_name: str = ""
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,8 @@ class Connection:
         self._transport.send_line(message)
         self._pending = PendingRequest(
             request_id, parser, time.monotonic() + timeout,
-            connecting, command, timeout, retries)
+            connecting, command, timeout, retries,
+            command_name=message.split(",", 1)[0])
 
     def connect(self, port):
         self.close()
@@ -108,7 +110,7 @@ class Connection:
         pending = self._pending
         if (pending is not None
                 and not pending.connecting
-                and pending.command.split(",", 1)[0] == "SYNC_STATUS"):
+                and pending.command_name == "SYNC_STATUS"):
             self._pending = replace(
                 pending,
                 deadline=deadline,
