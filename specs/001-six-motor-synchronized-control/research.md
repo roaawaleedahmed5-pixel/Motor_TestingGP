@@ -137,4 +137,15 @@ From saved counters (`TIVA_CAN_STATUS`), verified on hardware at the time:
 - Motor 4 and motor 6 had the same errors on 18 and 19 December. Motor 4 then read 0 errors in 21554 messages on 2026-12-25 21:13.
 - No flash was found between the last run with resend delays (2026-12-25 18:52) and the first without (21:01), so a wiring change is likely. Not confirmed: nobody recorded one.
 - Motor 5 since then: no resend delays in 669 timing checks (run 32b23635). This is indirect evidence. The Mode 7 runs of 2026-12-26 cannot be judged.
-- Each run now records its own counters (`RUN_CAN1`). Verified by simulation for Mode 3 only. Mode 7 uses the same code but was not simulated. Not checked on hardware.
+- Each run now records its own counters (`RUN_CAN1`). Completed Mode 1 and Mode 7 runs are verified on hardware (below). Stopped and faulted runs are verified by simulation only, in Mode 3.
+
+First runs with the counters, motor 5, firmware SHA-256 `8463303E...` flashed 2026-12-26 13:57:
+
+| Run | Mode | Messages sent | ACK errors | Not delivered | Bit or receive errors |
+| --- | --- | --- | --- | --- | --- |
+| c16f5427 | 1 | 3943 | 1 (0.03 %) | 0 | 0 |
+| b9d7af61 | 7 | 9964 | 2 (0.02 %) | 0 | 0 |
+
+- Both runs completed with reason `NONE`. The peak transmit error counter was 8, the value one failed send adds. It reached 97 in the fault of 2026-12-21.
+- The rate is about 200 times lower than in the runs of 20 and 21 December (6.2 % in Mode 1, 3.9 % in Mode 7). The cause of the improvement is not confirmed.
+- It is not zero, and two runs is a small sample. T065 asks for zero errors, so check termination and connectors before connecting six motors.
