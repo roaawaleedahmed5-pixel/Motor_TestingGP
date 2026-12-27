@@ -389,13 +389,27 @@ static void sync_finish(const char *reason,bool stopped)
             (unsigned long)sync_run.timing.missed_lead);
         for(unsigned i=0;i<g->count;++i) {
             const StudioSyncAxis *a=&g->axes[i];
-            printf("SYNC_TRACK_STATS,node=%u,samples=%lu,peak_counts=%llu,sum_counts=%llu,mean_squared_counts=%.3f\n",
+            const double mse = sync_run.tracking[i].samples ?
+                sync_run.tracking[i].sum_squared /
+                sync_run.tracking[i].samples : 0.0;
+
+            printf("SYNC_TRACK_STATS,node=%u,samples=%lu,peak_counts=%llu,sum_counts=%llu,mean_squared_counts=",
                 (unsigned)a->node,
                 (unsigned long)sync_run.tracking[i].samples,
                 (unsigned long long)sync_run.tracking[i].peak,
-                (unsigned long long)sync_run.tracking[i].sum,
-                sync_run.tracking[i].samples ?
-                    sync_run.tracking[i].sum_squared/sync_run.tracking[i].samples : 0.0);
+                (unsigned long long)sync_run.tracking[i].sum);
+
+            if (mse >= 0.0 && mse < 18446744073709551616.0) {
+                unsigned long long whole = (unsigned long long)mse;
+                unsigned frac = (unsigned)((mse - (double)whole) * 1000.0 + 0.5);
+                if (frac >= 1000U) {
+                    ++whole;
+                    frac = 0;
+                }
+                printf("%llu.%03u\n", whole, frac);
+            } else {
+                puts("nan");
+            }
 
             printf("SYNC_AXIS_TIMING,node=%u,replies=%lu,last_reply_us=%lu,max_reply_us=%lu,last_feedback_us=%llu\n",
                 (unsigned)a->node,(unsigned long)a->replies,(unsigned long)a->last_reply_us,
