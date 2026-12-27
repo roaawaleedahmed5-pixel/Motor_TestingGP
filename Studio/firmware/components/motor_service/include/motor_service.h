@@ -36,6 +36,9 @@ typedef struct {
     void (*trace_reset)(void);
     void (*trace_freeze)(void);
     void (*trace_report)(void);
+    /* Inspect queued heartbeat evidence without consuming frames. */
+    bool (*queued_heartbeat)(uint8_t node, uint8_t nmt,
+                             int64_t *timestamp_us);
 } MotorServicePlatform;
 
 typedef struct {

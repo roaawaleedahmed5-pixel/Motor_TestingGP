@@ -206,7 +206,20 @@ static bool sync_guard(void *ctx)
     if(!e && atomic_load(&stop_requested)) e="STOP_REQUESTED";
     if(!e && now()>sync_run.lease) e="HOST_LEASE";
     if(!e) for(unsigned i=0;i<sync_run.count;++i) {
-        if(!fresh(&sync_run.axes[i].obs)) e="HEARTBEAT_STALE";
+        if(!fresh(&sync_run.axes[i].obs)) {
+            const Observation *o = &sync_run.axes[i].obs;
+            int64_t queued_us = 0;
+            bool queued = o->heartbeats && o->nmt == 5 &&
+                platform.queued_heartbeat &&
+                platform.queued_heartbeat(o->node, 5, &queued_us);
+
+            int64_t check_us = now();
+
+            if (!queued || queued_us <= o->last_heartbeat ||
+                queued_us > check_us ||
+                check_us - queued_us > 1500000LL)
+                e="HEARTBEAT_STALE";
+        }
         else if(sync_run.axes[i].obs.nmt!=5) e="NMT_NOT_OPERATIONAL";
         if(e) { node=sync_run.axes[i].obs.node; break; }
     }
@@ -349,8 +362,25 @@ static void sync_finish(const char *reason,bool stopped)
             fault_hb[i]=sync_run.axes[i].obs.last_heartbeat;
     }
 
+    /* Distinguish communication faults from recoverable motion faults. */
+    bool communication_fault = !fault_transport_clean ||
+        fault_peer || lock_reason || sdo_uncertain;
+
+    for(unsigned i=0;i<sync_run.count;++i) {
+        if(!fresh(&sync_run.axes[i].obs) ||
+           sync_run.axes[i].obs.nmt!=5)
+            communication_fault=true;
+    }
+
     sync_run.state=MODE_STOPPING;
     sync_run.cleanup=true;
+
+    if(communication_fault) {
+        sync_run.heartbeat=false;
+        for(unsigned i=0;i<sync_run.count;++i)
+            sync_run.axes[i].heartbeat=false;
+    }
+
     /* First disable every armed axis. Never spend settling time on one
      * while another remains enabled. No SYNC or target replay on failure. */
     const char *disable_result[MOTOR_BUS_MAX_NODES]={0};
@@ -361,11 +391,12 @@ static void sync_finish(const char *reason,bool stopped)
         if(lock_reason) e="LOCKED";
         else if(sdo_uncertain) e="SDO_UNCERTAIN";
         else if(!platform.transport_clean()) e="CAN_BACKEND";
-        else if(!fresh(&test.obs)) e="HEARTBEAT_STALE";
         else {
             test.status.state=MODE_STOPPING;
+            terminal_disable_scope=true;
             e=mode_wr(0x6040,2,0);
             if(!e) e=mode_eq(0x2613,0,2,0);
+            terminal_disable_scope=false;
         }
         if(e) { if(!reason) reason=e; }
         else { test.armed=false; sync_run.disabled[i]=true; sync_run.disabled_at[i]=now(); }
@@ -480,7 +511,8 @@ static void sync_finish(const char *reason,bool stopped)
     /* Preserve the existing pending-target rule: never restore a PDO mapping
      * or re-arm if a group cycle was interrupted before confirmed SYNC. */
     if(sync_run.stream.pending && !reason) reason="MODE7_PENDING_TARGET";
-    if(!sync_run.stream.pending && !lock_reason && !sdo_uncertain) {
+    if(!communication_fault && !sync_run.stream.pending &&
+       !lock_reason && !sdo_uncertain) {
         for(unsigned i=0;i<sync_run.count;++i) {
             sync_select(i);
             if(!test.m7_configured || test.armed) continue;

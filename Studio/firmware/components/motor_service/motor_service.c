@@ -163,6 +163,7 @@ static struct {
 static void mode7_passive_observe(const CanFrame *f);
 static void mode7_passive_finish(const char *reason);
 static atomic_bool stop_requested;
+static bool terminal_disable_scope;
 #define MODE_POLL_INTERVAL_US 50000LL
 static void mode_tick(void);
 static const char *mode_heartbeat(void);
@@ -599,7 +600,22 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
 {
     const char *e = drain(o, true);
     if (e) return e;
-    if (!fresh(o)) return lock("HEARTBEAT_STALE");
+    const bool terminal_disable = terminal_disable_scope &&
+        o == &test.obs && test.armed &&
+        !route_probe && !initialization_write && !aq_read &&
+        sub == 0U && width == 2U &&
+        ((index == 0x6040U && (!write || *value == 0U)) ||
+         (index == 0x2613U && !write));
+
+    if (terminal_disable_scope &&
+        (!terminal_disable || o->node < 1U ||
+         o->node > 126U || o->request_node != o->node ||
+         o->response_node != o->node))
+        return lock("TERMINAL_DISABLE_SCOPE");
+
+    if (!terminal_disable && !fresh(o))
+        return lock("HEARTBEAT_STALE");
+
     CanFrame request = {0};
     bool address_write = write && sub == 0 && width == 2 &&
         ((index == 0x2614 && *value == 1) ||
@@ -723,7 +739,8 @@ static const char *exchange_sub_full(Observation *o, uint16_t index, uint8_t sub
             o->response_node = reply_node;
             e = drain(o, true);
             if (e) return e;
-            if(!fresh(o)) return lock("HEARTBEAT_STALE");
+            if(!terminal_disable && !fresh(o))
+                return lock("HEARTBEAT_STALE");
             sdo_uncertain=false;
             return NULL;
         }
@@ -2047,6 +2064,7 @@ const char *motor_service_initialize(uint8_t expected, const MotorInitSettings *
  * session. Never automatically restore it after a fault. */
 static const char *mode_heartbeat(void)
 {
+    if (terminal_disable_scope) return NULL;
     if (sync_run.active) return sync_heartbeat();
     if (!test.heartbeat) return NULL;
     if (lock_reason || !platform.transport_clean()) return lock("MODE_TRANSPORT");
@@ -2284,11 +2302,13 @@ static void mode_fault(const char *reason)
         reason=cleanup_error;
     }
     /* Only a clean, unambiguous route permits a terminal disable attempt. */
-    if (test.armed && !lock_reason && platform.transport_clean() && fresh(&test.obs) &&
+    if (test.armed && !lock_reason && !sdo_uncertain && platform.transport_clean() &&
         (test.status.mode!=7 || !test.m7_disable_attempted)) {
         if(test.status.mode==7) test.m7_disable_attempted=true;
+        terminal_disable_scope=true;
         const char *e = mode_wr(0x6040,2,0);
         if (!e) e=mode_eq(0x2613,0,2,0);
+        terminal_disable_scope=false;
         /* Clear armed state only after verified register disable. */
         if (!e) test.armed=false;
         printf("MODE_FAULT_DISABLE,%s\n",e ? e : "REGISTER_VERIFIED");

@@ -719,6 +719,39 @@ static CanBackendResult tiva_backend_send(void *ctx, const CanFrame *frame)
     return transmit(frame, tiva_now_us() + TX_DEFAULT_TIMEOUT_US, &done, false);
 }
 
+/* Called by the cooperative CAN owner after transport_clean().
+ * No hardware access, frame removal, allocation or queue mutation. */
+static bool tiva_queued_heartbeat(uint8_t node, uint8_t nmt,
+                                  int64_t *timestamp_us)
+{
+    if (!timestamp_us || !can_ready || transport_fault ||
+        rx_overrun || node < 1U || node > 126U)
+        return false;
+
+    int64_t latest = 0;
+    unsigned pos = rx_tail;
+
+    for (unsigned i = 0; i < rx_count; ++i) {
+        const RxSlot *slot = &rx_ring[pos];
+
+        if (slot->frame.id == 0x700U + node) {
+            /* Never conceal malformed or changed heartbeat states. */
+            if (slot->frame.dlc != 1U ||
+                slot->frame.data[0] != nmt)
+                return false;
+
+            if (slot->rx_us > latest)
+                latest = slot->rx_us;
+        }
+
+        pos = (pos + 1U) % RX_RING_CAP;
+    }
+
+    if (!latest) return false;
+    *timestamp_us = latest;
+    return true;
+}
+
 static CanBackendResult tiva_receive_timed(CanFrame *frame, int64_t *rx_us)
 {
     if (!can_ready || !frame || !rx_us) return CAN_BACKEND_ERROR;
@@ -894,6 +927,7 @@ MotorServicePlatform tiva_platform_init(void)
         .wait_until = tiva_wait_until,
         .send_deadline = tiva_send_deadline,
         .receive_timed = tiva_receive_timed,
+        .queued_heartbeat = tiva_queued_heartbeat,
         .recover_isolated_sdo = NULL,
         .motion_transport_qualified = tiva_motion_transport_qualified,
         .recover_idle_heartbeat = NULL,
