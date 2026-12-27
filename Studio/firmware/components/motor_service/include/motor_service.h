@@ -170,8 +170,14 @@ typedef struct {
     CanFrame frame;
 } MotorAqFrame;
 
+/* Compact internal storage; public timestamps remain absolute int64_t. */
+typedef struct {
+    uint32_t relative_us;
+    CanFrame frame;
+} MotorAqStoredFrame;
+
 /* Installed once by a target with timestamped CAN RX and dedicated storage. */
-bool motor_service_aq_enable(MotorAqFrame *frames, unsigned capacity);
+bool motor_service_aq_enable(MotorAqStoredFrame *frames, unsigned capacity);
 const char *motor_service_aq_open(uint8_t node);
 void motor_service_aq_close(void);
 const char *motor_service_aq_read(uint16_t index, uint8_t sub, MotorAqRead *result);

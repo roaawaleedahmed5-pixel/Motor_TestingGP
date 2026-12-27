@@ -19,7 +19,9 @@ typedef struct {
 static StudioCommand cmd_queue[COMMAND_QUEUE_DEPTH];
 static unsigned cmd_head, cmd_tail, cmd_count;
 static bool queue_fault;
-static MotorAqFrame aq_frames[MOTOR_AQ_CAPACITY];
+_Static_assert(sizeof(MotorAqStoredFrame) == 16U,
+               "Acquisition storage must remain compact");
+static MotorAqStoredFrame aq_frames[MOTOR_AQ_CAPACITY];
 static uint32_t aq_stream_token;
 
 static char rx_line[STUDIO_COMMAND_CAPACITY];

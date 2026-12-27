@@ -11,7 +11,7 @@ static unsigned timer_value = 100, writes, cancel_requests;
 static unsigned velocity_width = 3, velocity_bits = 0xf0ffee;
 static bool inhibit = true, fail_restore, drop_transport, refuse_timer, emcy;
 static CanFrame reply;
-static MotorAqFrame capture_storage[MOTOR_AQ_CAPACITY];
+static MotorAqStoredFrame capture_storage[MOTOR_AQ_CAPACITY];
 static bool reply_pending;
 static bool suppress_heartbeat, fail_cancel, inject_next;
 static uint16_t missing_index;

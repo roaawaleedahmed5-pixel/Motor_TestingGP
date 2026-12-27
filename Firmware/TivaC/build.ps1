@@ -52,6 +52,11 @@ if ($Studio) {
         "-I$(Join-Path $repo 'ServoDrive\AvatarM')"
     )
     $argsGcc += @("-T$linker",'-Wl,--gc-sections','-Wl,-e,ResetISR','--specs=nosys.specs','-nostartfiles')
+    $argsGcc += @(
+        '-Wl,--wrap=printf',
+        '-Wl,--wrap=snprintf',
+        (Join-Path $PSScriptRoot 'integer_format.c')
+    )
     $argsGcc += $sources
     $argsGcc += @($lib,'-o',$elf)
 } else {

@@ -60,8 +60,9 @@ typedef struct {
     bool custom, tracked;
     int64_t step_start;
     int32_t speed_base; /* highest speed still allowed while changing step */
-    struct { int16_t rpm; uint16_t hold_ms; } profile[MOTOR_PROFILE_MAX_STEPS];
 } MotorTest;
+/* Active Mode 3 profile: owned exclusively by the single-motor executor. */
+static struct { int16_t rpm; uint16_t hold_ms; } active_profile[MOTOR_PROFILE_MAX_STEPS];
 static MotorTest single_test;
 static MotorTest *current_test=&single_test;
 #define test (*current_test)
@@ -193,7 +194,7 @@ static struct {
     MotorAqStatus status;
     int64_t deadline;
     bool active, open, restore_pending, preparing, guarded_disable;
-    MotorAqFrame *frames;
+    MotorAqStoredFrame *frames;
     AqUploadKey retired[24];
     unsigned retired_count;
     /* Stationary hybrid acquisition: one outstanding read, fixed phase per
@@ -808,8 +809,8 @@ static void aq_finish(const char *reason)
     /* Half-open capture window: retain the last fault-triggering frame even
      * when a clock read has the same microsecond timestamp. */
     if (aq.hybrid_rate && aq.status.count &&
-        aq.status.ended_us <= aq.frames[(aq.status.count-1U)%MOTOR_AQ_CAPACITY].timestamp_us)
-        aq.status.ended_us = aq.frames[(aq.status.count-1U)%MOTOR_AQ_CAPACITY].timestamp_us + 1;
+        aq.status.ended_us <= (aq.status.started_us + aq.frames[(aq.status.count-1U)%MOTOR_AQ_CAPACITY].relative_us))
+        aq.status.ended_us = (aq.status.started_us + aq.frames[(aq.status.count-1U)%MOTOR_AQ_CAPACITY].relative_us) + 1;
     aq.status.reason = reason;
     if (aq.restore_pending && aq_restore_timer()) {
         /* Hybrid preserves the triggering error; timer_restore separately
@@ -926,10 +927,15 @@ static bool aq_store_frame(const CanFrame *f, int64_t timestamp)
         ++aq.status.dropped;
         return false;
     }
+    if (timestamp < aq.status.started_us ||
+        (uint64_t)timestamp - (uint64_t)aq.status.started_us > UINT32_MAX) {
+        ++aq.status.dropped;
+        return false;
+    }
     unsigned i = aq.status.count++ % MOTOR_AQ_CAPACITY;
     if (aq.stream && aq.status.count-aq.stream_read > aq.stream_peak)
         aq.stream_peak=aq.status.count-aq.stream_read;
-    aq.frames[i].timestamp_us = timestamp;
+    aq.frames[i].relative_us = (uint32_t)((uint64_t)timestamp - (uint64_t)aq.status.started_us);
     aq.frames[i].frame = *f;
     return true;
 }
@@ -1028,7 +1034,7 @@ static void aq_poll(void)
     if (aq.active && aq.hybrid_rate) aq_hybrid_tick(drained);
 }
 
-bool motor_service_aq_enable(MotorAqFrame *frames, unsigned capacity)
+bool motor_service_aq_enable(MotorAqStoredFrame *frames, unsigned capacity)
 {
     if (!initialized || !platform.receive_timed || aq.frames || !frames ||
         capacity != MOTOR_AQ_CAPACITY) return false;
@@ -1418,8 +1424,12 @@ unsigned motor_service_aq_stream_peek(MotorAqFrame *out, unsigned limit)
     unsigned available = aq.status.count-aq.stream_read;
     if (aq.active && available < limit) return 0U; /* full batches on wire */
     if (available > limit) available = limit;
-    for (unsigned i=0; i<available; ++i)
-        out[i] = aq.frames[(aq.stream_read+i)%MOTOR_AQ_CAPACITY];
+    for (unsigned i=0; i<available; ++i) {
+        const MotorAqStoredFrame *stored =
+            &aq.frames[(aq.stream_read+i)%MOTOR_AQ_CAPACITY];
+        out[i].timestamp_us = aq.status.started_us + stored->relative_us;
+        out[i].frame = stored->frame;
+    }
     return available;
 }
 
@@ -1446,7 +1456,7 @@ MotorAqStatus motor_service_aq_status(void)
 bool motor_service_aq_frame(unsigned seq, int64_t *timestamp_us, CanFrame *frame)
 {
     if (aq.stream || aq.active || seq >= aq.status.count || !timestamp_us || !frame) return false;
-    *timestamp_us = aq.frames[seq].timestamp_us;
+    *timestamp_us = aq.status.started_us + aq.frames[seq].relative_us;
     *frame = aq.frames[seq].frame;
     return true;
 }
@@ -2444,7 +2454,7 @@ const char *motor_service_mode_prepare_profile(const MotorSettling *settling, un
         (void)motor_service_mode_stop();
         return "POSITION_RANGE";
     }
-    memcpy(test.profile,staged_profile.steps,sizeof test.profile);
+    memcpy(active_profile,staged_profile.steps,sizeof active_profile);
     test.custom=true;
     test.status.total=count;
     return NULL;
@@ -2578,7 +2588,7 @@ static const char *mode_issue(void)
         test.deadline=now()+20000000;
     } else {
         int32_t before=!k ? 0 : test.tracked ? (int32_t)distance(test.target,0) : test.speed_base;
-        test.target=test.custom ? test.profile[k].rpm : velocity_demands[k];
+        test.target=test.custom ? active_profile[k].rpm : velocity_demands[k];
         test.speed_base=(int32_t)distance(test.target,0);
         if (before>test.speed_base) test.speed_base=before;
         if (!test.custom && distance(actual,test.reference)>(test.target?98304:131072))
@@ -2658,7 +2668,7 @@ static const char *profile_tick(void)
     int32_t tolerance=test.target ? (magnitude>20 ? magnitude : 20) : 3;
     bool reached=distance(velocity,test.target*10)<=tolerance;
     int64_t elapsed=now()-test.step_start;
-    int64_t hold=(int64_t)test.profile[test.status.step].hold_ms*1000;
+    int64_t hold=(int64_t)active_profile[test.status.step].hold_ms*1000;
     /* Up to 50 rpm the trip stays at 60 rpm. Above that it follows the commanded
      * speed with the same 10 rpm margin. While slowing down, the earlier speed
      * counts until the new one is reached. */
