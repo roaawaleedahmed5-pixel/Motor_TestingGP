@@ -17,6 +17,7 @@ typedef struct {
     int velocity_noise_case, final_noise_case;
     uint32_t pdo_type, sync, pending_target, voltage, alarm;
     bool pending, drop_reply, target_not_reached;
+    bool suppress_heartbeat, reject_disable;
     int64_t next_tpdo3;
 } Motor;
 static Motor motors[7];
@@ -75,7 +76,7 @@ static void advance(int64_t us)
         if (speed>peak) peak=speed;
         if (m->silent) continue;
         uint8_t hb[1]; hb[0]=m->restart ? 0 : m->nmt;
-        if (clock_us>=m->next_heartbeat) { push(0x700+m->node,1,hb); m->next_heartbeat+=1000000; }
+        if (!m->suppress_heartbeat && clock_us>=m->next_heartbeat) { push(0x700+m->node,1,hb); m->next_heartbeat+=1000000; }
         if (m->extra_heartbeat && clock_us>=m->extra_heartbeat) { push(0x700+m->node,1,hb); m->extra_heartbeat+=1000000; }
         if (m->emergency) { uint8_t zero[8]={0}; push(0x80+m->node,8,zero); m->emergency=false; }
         if(group_sim && m->cw==15 && clock_us>=m->next_tpdo3) {
@@ -169,7 +170,16 @@ static CanBackendResult send(void *c,const CanFrame *f)
         for (unsigned k=0;k<4;++k) v|=(uint32_t)f->data[4+k]<<(8*k);
         ++m->writes;
         switch (index) {
-        case 0x6040: m->cw=v; break;
+        case 0x6040:
+            if(m->reject_disable && v==0) {
+                d[0]=0x80;
+                d[4]=0x00; d[5]=0x00;
+                d[6]=0x00; d[7]=0x08;
+                push(0x580+m->node,8,d);
+                return CAN_BACKEND_OK;
+            }
+            m->cw=v;
+            break;
         case 0x6060: m->mode=v; break;
         case 0x60ff: m->target_velocity=v; break;
         case 0x607a: m->target_position=v; break;
@@ -310,6 +320,8 @@ int main(int argc,char **argv)
 
     if(group_sim) {
         bool six=!strcmp(scenario,"sync_six");
+        bool heartbeat_loss=!strcmp(scenario,"sync_heartbeat_loss");
+        bool disable_failure=!strcmp(scenario,"sync_heartbeat_disable_failure");
         bool large=!strncmp(scenario,"sync_large",10);
         bool watchdog_retained=!strcmp(scenario,"sync_watchdog_retained");
         bool watchdog_variant=!strcmp(scenario,"sync_watchdog_variant");
@@ -387,11 +399,53 @@ int main(int argc,char **argv)
                 if(!strcmp(scenario,"sync_stop")) same(motor_service_sync_stop(),NULL);
                 if(!strncmp(scenario,"sync_missing",12)) motors[1].drop_reply=true;
                 if(!strcmp(scenario,"sync_peer")) motors[2].enabled_report=true;
+                if(heartbeat_loss || disable_failure) {
+                    motors[1].suppress_heartbeat=true;
+                    motors[1].reject_disable=disable_failure;
+                }
                 injected=true;
             }
         }
         fprintf(stderr,"group terminal %u %s cycles=%u sync=%u\n",status.state,status.reason,status.cycles,sync_count);
         if(!six) assert(motors[2].writes==0);
+
+        if(heartbeat_loss || disable_failure) {
+            assert(status.state==6);
+            assert(status.cycles<status.total);
+            assert(sync_count==status.cycles);
+
+            motor_service_sync_status(0,&status);
+            assert(status.disable_verified && !motors[0].cw);
+
+            motor_service_sync_status(1,&status);
+            if(disable_failure) {
+                assert(!status.disable_verified);
+                assert(motors[1].cw!=0);
+            } else {
+                assert(status.disable_verified);
+                assert(!motors[1].cw);
+            }
+
+            /* Faulted communication must not restore PDO mappings. */
+            assert(motors[0].pdo_type==1);
+            assert(motors[1].pdo_type==1);
+
+            unsigned hb_before=controller_heartbeats;
+            unsigned sync_before=sync_count;
+
+            for(unsigned i=0;i<100;++i) {
+                advance(10000);
+                motor_service_idle();
+            }
+
+            assert(controller_heartbeats==hb_before);
+            assert(sync_count==sync_before);
+            assert(motor_service_sync_clear(4000,2)!=NULL);
+
+            printf("MOTOR_BUS PASS %s\n",scenario);
+            return 0;
+        }
+
         for(unsigned i=0;i<expected_group;++i) {
             assert(!motors[i].cw);
             motor_service_sync_status(i,&status);assert(status.disable_verified);

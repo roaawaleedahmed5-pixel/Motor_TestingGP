@@ -11,7 +11,9 @@ ROOT = STUDIO.parent
 SOURCE = STUDIO / "tests/test_motor_bus.c"
 SCENARIOS = ("speed", "short_steps", "overspeed_slow", "overspeed_fast", "stop_fast", "other_joint", "scan",
              "scan_seven", "scan_conflict", "scan_single", "new_motor", "six_run", "peer_silent", "peer_enabled",
-             "peer_emergency", "peer_restart", "peer_stopped", "sync_run", "sync_stop", "sync_missing", "sync_six", "sync_peer", "sync_watchdog", "sync_settle", "sync_moving", "sync_settle_jitter", "sync_large", "sync_watchdog_retained", "sync_watchdog_variant", "sync_unknown_alarm", "sync_final_settle", "sync_final_timeout", "sync_repeat", "sync_run_4ms", "sync_large_4ms", "sync_missing_4ms", "sync_final_settle_4ms", "sync_final_timeout_4ms", "sync_final_jitter", "sync_missing_ack_4ms")
+             "peer_emergency", "peer_restart", "peer_stopped", "sync_run", "sync_stop", "sync_missing", "sync_six", "sync_peer", "sync_watchdog", "sync_settle", "sync_moving", "sync_settle_jitter", "sync_large", "sync_watchdog_retained", "sync_watchdog_variant", "sync_unknown_alarm", "sync_final_settle", "sync_final_timeout", "sync_repeat", "sync_run_4ms", "sync_large_4ms", "sync_missing_4ms", "sync_final_settle_4ms", "sync_final_timeout_4ms", "sync_final_jitter", "sync_missing_ack_4ms",
+             "sync_heartbeat_loss",
+             "sync_heartbeat_disable_failure")
 
 
 @pytest.fixture(scope="module")
