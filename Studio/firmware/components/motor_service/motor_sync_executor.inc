@@ -19,7 +19,7 @@ static void sync_select(unsigned i)
 
 /* Selected axes have independent heartbeat histories. Unselected nodes
  * remain subject to the original peer supervision. */
-static const char *sync_observe_other(const CanFrame *f)
+static const char *sync_observe_other(const CanFrame *f, int64_t received_us)
 {
     int i=sync_index(f->id & 0x7fU);
     if(i<0) return "SYNC_UNKNOWN_NODE";
@@ -28,7 +28,7 @@ static const char *sync_observe_other(const CanFrame *f)
     if(base==0x580U || base==0x600U) return "SDO_CORRELATION";
     const char *error=NULL;
     if(base==0x700U) {
-        error=observe_heartbeat(&axis->obs,f);
+        error=observe_heartbeat(&axis->obs,f,received_us);
     } else if(base==0x080U) error="SYNC_EMERGENCY";
     else if((base==0x180U || base==0x280U || base==0x480U) && f->dlc==6) {
         uint16_t sw=f->data[4]|((uint16_t)f->data[5]<<8);
@@ -216,8 +216,7 @@ static bool sync_guard(void *ctx)
             int64_t check_us = now();
 
             if (!queued || queued_us <= o->last_heartbeat ||
-                queued_us > check_us ||
-                check_us - queued_us > 1500000LL)
+                !heartbeat_fresh_at(queued_us, check_us))
                 e="HEARTBEAT_STALE";
         }
         else if(sync_run.axes[i].obs.nmt!=5) e="NMT_NOT_OPERATIONAL";
@@ -241,10 +240,7 @@ static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
         peer_observe(f);
         return !peer_check();
     }
-    if(sync_observe_other(f)) return false;
-    /* Streaming heartbeat age uses the backend RX timestamp. */
-    if ((f->id & 0x780U) == 0x700U && !sync_run.peer_error)
-        sync_run.axes[i].obs.last_heartbeat=ts;
+    if(sync_observe_other(f,(int64_t)ts)) return false;
     MotorTest *a=&sync_run.axes[i];
     uint16_t base=f->id&0x780U;
     if(base==0x180U || base==0x280U || base==0x380U) {

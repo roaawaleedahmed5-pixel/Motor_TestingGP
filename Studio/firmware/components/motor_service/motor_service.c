@@ -94,8 +94,8 @@ static struct {
 static void sync_tick(void);
 static const char *sync_heartbeat(void);
 static bool sync_selected(uint8_t node);
-static const char *sync_observe_other(const CanFrame *f);
-static const char *observe_heartbeat(Observation *o, const CanFrame *f);
+static const char *sync_observe_other(const CanFrame *f, int64_t received_us);
+static const char *observe_heartbeat(Observation *o, const CanFrame *f, int64_t received_us);
 static void sync_signal_stop(void);
 /* Table being loaded by the host. Never read by a running test. */
 static struct {
@@ -337,7 +337,7 @@ static bool heartbeat_is_acquiring(const Observation *o)
     return false;
 }
 
-static const char *observe_heartbeat(Observation *o, const CanFrame *f)
+static const char *observe_heartbeat(Observation *o, const CanFrame *f, int64_t received_us)
 {
         if (f->dlc != 1 || (f->data[0] != 4 && f->data[0] != 5 &&
                              f->data[0] != 127)) return "HEARTBEAT_STATE";
@@ -357,15 +357,15 @@ static const char *observe_heartbeat(Observation *o, const CanFrame *f)
         if (o->recovery_pending && (f->data[0] == 5 || f->data[0] == 127)) o->recovery_pending = false;
         o->nmt = f->data[0];
         o->heartbeats++;
-        o->last_heartbeat = now();
+        o->last_heartbeat = received_us;
     return NULL;
 }
 
-static const char *observe(Observation *o, const CanFrame *f)
+static const char *observe_at(Observation *o, const CanFrame *f, int64_t received_us)
 {
     if (sync_run.active && o==&test.obs &&
         (f->id & 0x7fU)!=o->node && sync_selected(f->id & 0x7fU))
-        return sync_observe_other(f);
+        return sync_observe_other(f, received_us);
     if (peer_frame(f)) { peer_observe(f); return NULL; }
     track_configuration(f);
     uint8_t node = (uint8_t)(f->id & 0x7FU);
@@ -374,7 +374,7 @@ static const char *observe(Observation *o, const CanFrame *f)
     if (o->node && o->node != node) return "MULTIPLE_NODES";
     uint16_t base = f->id & 0x780U;
     if (base == 0x700U) {
-        const char *e = observe_heartbeat(o, f);
+        const char *e = observe_heartbeat(o, f, received_us);
         if (e) return e;
     } else if (!((base == 0x180U && f->dlc == 6) ||
                  (base == 0x280U && f->dlc == 6) ||
@@ -382,9 +382,13 @@ static const char *observe(Observation *o, const CanFrame *f)
                  (base == 0x480U && f->dlc == 6))) {
         return "UNEXPECTED_FRAME";
     }
-    if (o->node && o->node != node) return "MULTIPLE_NODES";
     o->node = node;
     return NULL;
+}
+
+static const char *observe(Observation *o, const CanFrame *f)
+{
+    return observe_at(o, f, now());
 }
 
 bool motor_service_init(const MotorServicePlatform *dependencies)
@@ -530,9 +534,17 @@ static const char *drain(Observation *o, bool exchange_started)
     return exchange_started ? lock("RX_BACKLOG") : "RX_BACKLOG";
 }
 
+#define HEARTBEAT_TIMEOUT_US 1500000LL
+
+static bool heartbeat_fresh_at(int64_t received, int64_t current)
+{
+    return received <= current &&
+           current - received <= HEARTBEAT_TIMEOUT_US;
+}
+
 static bool fresh(const Observation *o)
 {
-    return o->heartbeats && now() - o->last_heartbeat <= 1500000;
+    return o->heartbeats && heartbeat_fresh_at(o->last_heartbeat, now());
 }
 
 static bool aq_abort_upload(const CanFrame *request, uint32_t code, MotorAqRead *record)
@@ -3177,7 +3189,7 @@ static const char *mode7_observe(void *ctx,const CanFrame *f,int64_t t)
 {
     (void)ctx;
     int64_t previous=test.obs.last_heartbeat;
-    const char *e=observe(&test.obs,f);
+    const char *e=observe_at(&test.obs,f,t);
     if(e) {
         /* Capture invalid heartbeat evidence without altering observe's result. */
         if(f->id==0x700U+test.obs.node) m7_transport.guard_cause=e;
@@ -3185,7 +3197,6 @@ static const char *mode7_observe(void *ctx,const CanFrame *f,int64_t t)
     }
     if(f->id==0x700U+test.obs.node) {
         mode7_observe_heartbeat(previous,t);
-        test.obs.last_heartbeat=t;
         return test.obs.nmt==5?NULL:"MOTION_HEARTBEAT";
     }
     if(f->id==0x480U+test.obs.node) return NULL; // stream module correlates.
