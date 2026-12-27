@@ -2282,6 +2282,20 @@ static const char *mode_disabled(void)
         (unsigned)test.obs.node,(long)signed16(test.status.velocity));
     return "MODE_DISABLED_SETTLING_TIMEOUT";
 }
+/* Shared terminal disable for single-axis and group faults.
+ * Caller must establish a clean and unambiguous SDO route.
+ * Never clears armed state without verified register evidence. */
+static const char *terminal_disable_verified(void)
+{
+    terminal_disable_scope=true;
+
+    const char *error=mode_wr(0x6040,2,0);
+    if(!error) error=mode_eq(0x2613,0,2,0);
+
+    terminal_disable_scope=false;
+    return error;
+}
+
 static void mode_fault(const char *reason)
 {
     if (!strcmp(reason,"MODE_STOP_REQUESTED")) {
@@ -2317,10 +2331,7 @@ static void mode_fault(const char *reason)
     if (test.armed && !lock_reason && !sdo_uncertain && platform.transport_clean() &&
         (test.status.mode!=7 || !test.m7_disable_attempted)) {
         if(test.status.mode==7) test.m7_disable_attempted=true;
-        terminal_disable_scope=true;
-        const char *e = mode_wr(0x6040,2,0);
-        if (!e) e=mode_eq(0x2613,0,2,0);
-        terminal_disable_scope=false;
+        const char *e = terminal_disable_verified();
         /* Clear armed state only after verified register disable. */
         if (!e) test.armed=false;
         printf("MODE_FAULT_DISABLE,%s\n",e ? e : "REGISTER_VERIFIED");

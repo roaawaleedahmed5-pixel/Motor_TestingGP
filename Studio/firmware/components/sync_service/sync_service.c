@@ -22,6 +22,22 @@ bool studio_sync_group_init(StudioSyncGroup *g, const uint8_t *nodes,
     return true;
 }
 
+/* Centralized transaction stage and transmission evidence. */
+static void begin_tx(StudioSyncGroup *g, const char *stage,
+                     uint8_t node)
+{
+    g->stage = stage;
+    g->exchange_node = node;
+    g->tx_confirmed = false;
+    g->last_tx_done_us = 0;
+}
+
+static void confirm_tx(StudioSyncGroup *g, uint64_t done)
+{
+    g->tx_confirmed = true;
+    g->last_tx_done_us = done;
+}
+
 static const char *fail(StudioSyncGroup *g, const char *reason)
 {
     g->faulted = true;
@@ -139,7 +155,7 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
     unsigned remaining = RX_LIMIT;
     uint64_t staging=io->staging_deadline_us ? io->staging_deadline_us : deadline;
     if(staging>deadline) return fail(g,"SYNC_ARGUMENT");
-    g->stage="PREFLIGHT"; g->exchange_node=0; g->tx_confirmed=false;
+    begin_tx(g, "PREFLIGHT", 0);
     if (!drain(io, &remaining, staging)) return fail(g, "SYNC_PREFLIGHT");
 
     AvatarMFeedback feedback[STUDIO_SYNC_MAX_AXES] = {0};
@@ -147,8 +163,7 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
     for (unsigned i = 0; i < count; ++i) {
         CanFrame f = {0};
         uint64_t before = t->now_us(io->context), done = 0;
-        g->stage="RPDO"; g->exchange_node=g->axes[i].node;
-        g->tx_confirmed=false; g->last_tx_done_us=0;
+        begin_tx(g, "RPDO", g->axes[i].node);
         if (before >= staging || !io->guard(io->context) ||
             !avatar_m_build_rpdo4(g->axes[i].node, targets[i], &f))
             return fail(g, "SYNC_RPDO_GUARD");
@@ -156,7 +171,8 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
         if (t->send_confirmed(io->context, &f, staging, &done) != CAN_BACKEND_OK ||
             done < before || done >= staging || t->now_us(io->context) < done)
             return fail(g, "SYNC_RPDO_TX");
-        g->tx_confirmed=true; g->last_tx_done_us=done; g->stage="TPDO";
+        confirm_tx(g, done);
+        g->stage="TPDO";
 
         const char *error = receive_axis_feedback(
             g, io, i, done, staging, &remaining,
@@ -165,7 +181,7 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
     }
     g->stage="PRE_RELEASE"; g->exchange_node=0;
     if (!drain(io, &remaining, staging)) return fail(g, "SYNC_PRE_RELEASE");
-    g->stage="SYNC"; g->tx_confirmed=false; g->last_tx_done_us=0;
+    begin_tx(g, "SYNC", 0);
     CanFrame sync;
     avatar_m_build_sync(&sync);
     uint64_t before = t->now_us(io->context), done = 0;
@@ -182,7 +198,7 @@ const char *studio_sync_group_cycle(StudioSyncGroup *g, const StudioSyncIo *io,
         g->axes[i].feedback_us = stamps[i];
         g->axes[i].applied_target = targets[i];
     }
-    g->tx_confirmed=true; g->last_tx_done_us=done;
+    confirm_tx(g, done);
     g->last_sync_us = done;
     g->stage="COMPLETE";
     ++g->cycles;

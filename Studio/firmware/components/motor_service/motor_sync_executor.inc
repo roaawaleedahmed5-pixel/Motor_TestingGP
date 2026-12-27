@@ -389,10 +389,7 @@ static void sync_finish(const char *reason,bool stopped)
         else if(!platform.transport_clean()) e="CAN_BACKEND";
         else {
             test.status.state=MODE_STOPPING;
-            terminal_disable_scope=true;
-            e=mode_wr(0x6040,2,0);
-            if(!e) e=mode_eq(0x2613,0,2,0);
-            terminal_disable_scope=false;
+            e=terminal_disable_verified();
         }
         if(e) { if(!reason) reason=e; }
         else { test.armed=false; sync_run.disabled[i]=true; sync_run.disabled_at[i]=now(); }
