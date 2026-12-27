@@ -363,6 +363,32 @@ static bool acquisition_command(const char *verb, unsigned length, uint32_t id, 
 /* Shared telemetry budget: 100 samples/s across selected axes.
  * Optional traffic must never block a mandatory protocol response.
  */
+/* Optional CAN load telemetry, independent of motion mode. */
+static void can_load_poll(int64_t timestamp_us)
+{
+    static int64_t next_us;
+
+    if (timestamp_us < next_us) return;
+    next_us = timestamp_us + 100000;
+
+    if (queue_fault || cmd_count ||
+        motor_service_aq_active() ||
+        !tiva_uart_tx_stream_ready()) return;
+
+    uint32_t tx, rx;
+    tiva_can_bit_counts(&tx, &rx);
+
+    char line[96];
+    int n = snprintf(line, sizeof line,
+        "CAN_LOAD,%llu,%lu,%lu",
+        (unsigned long long)timestamp_us,
+        (unsigned long)tx,
+        (unsigned long)rx);
+
+    if (n > 0 && (unsigned)n < sizeof line)
+        (void)observation_output(line);
+}
+
 static void sync_trace_poll(int64_t timestamp_us)
 {
     static int64_t next_us;
@@ -464,6 +490,7 @@ int main(void)
         }
         aq_stream_poll();
         sync_trace_poll(platform.now_us());
+        can_load_poll(platform.now_us());
         if (!motor_service_realtime() && !motor_service_aq_active()) platform.wait();
     }
 }

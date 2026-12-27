@@ -16,6 +16,7 @@ bool tiva_uart_tx_enqueue_line(const char *line);
 bool tiva_uart_tx_enqueue_optional(const char *line);
 bool tiva_uart_tx_stream_ready(void);
 void tiva_uart_tx_poll(void);
+void tiva_can_bit_counts(uint32_t *tx, uint32_t *rx);
 MotorServicePlatform tiva_platform_init(void);
 
 typedef struct {

@@ -10,12 +10,14 @@ from PySide6.QtWidgets import (
 )
 
 from .model import ActivityHistory
+from ...communication.bus_load import BusLoadMonitor
 
 
 class ActivityLogView(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.history = ActivityHistory()
+        self.bus_monitor = BusLoadMonitor()
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         toolbar = QHBoxLayout()
@@ -37,6 +39,7 @@ class ActivityLogView(QWidget):
         self.clear_button.clicked.connect(self.clear_log)
         toolbar.addWidget(self.clear_button)
         layout.addLayout(toolbar)
+        self.bus_load_text = "CAN load: awaiting telemetry"
         self.table = QTreeWidget()
         self.table.setColumnCount(4)
         self.table.setHeaderLabels(["Time", "Level", "Event", "Details"])
@@ -54,6 +57,11 @@ class ActivityLogView(QWidget):
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         layout.addWidget(self.table, 1)
         self.summary = QLabel()
+        from PySide6.QtWidgets import QSizePolicy
+        self.summary.setSizePolicy(
+            QSizePolicy.Policy.Ignored,
+            QSizePolicy.Policy.Fixed
+        )
         layout.addWidget(self.summary)
         self.view_mode.currentIndexChanged.connect(self.rebuild)
         self.search.textChanged.connect(self.rebuild)
@@ -99,7 +107,7 @@ class ActivityLogView(QWidget):
         h = self.history
         self.summary.setText(message or
             f"{self.table.topLevelItemCount()} shown | {len(h.events)} events | "
-            f"{len(h.raw)} captured lines | evicted: {h.events_dropped} events, {h.raw_dropped} lines")
+            f"{len(h.raw)} captured lines | evicted: {h.events_dropped} events, {h.raw_dropped} lines | {self.bus_load_text}")
 
     def rebuild(self, *_):
         self.table.setUpdatesEnabled(False)
@@ -129,6 +137,22 @@ class ActivityLogView(QWidget):
                 self.table.scrollToBottom()
 
     def capture(self, line):
+        if line.startswith("STUDIO_BOOT,"):
+            self.bus_load_text = "CAN load: awaiting telemetry"
+
+        load = self.bus_monitor.update(line)
+        if load is not None:
+            self.bus_load_text = (
+                f"CAN nominal load: {load['load']:.1f}% | "
+                f"TX: {load['tx']:.1f}% | RX: {load['rx']:.1f}% | "
+                f"Average: {load['average']:.1f}% | "
+                f"Peak: {load['peak']:.1f}%"
+            )
+        # High-rate telemetry belongs to the monitor, not the activity log.
+        if line.startswith("CAN_LOAD,"):
+            self._summary()
+            return
+
         raw_change, event_change = self.history.capture(line)
         self._change(raw_change, raw=True)
         self._change(event_change)
@@ -144,6 +168,8 @@ class ActivityLogView(QWidget):
 
     def clear_log(self):
         self.history.clear()
+        self.bus_monitor.reset()
+        self.bus_load_text = "CAN load: awaiting telemetry"
         self.rebuild()
 
     def copy_view(self):

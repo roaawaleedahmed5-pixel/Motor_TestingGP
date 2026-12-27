@@ -57,6 +57,21 @@ static bool can_ready, transport_fault, rx_overrun;
 static const char *fault_reason = "NONE";
 static unsigned tx_attempts, tx_successes, peak_tec, peak_rec;
 static uint32_t rx_frames,last_rx_id;
+static uint32_t can_tx_bits, can_rx_bits;
+
+void tiva_can_bit_counts(uint32_t *tx, uint32_t *rx)
+{
+    *tx = can_tx_bits;
+    *rx = can_rx_bits;
+}
+
+/* Nominal standard CAN frame length, including intermission.
+ * Excludes bit stuffing, error frames and retransmissions.
+ * Unsigned counters support wrap-safe interval calculations. */
+static inline uint32_t can_nominal_bits(unsigned dlc)
+{
+    return 47U + 8U * dlc;
+}
 static int64_t last_rx_us;
 static unsigned lec_cnt[8];
 static unsigned prev_lec = 7U, prev_err = 0U;
@@ -400,7 +415,17 @@ static bool poll_status(bool *tx_seen)
     if (tx_seen && (s & CAN_STS_TXOK)) *tx_seen = true;
     if (tec > peak_tec) peak_tec = tec;
     if (rec > peak_rec) peak_rec = rec;
-    if (lec >= 1U && lec <= 6U && (lec != prev_lec || e != prev_err)) {
+    /* Count observed error transitions or increasing hardware counters.
+     * Counter recovery with a persistent LEC is not a new error.
+     * Preserve sticky TXOK and the existing transmission protocol.
+     */
+    unsigned previous_tec = prev_err & 0xFFU;
+    unsigned previous_rec = (prev_err >> 8) & 0x7FU;
+    bool new_error = lec != prev_lec ||
+                     tec > previous_tec ||
+                     rec > previous_rec;
+
+    if (lec >= 1U && lec <= 6U && new_error) {
         lec_cnt[lec]++;
         trace_event(CAN_TRACE_ERROR, 0, 0, 0, NULL, tiva_now_us());
     }
@@ -484,6 +509,7 @@ static void drain_hw_rx(void)
             slot->rx_us = tiva_now_us();
             trace_event(CAN_TRACE_RX, obj, pending,
                         mc, &frame, slot->rx_us);
+            can_rx_bits += can_nominal_bits(frame.dlc);
             ++rx_frames; last_rx_id=frame.id; last_rx_us=slot->rx_us;
             rx_head = (rx_head + 1U) % RX_RING_CAP;
             rx_count++;
@@ -667,6 +693,7 @@ static CanBackendResult transmit(const CanFrame *frame, int64_t deadline_us,
             trace_event(CAN_TRACE_TX_COMPLETE, TX_OBJ, 0,
                         frame->dlc, frame, done);
             tx_successes++;
+            can_tx_bits += can_nominal_bits(frame->dlc);
             *done_us = done;
             return CAN_BACKEND_OK;
         }
