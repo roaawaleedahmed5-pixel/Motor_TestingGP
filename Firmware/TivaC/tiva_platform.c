@@ -354,9 +354,16 @@ static void drain_hw_rx(void)
             C(IF2CRQ) = obj;
             if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
             uint32_t mc = C(IF2MCTL);
+            if (mc & CAN_IF1MCTL_MSGLST) {
+                rx_overrun = true;
+                latch_fault("RX_HW_OVERRUN");
+                return;
+            }
             if (!(mc & CAN_IF1MCTL_NEWDAT)) continue;
             uint32_t arb = C(IF2ARB2);
             unsigned dlc = mc & 0xFU;
+            if ((arb & CAN_IF1ARB2_XTD) || (arb & CAN_IF1ARB2_DIR) || dlc > 8U)
+                continue;
             CanFrame frame = {0};
             frame.id = (uint16_t)((arb >> 2) & 0x7FFU);
             frame.dlc = (uint8_t)dlc;
@@ -365,13 +372,6 @@ static void drain_hw_rx(void)
                 if (2U * i < dlc) frame.data[2U * i] = (uint8_t)(w & 0xFFU);
                 if (2U * i + 1U < dlc) frame.data[2U * i + 1U] = (uint8_t)((w >> 8) & 0xFFU);
             }
-            if (mc & CAN_IF1MCTL_MSGLST) {
-                rx_overrun = true;
-                latch_fault("RX_HW_OVERRUN");
-                return;
-            }
-            if ((arb & CAN_IF1ARB2_XTD) || (arb & CAN_IF1ARB2_DIR) || dlc > 8U)
-                continue;
             if (rx_count >= RX_RING_CAP) {
                 rx_overrun = true;
                 latch_fault("RX_SW_OVERRUN");
