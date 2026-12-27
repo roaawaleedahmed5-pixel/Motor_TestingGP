@@ -369,6 +369,8 @@ static const char *observe(Observation *o, const CanFrame *f)
     track_configuration(f);
     uint8_t node = (uint8_t)(f->id & 0x7FU);
     if (node < 1 || node > 126) return "UNEXPECTED_FRAME";
+    /* Validate ownership before modifying heartbeat evidence. */
+    if (o->node && o->node != node) return "MULTIPLE_NODES";
     uint16_t base = f->id & 0x780U;
     if (base == 0x700U) {
         const char *e = observe_heartbeat(o, f);
@@ -2287,11 +2289,13 @@ static void mode_fault(const char *reason)
         if(test.status.mode==7) test.m7_disable_attempted=true;
         const char *e = mode_wr(0x6040,2,0);
         if (!e) e=mode_eq(0x2613,0,2,0);
+        /* Clear armed state only after verified register disable. */
+        if (!e) test.armed=false;
         printf("MODE_FAULT_DISABLE,%s\n",e ? e : "REGISTER_VERIFIED");
         fflush(stdout);
     }
+    /* Stop watchdog production, but retain unverified armed state. */
     test.heartbeat=false;
-    test.armed=false;
     test.finalizing=false;
     test.status.state=MODE_FAULT;
     test.status.reason=lock(reason);

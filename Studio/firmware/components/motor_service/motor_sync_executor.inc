@@ -229,6 +229,9 @@ static bool sync_observe(void *ctx,const CanFrame *f,uint64_t ts)
         return !peer_check();
     }
     if(sync_observe_other(f)) return false;
+    /* Streaming heartbeat age uses the backend RX timestamp. */
+    if ((f->id & 0x780U) == 0x700U && !sync_run.peer_error)
+        sync_run.axes[i].obs.last_heartbeat=ts;
     MotorTest *a=&sync_run.axes[i];
     uint16_t base=f->id&0x780U;
     if(base==0x180U || base==0x280U || base==0x380U) {
