@@ -33,6 +33,9 @@ typedef struct {
     const char *(*recover_isolated_sdo)(const CanFrame *);
     bool (*motion_transport_qualified)(void);
     const char *(*recover_idle_heartbeat)(void);
+    void (*trace_reset)(void);
+    void (*trace_freeze)(void);
+    void (*trace_report)(void);
 } MotorServicePlatform;
 
 typedef struct {

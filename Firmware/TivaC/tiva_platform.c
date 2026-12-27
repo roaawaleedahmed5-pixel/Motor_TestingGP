@@ -1,6 +1,7 @@
 /* TM4C123GH6PM CAN0 Studio platform implementation (SPMS376E ch.17).
  * Preserves proven V5 80 MHz / 20 tq / 80% SP / SJW=4 / DAR=0 configuration. */
 #include "tiva_platform.h"
+#include "can_flight_recorder.h"
 #include <stdio.h>
 #include <inttypes.h>
 #include <string.h>
@@ -60,6 +61,91 @@ static int64_t last_rx_us;
 static unsigned lec_cnt[8];
 static unsigned prev_lec = 7U, prev_err = 0U;
 static unsigned last_sts, last_err;
+static CanFlightRecorder can_trace;
+
+static struct {
+    uint16_t nwda1, nwda2;
+    uint16_t txrq1, txrq2;
+    uint16_t msg1val, msg2val;
+    uint16_t if1crq, if2crq;
+    uint16_t if2mctl, if2arb2;
+} trace_hw;
+
+static void tiva_trace_reset(void)
+{
+    memset(&trace_hw, 0, sizeof trace_hw);
+    can_trace_reset(&can_trace);
+}
+
+static void tiva_trace_freeze(void)
+{
+    if (!can_trace.active) return;
+    can_trace_freeze(&can_trace);
+
+    if (!can_ready) return;
+
+    trace_hw.nwda1 = C(NWDA1);
+    trace_hw.nwda2 = C(NWDA2);
+    trace_hw.txrq1 = C(TXRQ1);
+    trace_hw.txrq2 = C(TXRQ2);
+    trace_hw.msg1val = C(MSG1VAL);
+    trace_hw.msg2val = C(MSG2VAL);
+    trace_hw.if1crq = C(IF1CRQ);
+    trace_hw.if2crq = C(IF2CRQ);
+    trace_hw.if2mctl = C(IF2MCTL);
+    trace_hw.if2arb2 = C(IF2ARB2);
+}
+
+static void tiva_trace_report(void)
+{
+    if (!can_trace.frozen) return;
+
+    printf("CAN_TRACE_HW,nwda1=%04X,nwda2=%04X,"
+           "txrq1=%04X,txrq2=%04X,"
+           "msg1val=%04X,msg2val=%04X,"
+           "if1crq=%04X,if2crq=%04X,"
+           "if2mctl=%04X,if2arb2=%04X\n",
+           (unsigned)trace_hw.nwda1,
+           (unsigned)trace_hw.nwda2,
+           (unsigned)trace_hw.txrq1,
+           (unsigned)trace_hw.txrq2,
+           (unsigned)trace_hw.msg1val,
+           (unsigned)trace_hw.msg2val,
+           (unsigned)trace_hw.if1crq,
+           (unsigned)trace_hw.if2crq,
+           (unsigned)trace_hw.if2mctl,
+           (unsigned)trace_hw.if2arb2);
+
+    can_trace_report(&can_trace);
+    can_trace.frozen = false;
+}
+
+static void trace_event(CanTraceKind kind, unsigned mailbox,
+                        unsigned pending, unsigned control,
+                        const CanFrame *frame, int64_t stamp)
+{
+    if (!can_trace.active || can_trace.frozen) return;
+
+    CanTraceEntry e = {
+        .timestamp_us = (uint32_t)stamp,
+        .kind = (uint8_t)kind,
+        .mailbox = (uint8_t)mailbox,
+        .pending = (uint16_t)pending,
+        .control = (uint16_t)control,
+        .error = (uint16_t)last_err,
+        .status = (uint16_t)last_sts,
+        .queued = (uint8_t)rx_count
+    };
+
+    if (frame) {
+        e.id = frame->id;
+        e.dlc = frame->dlc;
+        memcpy(e.data, frame->data,
+               frame->dlc <= 8U ? frame->dlc : 8U);
+    }
+
+    can_trace_record(&can_trace, &e);
+}
 
 void tiva_set_uart_poll(TivaUartPollFn fn) { uart_poll_fn = fn; }
 void tiva_set_uart_ingress(TivaUartPollFn fn) { uart_ingress_fn = fn; }
@@ -314,8 +400,10 @@ static bool poll_status(bool *tx_seen)
     if (tx_seen && (s & CAN_STS_TXOK)) *tx_seen = true;
     if (tec > peak_tec) peak_tec = tec;
     if (rec > peak_rec) peak_rec = rec;
-    if (lec >= 1U && lec <= 6U && (lec != prev_lec || e != prev_err))
+    if (lec >= 1U && lec <= 6U && (lec != prev_lec || e != prev_err)) {
         lec_cnt[lec]++;
+        trace_event(CAN_TRACE_ERROR, 0, 0, 0, NULL, tiva_now_us());
+    }
     prev_lec = lec; prev_err = e;
     if ((s & (CAN_STS_BOFF | CAN_STS_EPASS | CAN_STS_EWARN)) ||
         (e & CAN_ERR_RP) || tec >= 96U || rec >= 96U) {
@@ -355,15 +443,27 @@ static void drain_hw_rx(void)
             if (!idle_if(CAN_O_IF2CRQ)) { latch_fault("IF2_BUSY"); return; }
             uint32_t mc = C(IF2MCTL);
             if (mc & CAN_IF1MCTL_MSGLST) {
+                trace_event(CAN_TRACE_RX_OVERRUN, obj, pending,
+                            mc, NULL, tiva_now_us());
                 rx_overrun = true;
                 latch_fault("RX_HW_OVERRUN");
                 return;
             }
-            if (!(mc & CAN_IF1MCTL_NEWDAT)) continue;
+            if (!(mc & CAN_IF1MCTL_NEWDAT)) {
+                trace_event(CAN_TRACE_RX_EMPTY, obj, pending,
+                            mc, NULL, tiva_now_us());
+                continue;
+            }
             uint32_t arb = C(IF2ARB2);
             unsigned dlc = mc & 0xFU;
-            if ((arb & CAN_IF1ARB2_XTD) || (arb & CAN_IF1ARB2_DIR) || dlc > 8U)
+            if ((arb & CAN_IF1ARB2_XTD) || (arb & CAN_IF1ARB2_DIR) || dlc > 8U) {
+                CanFrame rejected = {0};
+                rejected.id = (uint16_t)((arb >> 2) & 0x7FFU);
+                rejected.dlc = (uint8_t)dlc;
+                trace_event(CAN_TRACE_RX_REJECTED, obj, pending,
+                            mc, &rejected, tiva_now_us());
                 continue;
+            }
             CanFrame frame = {0};
             frame.id = (uint16_t)((arb >> 2) & 0x7FFU);
             frame.dlc = (uint8_t)dlc;
@@ -373,6 +473,8 @@ static void drain_hw_rx(void)
                 if (2U * i + 1U < dlc) frame.data[2U * i + 1U] = (uint8_t)((w >> 8) & 0xFFU);
             }
             if (rx_count >= RX_RING_CAP) {
+                trace_event(CAN_TRACE_RX_OVERRUN, obj, pending,
+                            mc, &frame, tiva_now_us());
                 rx_overrun = true;
                 latch_fault("RX_SW_OVERRUN");
                 return;
@@ -380,6 +482,8 @@ static void drain_hw_rx(void)
             RxSlot *slot = &rx_ring[rx_head];
             slot->frame = frame;
             slot->rx_us = tiva_now_us();
+            trace_event(CAN_TRACE_RX, obj, pending,
+                        mc, &frame, slot->rx_us);
             ++rx_frames; last_rx_id=frame.id; last_rx_us=slot->rx_us;
             rx_head = (rx_head + 1U) % RX_RING_CAP;
             rx_count++;
@@ -543,6 +647,8 @@ static CanBackendResult transmit(const CanFrame *frame, int64_t deadline_us,
     C(IF1CMSK) = CAN_IF1CMSK_WRNRD | CAN_IF1CMSK_ARB | CAN_IF1CMSK_CONTROL |
                  CAN_IF1CMSK_TXRQST | CAN_IF1CMSK_DATAA | CAN_IF1CMSK_DATAB;
     C(IF1CRQ) = TX_OBJ;
+    trace_event(CAN_TRACE_TX_REQUEST, TX_OBJ, 0,
+                frame->dlc, frame, tiva_now_us());
     if (!idle_if(CAN_O_IF1CRQ)) { latch_fault("IF1_BUSY"); return CAN_BACKEND_ERROR; }
 
     bool tx_seen = false;
@@ -558,6 +664,8 @@ static CanBackendResult transmit(const CanFrame *frame, int64_t deadline_us,
                 latch_fault("TX_DEADLINE");
                 return CAN_BACKEND_ERROR;
             }
+            trace_event(CAN_TRACE_TX_COMPLETE, TX_OBJ, 0,
+                        frame->dlc, frame, done);
             tx_successes++;
             *done_us = done;
             return CAN_BACKEND_OK;
@@ -750,6 +858,9 @@ MotorServicePlatform tiva_platform_init(void)
         .transport_clean = tiva_transport_clean,
         .report_transport = tiva_report_transport,
         .capture_can_evidence = tiva_capture_can_evidence,
+        .trace_reset=tiva_trace_reset,
+        .trace_freeze=tiva_trace_freeze,
+        .trace_report=tiva_trace_report,
         .recover_transport = tiva_recover_transport,
         .now_us = tiva_now_us,
         .wait = tiva_wait,

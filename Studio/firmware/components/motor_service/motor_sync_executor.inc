@@ -331,6 +331,7 @@ static const char *sync_settle_disabled(int32_t anchor)
 static void sync_finish(const char *reason,bool stopped)
 {
     const int64_t terminal_us=now();
+    if(platform.trace_freeze) platform.trace_freeze();
     MotorCanEvidence fault_can={0};
     if(platform.capture_can_evidence) platform.capture_can_evidence(&fault_can);
     const bool was_streaming=sync_run.state==MODE_RUNNING && !sync_run.arming;
@@ -373,6 +374,8 @@ static void sync_finish(const char *reason,bool stopped)
     fflush(stdout);
     printf("SYNC_FINALIZE,node=0,stage=BEGIN\n");
     fflush(stdout);
+    if(was_streaming && reason && platform.trace_report)
+        platform.trace_report();
 
     /* Diagnostics are emitted only after every disable has been attempted.
      * Do not add UART output or CAN requests to live interpolation. */
@@ -722,6 +725,7 @@ static void sync_tick(void)
             sync_run.reason="NONE";
             sync_run.release=now()+sync_run.period_us;
             memset(sync_hold,0,sizeof sync_hold);
+            if(platform.trace_reset) platform.trace_reset();
         }
         return;
     }
